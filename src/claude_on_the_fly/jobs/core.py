@@ -17,7 +17,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypeGuard, runtime_checkable
+
+
+def valid_success_marker(value: object) -> TypeGuard[str]:
+    """A marker must be able to match one nonblank line without normalization."""
+    return (
+        isinstance(value, str) and bool(value.strip()) and value.splitlines() == [value]
+    )
 
 
 def parse_when(text: str, now: datetime | None = None) -> datetime:
@@ -108,6 +115,7 @@ class Job:
     # restarts, so the run-no-earlier-than moment has to travel with the work
     # rather than live in one process's memory.
     available_at: datetime | None = None
+    success_marker: str | None = None
 
 
 @dataclass(frozen=True)

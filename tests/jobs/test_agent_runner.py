@@ -720,6 +720,30 @@ class TestMinToolCalls:
             mock_run.return_value = response
             return await runner.run(_job("p", **job_kwargs))
 
+    @pytest.mark.parametrize(
+        "body", ["", "  \n", "OK ", " OK", "ok", "OKAY", "no\nOK", "**OK**"]
+    )
+    async def test_missing_exact_marker_fails_even_above_the_tool_floor(
+        self, tmp_path: Path, body: str
+    ):
+        result = await self._run(
+            tmp_path,
+            Response(body=body, tool_counts={"Read": 3}),
+            min_tool_calls=1,
+            success_marker="OK",
+        )
+        assert not result.ok
+        assert result.tool_calls == 3
+        assert "OK" in result.text
+        assert result.text.endswith(body)
+
+    async def test_a_marker_cannot_bypass_the_tool_floor(self, tmp_path: Path):
+        result = await self._run(
+            tmp_path, Response(body="OK"), min_tool_calls=1, success_marker="OK"
+        )
+        assert not result.ok
+        assert result.text.startswith("Job did nothing:")
+
     async def test_the_tool_call_count_rides_on_the_result(self, tmp_path: Path):
         result = await self._run(
             tmp_path, Response(body="done", tool_counts={"Bash": 3, "Read": 1})
@@ -775,7 +799,8 @@ class TestMinToolCalls:
             ),
         ):
             mock_run.side_effect = ClaudeUnavailableError("no backend")
-            result = await runner.run(_job("p", min_tool_calls=1))
+            result = await runner.run(_job("p", min_tool_calls=1, success_marker="OK"))
+        assert "no backend" in result.text
         assert result.ok is False
         assert result.tool_calls == 0
 

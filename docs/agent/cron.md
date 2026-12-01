@@ -176,6 +176,12 @@ no-op: a guard that acts only every other run does nothing on the runs in betwee
 says so in its reply. A blanket floor would alert on every one of those. An entry only
 gets a floor when doing nothing is genuinely a fault for that entry.
 
+A prompt entry can also require `success_marker` on its final reply, including
+each agent job produced by a command. The producer validates and queues the literal
+marker. The worker checks the reply after the backend returns and the tool floor
+passes. Old queue records omit the field and keep their previous behavior.
+See the [entry reference](../reference/cron-yaml.md#entry-fields) for the reply format.
+
 ## Why a profile change restarts a transcript
 
 `current_backend_key()` is `backend:mode:model` and seeds the session uuid, so a

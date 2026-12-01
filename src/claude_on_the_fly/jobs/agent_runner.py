@@ -118,21 +118,8 @@ def sweep_run_workspaces(data_dir: Path, *, days: int) -> list[Path]:
     return removed
 
 
-def _apply_tool_call_floor(job: Job, response: agent.Response) -> Result:
-    """The run's Result, failed when it did less work than the entry demands.
-
-    A backend that answers raises nothing, so an agent that refused, or replied
-    without acting, used to be recorded `ok=True` and alerted nobody. That is not
-    hypothetical: a scheduled fire replied that a security boundary prohibited the
-    work it was asked to do, made no tool call, and went down as a success.
-
-    Failing here rather than in the worker is what keeps this to one change. The
-    worker already alerts on `not ok` and the cron log already writes `FAILED`,
-    so the floor rides the path a raised error takes and needs no new plumbing.
-
-    The agent's own text is kept, behind the reason. `_alert_body` truncates from
-    the tail, so a leading line is the part that reaches the alert intact.
-    """
+def _evaluate_response(job: Job, response: agent.Response) -> Result:
+    """Keep the reply and tool count when a configured success condition fails."""
     tool_calls = sum(response.tool_counts.values())
     if job.min_tool_calls and tool_calls < job.min_tool_calls:
         return Result(
@@ -144,6 +131,16 @@ def _apply_tool_call_floor(job: Job, response: agent.Response) -> Result:
             ),
             tool_calls=tool_calls,
         )
+    if job.success_marker is not None:
+        first_line = next(
+            (line for line in response.body.splitlines() if line.strip()), None
+        )
+        if first_line != job.success_marker:
+            return Result(
+                ok=False,
+                text=f"Job missing success marker {job.success_marker!r} on the first nonblank reply line.\n{response.body}",
+                tool_calls=tool_calls,
+            )
     return Result(ok=True, text=response.body, tool_calls=tool_calls)
 
 
@@ -311,7 +308,7 @@ class OrchestratorAgentRunner:
                 # signals the text is byte-identical to what it always was.
                 text = f"Job failed:{notes}\n{exc}" if notes else f"Job failed: {exc}"
                 return Result(ok=False, text=text)
-            return _apply_tool_call_floor(job, response)
+            return _evaluate_response(job, response)
         finally:
             self.in_flight.pop(job.id, None)
             if env_token is not None:

@@ -49,7 +49,14 @@ from liquid.exceptions import LiquidError, LiquidSyntaxError
 
 from claude_on_the_fly import agent, logs
 from claude_on_the_fly.agent import DATA_DIR
-from claude_on_the_fly.jobs.core import AlertSink, Job, JobQueue, Result, parse_when
+from claude_on_the_fly.jobs.core import (
+    AlertSink,
+    Job,
+    JobQueue,
+    Result,
+    parse_when,
+    valid_success_marker,
+)
 from claude_on_the_fly.jobs.key_state import (
     DEFAULT_MAX_FIRES,
     KeyStateStore,
@@ -156,6 +163,9 @@ EXAMPLE_YAML = """\
 #                    fires while the daemon was stopped fires ONCE, for the latest
 #                    missed time, if that time is inside the window. Missed fires
 #                    are logged and alerted either way. Not allowed with 'at'.
+#   success_marker   require this exact first nonblank line in the agent's final
+#                    reply. Set on a prompt or producer and tell the prompt when
+#                    to emit the marker. Omit to accept any reply text.
 #   min_tool_calls   fewest tool calls a fire must make to count as a success;
 #                    default 0, meaning no floor. A run below it is recorded
 #                    FAILED and alerts, which is how an agent that refused or
@@ -228,6 +238,7 @@ class CronEntry:
     min_tool_calls: int = 0
     # Seconds: how old the latest missed fire may be and still run on start.
     catch_up: float | None = None
+    success_marker: str | None = None
 
     @property
     def kind(self) -> Literal["prompt", "producer", "command"]:
@@ -344,6 +355,7 @@ ENTRY_KEYS = frozenset(
         "max_fires",
         "profile",
         "min_tool_calls",
+        "success_marker",
         "catch_up",
     }
 )
@@ -475,6 +487,18 @@ def _validate_entry(
             "bare command runs no agent"
         )
 
+    success_marker = None
+    if "success_marker" in data:
+        success_marker = data["success_marker"]
+        if not valid_success_marker(success_marker):
+            raise ValueError(
+                f"{where}: 'success_marker' must be a non-blank single-line string"
+            )
+        if not (has_prompt or has_file):
+            raise ValueError(
+                f"{where}: 'success_marker' needs a 'prompt' or 'prompt_file'"
+            )
+
     catch_up = _catch_up_window(data, at is not None, where)
 
     entry = CronEntry(
@@ -491,6 +515,7 @@ def _validate_entry(
         producer_timeout=producer_timeout,
         min_tool_calls=min_tool_calls,
         catch_up=catch_up,
+        success_marker=success_marker,
     )
     _validate_template(entry, where)
     return entry
@@ -1336,6 +1361,7 @@ class CronDaemon:
             platform="cron",
             profile=entry.profile,
             min_tool_calls=entry.min_tool_calls,
+            success_marker=entry.success_marker,
         )
         self._queue.enqueue(job)
         logger.info("cron %s: queued %s as %s", entry.name, key, job.id)
