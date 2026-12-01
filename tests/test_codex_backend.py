@@ -4027,3 +4027,36 @@ async def test_structured_capacity_code_survives_a_changed_message(tmp_path):
         )
     assert raised.value.result["thread_id"] == "capacity-thread"
     assert raised.value.result["error_code"] == "server_overloaded"
+
+
+async def test_opted_in_pty_binds_the_formatter_to_this_response(tmp_path, monkeypatch):
+    from claude_on_the_fly import verified_reply as vr
+
+    pin = vr.FormatterPin(tmp_path / "script.py", "0" * 64)
+    monkeypatch.setattr(vr, "configured", lambda: pin)
+    result = await _run_exec(
+        _exec_proc(0),
+        tmp_path,
+        interactive=["codex"],
+        records=(_task_complete("pong"),),
+    )
+    assert result["verified_reply"] == vr.Delivery(pin, ())
+
+
+async def test_empty_reply_after_a_verified_call_cannot_trigger_a_new_delivery_turn(
+    tmp_path, monkeypatch
+):
+    from claude_on_the_fly import verified_reply as vr
+
+    pin = vr.FormatterPin(tmp_path / "script.py", "0" * 64)
+    monkeypatch.setattr(vr, "configured", lambda: pin)
+    monkeypatch.setattr(
+        vr, "observations", lambda *args, **kwargs: (vr.Execution("call", (), "", 0),)
+    )
+    with pytest.raises(vr.DeliveryError, match="missing final reply"):
+        await _run_exec(
+            _exec_proc(0),
+            tmp_path,
+            interactive=["codex"],
+            records=(_task_complete(""),),
+        )

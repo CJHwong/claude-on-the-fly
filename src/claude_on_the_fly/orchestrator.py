@@ -34,6 +34,7 @@ from claude_on_the_fly import (
     settings,
     tmux,
     turns,
+    verified_reply,
 )
 from claude_on_the_fly import approvals as approvals_mod
 from claude_on_the_fly.agent import (
@@ -1345,7 +1346,9 @@ class Orchestrator:
                 delivered = None
                 self._log_background_compaction(chat_id, identifier, profile, response)
             else:
-                delivered = await self._frontend.send(chat_id, response)
+                delivered = await verified_reply.send_verified(
+                    self._frontend, chat_id, response
+                )
             if delivered:
                 agent.archive_outbox(workspace, delivered)
             if outbox is not None:
@@ -1391,6 +1394,7 @@ class Orchestrator:
                 if isinstance(
                     exc,
                     (
+                        verified_reply.DeliveryError,
                         AgentTurnError,
                         account_fallback.AccountFallbackError,
                         quota.AccountExhaustedError,

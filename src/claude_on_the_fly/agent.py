@@ -28,6 +28,7 @@ import yaml
 
 from claude_on_the_fly import sandbox, settings
 from claude_on_the_fly.processes import kill_process_group
+from claude_on_the_fly.verified_reply import Delivery
 
 logger = logging.getLogger(__name__)
 
@@ -788,6 +789,8 @@ class Response:
     context_tokens: int | None = None
     context_window_size: int | None = None
     exceeds_200k: bool = False
+    verified_reply: Delivery | None = None
+    delivery_receipt: dict | None = None
     fast_mode: bool = False
 
     @property
