@@ -26,6 +26,7 @@ from claude_on_the_fly import (
     sandbox,
     tmux,
     transcript,
+    verified_reply,
 )
 from claude_on_the_fly.agent import (
     COMPACT_TIMEOUT,
@@ -150,6 +151,7 @@ def _merge_codex_results(first: dict, second: dict) -> dict:
     return {
         "thread_id": first.get("thread_id") or second.get("thread_id"),
         "body": second.get("body") or "",
+        "verified_reply": second.get("verified_reply"),
         "usage": agent._sum_counts(first.get("usage"), second.get("usage")),
         "error": None,
         "tool_counts": agent._sum_counts(
@@ -1184,6 +1186,12 @@ async def _run_codex_exec(
         for key, value in (os.environ if curated is None else curated).items()
         if key not in _INHERITED_TMUX
     }
+    env.pop(verified_reply.DIGEST_ENV, None)
+    env.pop(verified_reply.PATH_ENV, None)
+    pin = verified_reply.configured() if interactive is not None else None
+    if pin is not None:
+        env[verified_reply.DIGEST_ENV] = pin.sha256
+        env[verified_reply.PATH_ENV] = str(pin.path)
     env["CODEX_HOME"] = str(codex_home)
     pane = tmux.pane_from_env(env) if interactive else None
     if interactive and pane is None:
@@ -1234,6 +1242,17 @@ async def _run_codex_exec(
         await follower.aclose()
 
     parsed = parse_codex_rollout(follower.records)
+    if pin is not None and parsed.get("completed") and not parsed.get("error"):
+        parsed["verified_reply"] = verified_reply.Delivery(
+            pin,
+            verified_reply.observations(
+                follower.records, pin, plugin_root=env.get("CLAUDE_PLUGIN_ROOT")
+            ),
+        )
+        if parsed["verified_reply"].executions and not parsed.get("body"):
+            raise verified_reply.DeliveryError(
+                "missing final reply after formatter execution"
+            )
     if parsed.get("account_exhausted"):
         raise quota.AccountExhaustedError(
             "codex",
@@ -1746,6 +1765,7 @@ class CodexBackend:
 
         return Response(
             body=body,
+            verified_reply=result.get("verified_reply"),
             cost=computed_cost,
             duration=duration,
             tokens_in=tokens_in,

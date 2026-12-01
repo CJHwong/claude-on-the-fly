@@ -810,3 +810,11 @@ upgrade:
   # checkout is not.
   # prepare_command: git fetch --tags
   # command: git checkout v1.4.0 && uv sync
+
+
+# Optional verified delivery for a Codex PTY profile. Leave this section absent
+# for the default message flow. Use the absolute installed formatter path and
+# the SHA-256 of the reviewed executable. See docs/agent/backends.md.
+# verified_reply:
+#   path: /opt/assistant/formatters/confirmation.py
+#   sha256: <64-character lowercase SHA-256>

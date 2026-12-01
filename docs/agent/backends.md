@@ -336,3 +336,44 @@ All attempts and waits share the original timeout budget, and cancellation stops
 The backend preserves the thread mapping even if every attempt fails.
 Usage and tool counts include failed attempts that precede recovery.
 Authentication errors, access errors, and unrelated failures do not enter capacity recovery.
+
+## Verified reply blocks
+
+The optional `verified_reply` section of operator `config.yaml` selects one
+dependency-free Python formatter by absolute path and SHA-256. The Codex PTY
+profile exports that pin as `COTF_VERIFIED_REPLY_FORMATTER_PATH` and
+`COTF_VERIFIED_REPLY_FORMATTER_SHA256` for the turn. A compatible formatter
+returns its block and a standalone digest marker derived from its UTF-8 output.
+
+The rollout follower supplies only this turn’s new records. The verifier
+accepts a single literal `uv run --script` invocation via Codex code mode.
+The call and result must have the same tool call ID and turn ID. The host
+accepts its own path variable or the installed plugin-root anchor when the
+launch environment resolves it to the pin. It rejects composed shell commands
+and JavaScript that could rewrite a subprocess result. An explicit `--plain`
+call opts out for translation by the model.
+
+Before frontend delivery, the host verifies the script bytes and reproduces
+the result in isolated Python. It replaces a standalone marker or accepts an
+already complete standalone block. Repeated identical invocations can share one placement. Each execution keeps
+its own call ID and output digest in the receipt.
+Other asks keep their original text. A missing or ambiguous marker on a
+verified invocation withholds the raw reply and reports a delivery error.
+The delivered Response carries hashes of the original body, the sent body,
+and each formatter result. This verifies delivery only. It cannot prevent
+duplicate tool calls made earlier in the turn.
+
+A formatter can explicitly submit the complete frontend reply with
+`--reply-before <assessment and preceding results>` and optional
+`--reply-after <remaining results>`. The formatter owns the complete message,
+including sibling asks. The host reproduces that full submission and sends
+its verified body even if the final assistant message omits the marker.
+A complete receipt includes `delivery_mode: complete_reply`; the raw and
+delivered digests still refer to their separate messages. The Codex transport
+rejects a submission while another tool is active, later tool activity
+(except an identical resubmission), and a new user message before delivery.
+A trusted structured-tool adapter must enforce the same turn ordering before
+supplying execution receipts. Mixed block and complete submissions are ambiguous.
+
+This feature assumes the daemon and its per-turn Codex rollout are trusted.
+A runtime that cannot protect its execution observations must leave it disabled.
