@@ -47,7 +47,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from claude_on_the_fly.jobs.core import Delivery, Job, QueueRow, Result
+from claude_on_the_fly.jobs.core import (
+    Delivery,
+    Job,
+    QueueRow,
+    Result,
+    valid_success_marker,
+)
 from claude_on_the_fly.jobs.keys import (
     filename_glob,
     job_id_from_filename,
@@ -158,6 +164,7 @@ class FileInboxQueue:
             "platform": job.platform,
             "profile": job.profile,
             "min_tool_calls": job.min_tool_calls,
+            "success_marker": job.success_marker,
             # Naive local ISO string; absent when the job is immediately due.
             "available_at": (
                 job.available_at.isoformat(timespec="seconds")
@@ -386,6 +393,7 @@ class FileInboxQueue:
                 platform=data.get("platform") or "jobs",
                 profile=data.get("profile"),
                 min_tool_calls=data.get("min_tool_calls") or 0,
+                success_marker=data.get("success_marker"),
                 available_at=_parse_available_at(data.get("available_at")),
             )
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -401,6 +409,10 @@ class FileInboxQueue:
             or not _optional(job.session_key, str)
             or not _optional(job.timeout, int, float)
             or not _optional(job.profile, str)
+            or (
+                job.success_marker is not None
+                and not valid_success_marker(job.success_marker)
+            )
             # Not `_optional`: the floor is compared against a count, so a
             # string here would decide the job's outcome by whatever the
             # comparison happened to do rather than by the operator's intent.

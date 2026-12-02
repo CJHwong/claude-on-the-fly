@@ -11,6 +11,8 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from claude_on_the_fly.jobs import file_queue
 from claude_on_the_fly.jobs.core import Job, Result
 from claude_on_the_fly.jobs.file_queue import (
@@ -711,6 +713,7 @@ def test_dispatch_fields_survive_enqueue_and_claim(tmp_path: Path) -> None:
             timeout=90.0,
             platform="cron",
             min_tool_calls=2,
+            success_marker="OK",
         )
     )
 
@@ -722,6 +725,7 @@ def test_dispatch_fields_survive_enqueue_and_claim(tmp_path: Path) -> None:
     assert claimed.timeout == 90.0
     assert claimed.platform == "cron"
     assert claimed.min_tool_calls == 2
+    assert claimed.success_marker == "OK"
 
 
 def test_a_job_without_dispatch_fields_is_an_unkeyed_one_shot(tmp_path: Path) -> None:
@@ -742,6 +746,7 @@ def test_a_job_without_dispatch_fields_is_an_unkeyed_one_shot(tmp_path: Path) ->
     assert claimed.timeout is None
     assert claimed.platform == "jobs"
     assert claimed.min_tool_calls == 0
+    assert claimed.success_marker is None
 
 
 def test_a_wrongly_typed_dispatch_field_is_poison(tmp_path: Path) -> None:
@@ -1141,6 +1146,19 @@ def test_a_wrongly_typed_tool_call_floor_is_poison(tmp_path: Path) -> None:
 
     assert queue.claim() is None
     assert (tmp_path / "failed" / "1-a.json").is_file()
+
+
+@pytest.mark.parametrize("marker", ["", " OK\n", False, ["OK"]])
+def test_invalid_success_marker_in_a_queued_job_is_poison(
+    tmp_path: Path, marker
+) -> None:
+    queue = FileInboxQueue(tmp_path)
+    (tmp_path / "new").mkdir()
+    (tmp_path / "new" / "1-a.json").write_text(
+        json.dumps({"id": "1-a", "prompt": "p", "origin": {}, "success_marker": marker})
+    )
+    assert queue.claim() is None
+    assert (tmp_path / "failed" / "1-a.json").exists()
 
 
 class TestAvailableAt:

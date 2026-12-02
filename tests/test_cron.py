@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import yaml
 
+from claude_on_the_fly import agent
 from claude_on_the_fly import cron as cron_mod
 from claude_on_the_fly.cron import (
     _NEVER_FIRE,
@@ -32,8 +33,11 @@ from claude_on_the_fly.cron import (
     parse_items,
     request_run_now,
 )
+from claude_on_the_fly.jobs.agent_runner import OrchestratorAgentRunner
 from claude_on_the_fly.jobs.core import Job, Result
+from claude_on_the_fly.jobs.file_queue import FileInboxQueue
 from claude_on_the_fly.jobs.key_state import KeyStateStore, fingerprint
+from claude_on_the_fly.jobs.worker import run_once
 
 
 def write_config(path: Path, entries: list[dict]) -> Path:
@@ -2495,6 +2499,103 @@ class TestMinToolCalls:
         )
         (job,) = queue.jobs
         assert job.min_tool_calls == 2
+
+
+class TestSuccessMarker:
+    @pytest.mark.parametrize(
+        "marker", [None, True, 1, ["DONE"], {}, "", "  ", "OK\n", "a\rb", "x\u2028y"]
+    )
+    def test_invalid_markers_are_rejected(self, tmp_path: Path, marker):
+        path = cfg(
+            tmp_path,
+            {
+                "name": "check",
+                "cron": "* * * * *",
+                "prompt": "check",
+                "success_marker": marker,
+            },
+        )
+        with pytest.raises(
+            ValueError, match=r"success_marker.*non-blank single-line string"
+        ):
+            load_config(path)
+
+    def test_a_command_without_a_prompt_cannot_use_a_success_marker(
+        self, tmp_path: Path
+    ):
+        path = cfg(
+            tmp_path,
+            {
+                "name": "check",
+                "cron": "* * * * *",
+                "command": "true",
+                "success_marker": "DONE",
+            },
+        )
+        with pytest.raises(
+            ValueError, match="'success_marker' needs a 'prompt' or 'prompt_file'"
+        ):
+            load_config(path)
+
+    @pytest.mark.parametrize(
+        ("producer", "body", "expected_ok"),
+        [
+            (False, " \n\r\nCACHE_PUBLISHED\r\nGeneration 14", True),
+            (False, "CACHE_PUBLISHED_PARTIAL\nGeneration 14", False),
+            (True, "Cache publication failed\nCACHE_PUBLISHED", False),
+            (True, "CACHE_PUBLISHED", True),
+        ],
+    )
+    async def test_marker_survives_scheduling_and_controls_the_single_failure_alert(
+        self, tmp_path: Path, monkeypatch, producer, body, expected_ok
+    ):
+        prompt = "Read back the new generation before reporting CACHE_PUBLISHED."
+        entry_fields = {
+            "name": "publish",
+            "cron": "* * * * *",
+            "min_tool_calls": 1,
+            "success_marker": "CACHE_PUBLISHED",
+        }
+        if producer:
+            (tmp_path / "publish.md").write_text(prompt)
+            entry_fields.update(prompt_file="publish.md", command="unused")
+        else:
+            entry_fields.update(prompt=prompt)
+        path = cfg(tmp_path, entry_fields)
+        (entry,) = load_config(path)
+        queue = FileInboxQueue(tmp_path / "queue")
+        sink = _RecordingAlertSink()
+        cron = CronDaemon(
+            config_path=path,
+            queue=queue,
+            key_state=KeyStateStore(tmp_path / "state"),
+            alert_sink=sink,
+        )
+        monkeypatch.setattr(
+            cron, "_run_command", AsyncMock(return_value=('{"key":"one"}', 0))
+        )
+        await fire_and_settle(cron, entry)
+        monkeypatch.setattr(
+            agent,
+            "run",
+            AsyncMock(return_value=agent.Response(body=body, tool_counts={"Read": 1})),
+        )
+        notifier = AsyncMock()
+        runner = OrchestratorAgentRunner(data_dir=tmp_path)
+        assert await run_once(queue, runner, notifier, alert_sink=sink)
+        notifier.notify.assert_awaited_once()
+        origin, result = notifier.notify.await_args.args
+        assert result.ok is expected_ok
+        assert result.tool_calls == 1
+        if expected_ok:
+            assert result.text == body
+            assert sink.calls == []
+        else:
+            assert result.text.startswith("Job missing success marker")
+            assert result.text.endswith(body)
+            assert sink.calls == [(origin, result)]
+        assert not await run_once(queue, runner, notifier, alert_sink=sink)
+        assert len(sink.calls) == (0 if expected_ok else 1)
 
 
 class TestOneShotAt:

@@ -26,6 +26,7 @@ entries:
 | `max_fires` | integer / `3` | Unchanged fires before parking; `0` disables parking |
 | `profile` | string / unset | Names an `agent.profiles` block in `config.yaml`; needs a prompt, since a bare command runs no agent |
 | `min_tool_calls` | integer / `0` | Fewest tool calls a fire must make to count as a success; `0` is no floor. Needs a prompt, since a bare command runs no agent |
+| `success_marker` | nonblank single-line string / unset | Requires an exact match on the first nonblank line of the final agent reply. Accepts `prompt`, `prompt_file`, and their producer forms |
 | `catch_up` | string / unset | A window: `30m`, `2h`, `1d`. On start, if the entry's latest missed fire is inside the window, it fires once for that time. Needs `cron`, not `at` |
 
 Every entry needs a prompt, prompt file, or command. A producer command writes one JSON
@@ -45,6 +46,28 @@ raises nothing, so an agent that refused, or replied without acting, is recorded
 success and alerts nobody. Set the floor and a run below it is recorded `FAILED` and
 alerts on the ordinary failure path. Leave it unset on an entry that legitimately has
 nothing to do on some fires, or every such fire alerts.
+
+Use `success_marker` when a job must report a specific completed outcome. For example:
+
+```yaml
+entries:
+  - name: publish-cache
+    cron: "0 6 * * *"
+    success_marker: CACHE_PUBLISHED
+    prompt: |
+      Publish the cache and read back the generation. Compare it with the
+      generation returned by publication. Only after they match, write
+      CACHE_PUBLISHED as the first nonblank line of your final reply.
+      If the operation or verification fails, report the failure instead.
+```
+
+The worker compares the reply line literally, including case and surrounding spaces.
+Blank lines before it and details after it are allowed. A partial match or a marker
+on a later nonblank line fails. The failure uses the existing alert path and retains
+the agent's reply. Backend errors and `min_tool_calls` still apply independently.
+The worker checks what the agent reported. The prompt owns the artifact verification.
+Upgrade both the cron producer and job worker before enabling this field. Older workers
+ignore queue fields they do not recognize.
 
 ## Missed fires
 
