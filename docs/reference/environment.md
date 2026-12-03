@@ -50,9 +50,10 @@ A Slack daemon also keeps a press ledger in its data directory,
 `state/slack.button-presses.jsonl`, at every log level and with no setting to turn it
 off: one line per counted suggestion-button press, storing the presser's user id,
 display name and the button text on disk (mode 0600). Past 8 MiB it keeps its newest
-4 MiB and the whole old file becomes one backup, `slack.button-presses.jsonl.1`. On a
-filesystem without hard links it cannot rotate, logs one warning per process, and
-grows past that limit.
+4 MiB and the whole old file becomes one backup, `slack.button-presses.jsonl.1`.
+Rotation needs a hard link to the ledger: if creating it fails for any reason (a
+filesystem without hard links is the usual one), the daemon logs one warning, stops
+rotating until it restarts, and the ledger grows past that limit meanwhile.
 
 Legacy names such as `SLACK_USER_TOKEN`, `SLACK_BOT_TOKEN`, and environment forms of
 `config.yaml` settings remain compatibility inputs, not the current configuration API.

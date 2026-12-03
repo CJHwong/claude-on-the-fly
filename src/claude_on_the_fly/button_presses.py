@@ -21,8 +21,10 @@ fresh file, and the whole old file becomes the one backup `<name>.1`, replacing
 any earlier backup. Only the live file is read for duplicates, so a press older
 than the kept lines can count again if its menu is still live; a retired menu
 has no buttons left to press, so that needs a retire that failed thousands of
-presses earlier. Rotation needs hard links: where one fails, rotation is off for
-the rest of the process and the file grows past the limit.
+presses earlier. Rotation needs hard links: any OSError while removing a stale
+temporary backup name or linking the file to it (a filesystem without hard links
+is the expected cause) turns rotation off for the rest of the process, and the
+file then grows past the limit until a restart.
 
 A press that was refused or only partly handled leaves one structured log line
 (`drop_line`), one reason per line, so another tool can find and explain it.
@@ -196,8 +198,9 @@ class PressLedger:
         temporary = self.path.with_name(f".{self.path.name}.tmp")
         backup_temporary = self.path.with_name(f".{self.backup.name}.tmp")
         # The link comes first, so a filesystem without hard links costs one
-        # failed call here and never a written and fsynced copy; rotation is
-        # then off for the rest of this process, and the size bound with it.
+        # failed call here and never a written and fsynced copy. Any OSError
+        # here (removing a stale temporary name, or the link itself) turns
+        # rotation off for the rest of this process, and the size bound with it.
         try:
             backup_temporary.unlink(missing_ok=True)
             os.link(self.path, backup_temporary)
@@ -239,13 +242,22 @@ class PressLedger:
             # no-op and the temporary name would stay as a hidden full copy.
             backup_temporary.unlink(missing_ok=True)
             os.replace(temporary, self.path)
-            _fsync_dir(self.path.parent)
         except OSError as exc:
             logger.warning("press ledger: cannot rotate %s: %s", self.path, exc)
             for leftover in (temporary, backup_temporary):
                 with contextlib.suppress(OSError):
                     leftover.unlink(missing_ok=True)
             return
+        # Both renames have landed, so the rotation is done whatever happens
+        # here: a failed directory fsync only means a power loss could undo it.
+        try:
+            _fsync_dir(self.path.parent)
+        except OSError as exc:
+            logger.warning(
+                "press ledger: rotated %s, but the directory fsync failed: %s",
+                self.path,
+                exc,
+            )
         logger.info(
             "press ledger: rotated %s at %d bytes, kept %d line(s)",
             self.path,

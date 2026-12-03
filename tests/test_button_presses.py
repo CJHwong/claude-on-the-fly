@@ -359,6 +359,31 @@ class TestRotation:
         assert not self._backup(path).exists()
         assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
 
+    def test_a_failed_directory_fsync_after_the_renames_is_still_a_rotation(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        # Both renames have landed by then: the live file is trimmed and `.1`
+        # exists, so this process must hold the keys a restart would load.
+        path = tmp_path / "presses.jsonl"
+        ledger = self._ledger(path)
+
+        def failing(directory):
+            raise OSError("fsync refused")
+
+        monkeypatch.setattr(button_presses, "_fsync_dir", failing)
+        with caplog.at_level(logging.WARNING):
+            self._fill(ledger, 20)
+        monkeypatch.undo()
+
+        assert self._backup(path).exists()
+        assert "press ledger: cannot rotate" not in caplog.text
+        assert "press ledger: rotated " in caplog.text
+        assert "but the directory fsync failed: fsync refused" in caplog.text
+        fresh = self._ledger(path)
+        assert not fresh.has(self._key(0))
+        assert ledger._keys == fresh._keys
+        assert not ledger.has(self._key(0))
+
     def test_no_hard_links_stops_rotating_for_this_process(
         self, tmp_path, monkeypatch, caplog
     ):
