@@ -1685,17 +1685,40 @@ class SlackFrontend(Frontend):
         The marker is written only once the ledger exists, so its presence says
         this running process records presses. A failure here costs the ledger,
         never the connection: presses still dispatch, and each one logs a
-        `ledger-write-failed` drop line.
+        `ledger-write-failed` drop line. A failure of the marker alone (no
+        `ps`) leaves no marker, and presses are still recorded.
         """
         # An old marker goes first, so a failure below leaves none behind.
         button_presses.withdraw_marker(self._press_marker)
         try:
             self._press_ledger.ensure()
+        except OSError as exc:
+            logger.error("press ledger: cannot open at start: %s", exc)
+            return
+        try:
             button_presses.write_marker(
                 self._press_marker, ledger_name=button_presses.LEDGER_NAME
             )
         except OSError as exc:
-            logger.error("press ledger: cannot open at start: %s", exc)
+            logger.error(
+                "press ledger: cannot write the start-up marker, which needs `ps` "
+                "to read this process's start time: %s; no marker written, "
+                "presses are still recorded",
+                exc,
+            )
+
+    def _press_seen(self, key: tuple[str, str, str]) -> bool:
+        """Whether the ledger already holds `key`.
+
+        A ledger that cannot be read answers False, so duplicate protection is
+        off until it reads again; the start-up marker is withdrawn then, exactly
+        as for a failed append, so readers stop trusting it until a restart.
+        """
+        ledger = self._press_ledger
+        seen = ledger.has(key)
+        if ledger.read_failed:
+            button_presses.withdraw_marker(self._press_marker)
+        return seen
 
     @property
     def _failed_events(self) -> FailedSlackEvents:
@@ -2401,7 +2424,7 @@ class SlackFrontend(Frontend):
         # awaits.
         key = (channel, ts, block_id)
         if channel and ts:
-            if key in self._spent_menus or self._press_ledger.has(key):
+            if key in self._spent_menus or self._press_seen(key):
                 drop("duplicate")
                 await self._respond_ephemeral(
                     response_url, PRESS_NOT_COUNTED["duplicate"]

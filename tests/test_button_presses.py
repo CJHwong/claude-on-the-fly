@@ -67,19 +67,60 @@ class TestPressLedger:
             ledger.append(_record(action_ts=""))
         assert not ledger.path.exists()
 
-    def test_a_malformed_line_is_skipped_and_logged(self, tmp_path, caplog):
+    def test_a_malformed_line_is_skipped_and_logged_once(self, tmp_path, caplog):
         path = tmp_path / "presses.jsonl"
         path.write_text("not json\n[1, 2]\n" + json.dumps(_record()) + "\n")
         with caplog.at_level(logging.WARNING):
             assert PressLedger(path).has(("C1", "99.1", "menu-a"))
-        assert caplog.text.count("press ledger: skipping malformed line") == 2
+        assert caplog.text.count("press ledger: skipped 2 malformed line(s)") == 1
+
+    def test_an_undecodable_byte_costs_only_its_own_line(self, tmp_path, caplog):
+        path = tmp_path / "presses.jsonl"
+        good = json.dumps(_record(message_ts="1.0")).encode()
+        bad = json.dumps(_record(message_ts="2.0")).encode().replace(b"alpha", b"\xff")
+        other = json.dumps(_record(message_ts="3.0")).encode()
+        path.write_bytes(good + b"\n" + bad + b"\n" + other + b"\n")
+        ledger = PressLedger(path)
+        with caplog.at_level(logging.WARNING):
+            assert ledger.has(("C1", "1.0", "menu-a"))
+            assert ledger.has(("C1", "3.0", "menu-a"))
+            # The second call reads the cached keys; nothing raises again.
+            assert not ledger.has(("C1", "2.0", "menu-a"))
+        assert not ledger.read_failed
+        assert caplog.text.count("press ledger: skipped 1 malformed line(s)") == 1
 
     def test_an_unreadable_ledger_reads_as_empty_and_says_so(self, tmp_path, caplog):
         path = tmp_path / "presses.jsonl"
         path.mkdir()
+        ledger = PressLedger(path)
         with caplog.at_level(logging.WARNING):
-            assert not PressLedger(path).has(("C1", "99.1", "menu-a"))
+            assert not ledger.has(("C1", "99.1", "menu-a"))
         assert "press ledger: cannot read" in caplog.text
+        assert ledger.read_failed
+
+    def test_a_successful_read_clears_read_failed(self, tmp_path):
+        path = tmp_path / "presses.jsonl"
+        path.mkdir()
+        ledger = PressLedger(path)
+        ledger.has(("C1", "99.1", "menu-a"))
+        assert ledger.read_failed
+        path.rmdir()
+        assert not ledger.has(("C1", "99.1", "menu-a"))
+        assert not ledger.read_failed
+
+    def test_ensure_tightens_a_looser_existing_ledger(self, tmp_path):
+        path = tmp_path / "presses.jsonl"
+        path.write_text("")
+        path.chmod(0o644)
+        PressLedger(path).ensure()
+        assert path.stat().st_mode & 0o777 == 0o600
+
+    def test_append_tightens_a_looser_existing_ledger(self, tmp_path):
+        path = tmp_path / "presses.jsonl"
+        path.write_text("")
+        path.chmod(0o644)
+        PressLedger(path).append(_record())
+        assert path.stat().st_mode & 0o777 == 0o600
 
     def test_a_missing_ledger_reads_as_empty(self, tmp_path):
         assert not PressLedger(tmp_path / "absent.jsonl").has(("C1", "1", "b"))
@@ -165,6 +206,146 @@ class TestPressLedger:
         with pytest.raises(OSError):
             ledger.append(_record())
         assert not ledger.has(("C1", "99.1", "menu-a"))
+
+
+class TestRotation:
+    """Past a size limit the ledger keeps its newest lines, the rest go to `.1`."""
+
+    LIMIT = 2000
+    KEEP = 1000
+
+    def _ledger(self, path):
+        return PressLedger(path, rotate_bytes=self.LIMIT, keep_bytes=self.KEEP)
+
+    @staticmethod
+    def _key(i: int) -> tuple[str, str, str]:
+        return ("C1", f"{i}.0", "menu-a")
+
+    def _fill(self, ledger, count: int) -> None:
+        for i in range(count):
+            ledger.append(_record(message_ts=f"{i}.0"))
+
+    @staticmethod
+    def _backup(path):
+        return path.with_name(path.name + ".1")
+
+    def test_the_default_limit_is_eight_mib_keeping_half(self):
+        assert button_presses.LEDGER_ROTATE_BYTES == 8 * 1024 * 1024
+        assert button_presses.LEDGER_KEEP_BYTES == 4 * 1024 * 1024
+
+    def test_below_the_limit_nothing_rotates(self, tmp_path):
+        path = tmp_path / "presses.jsonl"
+        self._fill(self._ledger(path), 5)
+        assert not self._backup(path).exists()
+        assert len(path.read_text().split("\n")) == 6
+
+    def test_an_append_past_the_limit_rotates(self, tmp_path):
+        path = tmp_path / "presses.jsonl"
+        line = len(json.dumps(_record(message_ts="0.0"), sort_keys=True)) + 1
+        count = self.LIMIT // line + 1
+        self._fill(self._ledger(path), count)
+
+        assert path.stat().st_size <= self.KEEP
+        backup = self._backup(path)
+        assert backup.stat().st_size > self.LIMIT
+        assert backup.read_bytes().endswith(path.read_bytes())
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+    def test_recent_keys_survive_and_duplicates_are_still_refused(self, tmp_path):
+        path = tmp_path / "presses.jsonl"
+        ledger = self._ledger(path)
+        self._fill(ledger, 20)
+        assert self._backup(path).exists()
+        fresh = self._ledger(path)
+        for reader in (ledger, fresh):
+            assert reader.has(self._key(19))
+            assert reader.has(self._key(18))
+            # The documented trade: the oldest press lives only in the backup.
+            assert not reader.has(self._key(0))
+
+    def test_a_second_rotation_replaces_the_backup(self, tmp_path):
+        path = tmp_path / "presses.jsonl"
+        ledger = self._ledger(path)
+        self._fill(ledger, 40)
+        backup = self._backup(path).read_text()
+        # The first rotation's backup held press 0; the second replaced it whole.
+        assert '"message_ts": "0.0"' not in backup
+        assert path.read_text().split("\n")[0] in backup
+
+    def test_a_rotation_reads_the_keys_afresh(self, tmp_path):
+        # The keys come from the file the rotation just wrote, so an earlier
+        # failed read no longer stands.
+        path = tmp_path / "presses.jsonl"
+        ledger = self._ledger(path)
+        ledger._keys = set()  # loaded, so no append re-reads the file
+        ledger.read_failed = True
+        self._fill(ledger, 20)
+        assert self._backup(path).exists()
+        assert not ledger.read_failed
+
+    def test_the_newest_line_is_kept_even_when_larger_than_keep(self, tmp_path):
+        path = tmp_path / "presses.jsonl"
+        ledger = PressLedger(path, rotate_bytes=200, keep_bytes=10)
+        ledger.append(_record(message_ts="1.0", label="x" * 300))
+        assert ledger.has(("C1", "1.0", "menu-a"))
+        assert PressLedger(path).has(("C1", "1.0", "menu-a"))
+        assert len(path.read_text().split("\n")) == 2
+
+    def test_ensure_rotates_an_oversized_ledger_and_drops_a_torn_tail(self, tmp_path):
+        path = tmp_path / "presses.jsonl"
+        lines = [json.dumps(_record(message_ts=f"{i}.0")) for i in range(30)]
+        path.write_text("\n".join(lines) + "\n" + '{"channel": "C1", "mess')
+        self._ledger(path).ensure()
+        kept = path.read_text()
+        assert kept.endswith(lines[-1] + "\n")
+        assert path.stat().st_size <= self.KEEP
+        assert self._backup(path).read_text().endswith('{"channel": "C1", "mess')
+
+    def test_a_failed_rename_keeps_the_live_file_whole(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        # A crash or an error between writing the trimmed copy and putting it in
+        # place must leave the live ledger as it was, every line in it.
+        path = tmp_path / "presses.jsonl"
+        ledger = self._ledger(path)
+        self._fill(ledger, 5)
+        real_replace = os.replace
+
+        def failing(src, dst):
+            if str(dst) == str(path):
+                raise OSError("rename refused")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(button_presses.os, "replace", failing)
+        with caplog.at_level(logging.WARNING):
+            self._fill(ledger, 20)
+        monkeypatch.undo()
+
+        assert "press ledger: cannot rotate" in caplog.text
+        rows = [json.loads(x) for x in path.read_text().split("\n") if x]
+        assert [r["message_ts"] for r in rows] == [f"{i}.0" for i in range(5)] + [
+            f"{i}.0" for i in range(20)
+        ]
+        assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+        assert ledger.has(self._key(0))
+
+    def test_a_failed_backup_link_leaves_the_live_file_alone(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        path = tmp_path / "presses.jsonl"
+        ledger = self._ledger(path)
+
+        def failing(src, dst):
+            raise OSError("no hard links here")
+
+        monkeypatch.setattr(button_presses.os, "link", failing)
+        with caplog.at_level(logging.WARNING):
+            self._fill(ledger, 20)
+        assert "press ledger: cannot rotate" in caplog.text
+        assert len([x for x in path.read_text().split("\n") if x]) == 20
+        assert not self._backup(path).exists()
+        assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
 
 
 class TestMarker:

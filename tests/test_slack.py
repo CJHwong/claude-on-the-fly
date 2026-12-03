@@ -8967,6 +8967,44 @@ class TestButtonPressLedger:
         assert status["elements"][0]["text"] == "⚠ alpha? (hoss) — not recorded"
         assert status["block_id"] == "cotf-retired:menu-a"
 
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root is never refused a read")
+    async def test_an_unreadable_ledger_withdraws_the_marker(self, frontend):
+        frontend._open_press_ledger()
+        marker = self._ledger_path().parent / "slack.button-presses.marker.json"
+        assert marker.exists()
+        self._ledger_path().chmod(0o000)
+        try:
+            await frontend._on_suggestion_action(self._press())
+            assert not frontend._press_ledger.has(("C1", "99.1", "menu-a"))
+        finally:
+            self._ledger_path().chmod(0o600)
+        assert not marker.exists()
+
+    async def test_a_read_failure_withdraws_the_marker_even_if_the_append_lands(
+        self, frontend
+    ):
+        # Duplicate protection is off while the ledger cannot be read, so the
+        # marker must go on the read failure itself, not wait for an append to
+        # fail too.
+        frontend._open_press_ledger()
+        marker = self._ledger_path().parent / "slack.button-presses.marker.json"
+        ledger = frontend._press_ledger
+        ledger.path = self._ledger_path().parent
+        appended: list[dict] = []
+        ledger.append = appended.append
+        await frontend._on_suggestion_action(self._press())
+        assert len(appended) == 1
+        assert ledger.read_failed
+        assert not marker.exists()
+        frontend._on_message.assert_awaited_once()
+
+    async def test_a_readable_ledger_keeps_the_marker(self, frontend):
+        frontend._open_press_ledger()
+        marker = self._ledger_path().parent / "slack.button-presses.marker.json"
+        await frontend._on_suggestion_action(self._press())
+        assert marker.exists()
+        assert len(self._lines()) == 1
+
     async def test_a_press_without_action_ts_leaves_the_marker(self, frontend):
         # One malformed payload is a defect of that payload, not of the ledger,
         # so it must not switch the marker off for every later press.
@@ -9077,6 +9115,23 @@ class TestPressLedgerAtStart:
             await self._start(frontend)
         assert "press ledger: cannot open" in caplog.text
         frontend._handler.start_async.assert_awaited_once()
+
+    async def test_no_ps_means_no_marker_but_presses_are_still_recorded(
+        self, frontend, caplog, monkeypatch
+    ):
+        def no_ps(*args, **kwargs):
+            raise FileNotFoundError("ps")
+
+        monkeypatch.setattr(slack_mod.button_presses.subprocess, "run", no_ps)
+        with caplog.at_level(logging.ERROR):
+            await self._start(frontend)
+        assert (self._state() / "slack.button-presses.jsonl").exists()
+        assert not (self._state() / "slack.button-presses.marker.json").exists()
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert any(
+            "`ps`" in e and "no marker written" in e and "still recorded" in e
+            for e in errors
+        ), errors
 
     async def test_no_marker_when_the_ledger_cannot_be_made(self, frontend):
         self._state().mkdir(parents=True)

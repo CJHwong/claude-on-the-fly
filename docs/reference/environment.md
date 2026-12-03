@@ -21,6 +21,12 @@ that to another directory, which is how a second daemon gets its own config, its
 own credentials, and its own heartbeat and pid files instead of fighting the
 first for all three.
 
+A Slack daemon always keeps a press ledger, `state/slack.button-presses.jsonl`, with
+no setting to turn it off: one line per counted suggestion-button press, storing the
+presser's user id, display name and the button text on disk (mode 0600). Past 8 MiB it
+keeps its newest 4 MiB and the whole old file becomes one backup,
+`slack.button-presses.jsonl.1`.
+
 It has to be a real environment variable, not a setting in `config.yaml` or
 `.env`: both files live inside the data directory, so a file in the directory
 cannot point at the directory. An empty value behaves like an absent one.

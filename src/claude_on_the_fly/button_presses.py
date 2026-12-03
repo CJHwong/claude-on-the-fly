@@ -15,12 +15,21 @@ recording (its pid and the OS's own start time for it, read with `ps`), so a rea
 ledger belongs to the bridge that is running now and not to one that was rolled
 back. Nothing here reads configuration: the feature has no setting.
 
-A press that is not counted leaves one structured log line (`drop_line`), one
-reason per line, so another tool can find and explain it.
+Retention: once the file passes `LEDGER_ROTATE_BYTES`, the newest complete lines
+that fit in `LEDGER_KEEP_BYTES` (always at least the newest one) are kept in a
+fresh file, and the whole old file becomes the one backup `<name>.1`, replacing
+any earlier backup. Only the live file is read for duplicates, so a press older
+than the kept lines can count again if its menu is still live; a retired menu
+has no buttons left to press, so that needs a retire that failed thousands of
+presses earlier.
+
+A press that was refused or only partly handled leaves one structured log line
+(`drop_line`), one reason per line, so another tool can find and explain it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -39,10 +48,25 @@ MARKER_VERSION = 1
 
 DROP_REASONS = ("duplicate", "ledger-write-failed", "retire-failed")
 
+# A press line is about 520 bytes, so the limit is about 16,000 presses and the
+# kept half about 8,000; loading a full file at the first press after a restart
+# reads and parses all of it once.
+LEDGER_ROTATE_BYTES = 8 * 1024 * 1024
+LEDGER_KEEP_BYTES = LEDGER_ROTATE_BYTES // 2
+
 Key = tuple[str, str, str]
 
 # Brackets would let one drop-line field end early.
 _FIELD_UNSAFE = re.compile(r"[\[\]]")
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write all of `data`, finishing short writes."""
+    while data:
+        written = os.write(fd, data)
+        if written <= 0:
+            raise OSError("press ledger: write made no progress")
+        data = data[written:]
 
 
 def _fsync_dir(path: Path) -> None:
@@ -61,9 +85,30 @@ class PressLedger:
     therefore still a duplicate.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        rotate_bytes: int = LEDGER_ROTATE_BYTES,
+        keep_bytes: int = LEDGER_KEEP_BYTES,
+    ) -> None:
         self.path = path
+        self.rotate_bytes = rotate_bytes
+        self.keep_bytes = keep_bytes
         self._keys: set[Key] | None = None
+        # True while the last read of the file failed: duplicate protection is
+        # then off, and the caller is expected to stop vouching for the ledger.
+        self.read_failed = False
+
+    @property
+    def backup(self) -> Path:
+        return self.path.with_name(self.path.name + ".1")
+
+    def _open(self) -> int:
+        """Open for read and append, creating it 0600. The caller tightens an
+        existing looser file with `os.fchmod`: the mode here applies only on
+        create."""
+        return os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
 
     def ensure(self) -> None:
         """Prove the ledger can be appended to, creating it empty if absent.
@@ -71,45 +116,121 @@ class PressLedger:
         Opened exactly as `append` opens it (read and append; it reads the last
         byte to close a torn tail), never truncated: a ledger that exists but
         cannot be used that way (read-only, write-only, wrong owner) fails
-        here, at start, rather than at the first press.
+        here, at start, rather than at the first press. A ledger already past
+        the size limit is rotated here, so the first press does not load it.
         """
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = self._open()
         try:
+            os.fchmod(fd, 0o600)
             os.fsync(fd)
+            size = os.fstat(fd).st_size
         finally:
             os.close(fd)
         _fsync_dir(self.path.parent)
+        if size > self.rotate_bytes:
+            self._rotate()
+
+    def _parse(self, raw: bytes) -> set[Key]:
+        """Every key in `raw`, skipping (and counting, logged once) lines that
+        do not decode as UTF-8 or are not a press."""
+        keys: set[Key] = set()
+        skipped = 0
+        # Lines end at "\n" only. `splitlines()` would also split on U+2028,
+        # U+2029 and U+0085, which a line written by another tool may hold raw.
+        # Each line is decoded on its own, so one bad byte costs one line.
+        for line in raw.split(b"\n"):
+            if not line:
+                continue
+            try:
+                row = json.loads(line.decode("utf-8"))
+                keys.add((row["channel"], row["message_ts"], row["block_id"]))
+            except (ValueError, TypeError, KeyError):
+                skipped += 1
+        if skipped:
+            logger.warning(
+                "press ledger: skipped %d malformed line(s) in %s", skipped, self.path
+            )
+        return keys
 
     def _load(self) -> set[Key] | None:
         """Every key in the file, or None when it cannot be read now."""
-        keys: set[Key] = set()
         try:
-            text = self.path.read_text(encoding="utf-8")
+            raw = self.path.read_bytes()
         except FileNotFoundError:
-            return keys
+            self.read_failed = False
+            return set()
         except OSError as exc:
             # Read as empty, loudly, and not remembered: the next call reads
             # again. A press meanwhile may count twice, which the reader
             # downstream sees as two ledger lines for one key.
             logger.warning("press ledger: cannot read %s: %s", self.path, exc)
+            self.read_failed = True
             return None
-        # Lines end at "\n" only. `splitlines()` would also split on U+2028,
-        # U+2029 and U+0085, which a line written by another tool may hold raw.
-        for line in text.split("\n"):
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-                keys.add((row["channel"], row["message_ts"], row["block_id"]))
-            except (ValueError, TypeError, KeyError):
-                logger.warning("press ledger: skipping malformed line in %s", self.path)
-        return keys
+        self.read_failed = False
+        return self._parse(raw)
 
     def has(self, key: Key) -> bool:
+        """Whether `key` was recorded. False also when the file cannot be read;
+        `read_failed` then says so."""
         if self._keys is None:
             self._keys = self._load()
         return self._keys is not None and key in self._keys
+
+    def _rotate(self) -> None:
+        """Keep the newest lines in a fresh file; the old file becomes `.1`.
+
+        At every instant the live path names a complete ledger: the old file is
+        hard-linked to the backup name first, and only then does the trimmed
+        copy, already written and fsynced under a temporary name, replace the
+        live path. A failure anywhere leaves the live file as it was (logged),
+        and the press that triggered it stays recorded.
+        """
+        temporary = self.path.with_name(f".{self.path.name}.tmp")
+        backup_temporary = self.path.with_name(f".{self.backup.name}.tmp")
+        try:
+            raw = self.path.read_bytes()
+            # Complete lines only: a torn tail stays in the backup.
+            lines = raw.split(b"\n")[:-1]
+            kept: list[bytes] = []
+            total = 0
+            for line in reversed(lines):
+                if kept and total + len(line) + 1 > self.keep_bytes:
+                    break
+                kept.append(line)
+                total += len(line) + 1
+            data = b"".join(line + b"\n" for line in reversed(kept))
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                _write_all(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            # If the last replace below fails, the backup is a second name for
+            # the live file and grows with it until the next rotation; nothing
+            # is lost either way.
+            backup_temporary.unlink(missing_ok=True)
+            os.link(self.path, backup_temporary)
+            os.replace(backup_temporary, self.backup)
+            os.replace(temporary, self.path)
+            _fsync_dir(self.path.parent)
+        except OSError as exc:
+            logger.warning("press ledger: cannot rotate %s: %s", self.path, exc)
+            for leftover in (temporary, backup_temporary):
+                with contextlib.suppress(OSError):
+                    leftover.unlink(missing_ok=True)
+            return
+        logger.info(
+            "press ledger: rotated %s at %d bytes, kept %d line(s)",
+            self.path,
+            len(raw),
+            len(kept),
+        )
+        # This process now sees what a restart would see, read from the file it
+        # just wrote.
+        self._keys = self._parse(data)
+        self.read_failed = False
 
     def append(self, record: dict) -> None:
         """Append one press as one JSON line and fsync it.
@@ -123,19 +244,21 @@ class PressLedger:
         # ASCII only, so no character in a label can end a line for any reader.
         data = (json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n").encode()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = self._open()
         try:
+            os.fchmod(fd, 0o600)
             size = os.fstat(fd).st_size
             # A torn tail from an earlier failed write would otherwise glue this
             # line onto it, and both would be skipped on load.
             if size and os.pread(fd, 1, size - 1) != b"\n":
                 data = b"\n" + data
-            while data:
-                written = os.write(fd, data)
-                if written <= 0:
-                    raise OSError("press ledger: write made no progress")
-                data = data[written:]
+            _write_all(fd, data)
+            # Unlike event_dedupe.py, which skips fsync because every event is on
+            # the hot path and a lost tail only re-runs a message, this fsyncs
+            # every append: presses are rare human taps, and each line is
+            # evidence a reader outside this process relies on.
             os.fsync(fd)
+            size = os.fstat(fd).st_size
         finally:
             os.close(fd)
         if self._keys is None:
@@ -144,6 +267,8 @@ class PressLedger:
             self._keys.add(
                 (record["channel"], record["message_ts"], record["block_id"])
             )
+        if size > self.rotate_bytes:
+            self._rotate()
 
 
 _ISO_SECONDS = "%Y-%m-%dT%H:%M:%SZ"
@@ -152,9 +277,11 @@ _ISO_SECONDS = "%Y-%m-%dT%H:%M:%SZ"
 def process_started_at(pid: int) -> str:
     """The OS's start time for `pid`, UTC, to the second, as `ps` reports it.
 
-    Read with `ps -o lstart=` under `TZ=UTC0` and `LC_ALL=C`, so a reader that
-    asks `ps` the same way gets the same string for the same process. Raises
-    OSError when it cannot be read or parsed.
+    Depends on the `ps` binary on PATH. Read with `ps -o lstart=` under
+    `TZ=UTC0` and `LC_ALL=C`, so a reader that asks `ps` the same way gets the
+    same string for the same process. Raises OSError when it cannot be read or
+    parsed (no `ps` included); the caller then writes no marker, while presses
+    are still recorded in the ledger.
     """
     env = {**os.environ, "TZ": "UTC0", "LC_ALL": "C"}
     try:
@@ -228,7 +355,8 @@ def drop_line(
     action_ts: str,
     user: str,
 ) -> str:
-    """The one log line a press that does not count leaves, one reason each."""
+    """The one log line a press that was refused or only partly handled
+    leaves, one reason each."""
     if reason not in DROP_REASONS:
         raise ValueError(f"unknown drop reason: {reason}")
     return (
