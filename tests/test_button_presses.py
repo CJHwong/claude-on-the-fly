@@ -1,4 +1,4 @@
-"""The press ledger, its start-up marker and the per-presser rate limit."""
+"""The press ledger and its start-up marker."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import pytest
 from claude_on_the_fly import button_presses
 from claude_on_the_fly.button_presses import (
     PressLedger,
-    PressRateLimit,
     drop_line,
     write_marker,
 )
@@ -221,40 +220,6 @@ class TestMarker:
         assert seen["LC_ALL"] == "C"
 
 
-class TestPressRateLimit:
-    def test_six_presses_in_a_window_pass_and_the_seventh_does_not(self):
-        now = [1000.0]
-        limit = PressRateLimit(clock=lambda: now[0])
-        assert [limit.allow("U1") for _ in range(7)] == [True] * 6 + [False]
-
-    def test_the_window_slides(self):
-        now = [1000.0]
-        limit = PressRateLimit(clock=lambda: now[0])
-        for _ in range(6):
-            assert limit.allow("U1")
-        now[0] += 60.0
-        assert limit.allow("U1")
-
-    def test_a_refused_press_does_not_count(self):
-        now = [1000.0]
-        limit = PressRateLimit(limit=1, window=60.0, clock=lambda: now[0])
-        assert limit.allow("U1")
-        now[0] += 30.0
-        assert not limit.allow("U1")
-        now[0] += 30.0
-        assert limit.allow("U1")
-
-    def test_the_limit_is_per_presser(self):
-        limit = PressRateLimit(limit=1, clock=lambda: 1.0)
-        assert limit.allow("U1")
-        assert limit.allow("U2")
-        assert not limit.allow("U1")
-
-    def test_the_defaults_are_six_per_minute(self):
-        assert button_presses.RATE_LIMIT == 6
-        assert button_presses.RATE_WINDOW_SECONDS == 60.0
-
-
 class TestDropLine:
     def test_the_drop_line_shape(self):
         assert drop_line(
@@ -294,10 +259,9 @@ class TestDropLine:
         assert line.splitlines() == [line]
         assert all(ch.isprintable() or ch == " " for ch in line)
 
-    def test_only_the_four_reasons_exist(self):
+    def test_only_the_three_reasons_exist(self):
         assert button_presses.DROP_REASONS == (
             "duplicate",
-            "rate-limited",
             "ledger-write-failed",
             "retire-failed",
         )

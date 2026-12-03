@@ -8617,9 +8617,6 @@ class TestCatchupReviewFixes:
 
 
 NOT_COUNTED_DUPLICATE = "This press was not counted: it repeats an earlier press."
-NOT_COUNTED_RATE = (
-    "This press was not counted: too many presses in a minute, press again shortly."
-)
 NOT_COUNTED_UNRECORDED = "This press was passed on, but it may not have been recorded."
 
 
@@ -8632,7 +8629,7 @@ async def _yield(*args, **kwargs):
 
 class TestButtonPressLedger:
     """Tap provenance: one durable ledger line per counted press, one retired block
-    per press, a per-presser rate limit, and one structured log line per drop."""
+    per press, and one structured log line per drop."""
 
     @staticmethod
     def _press(
@@ -8904,45 +8901,6 @@ class TestButtonPressLedger:
         await frontend._on_suggestion_action(self._press())
 
         assert order == ["session", "append", "dispatch", "retire"]
-
-    async def test_the_seventh_press_in_a_minute_is_rate_limited(
-        self, frontend, caplog
-    ):
-        now = [5000.0]
-        frontend._press_rate._clock = lambda: now[0]
-        for i in range(6):
-            await frontend._on_suggestion_action(self._press(message_ts=f"9{i}.1"))
-        frontend._app.client.chat_update.reset_mock()
-
-        with caplog.at_level(logging.INFO):
-            await frontend._on_suggestion_action(self._press(message_ts="97.1"))
-
-        assert len(self._lines()) == 6
-        assert frontend._on_message.await_count == 6
-        # The menu stays as it was, so the press can be made again.
-        frontend._app.client.chat_update.assert_not_awaited()
-        assert self._drops(caplog, "rate-limited") == [
-            "(button rate-limited) [channel: C1] [menu-ts: 97.1] [block-id: menu-a] "
-            "[action-ts: 100.2] [user: U_ALLOWED]"
-        ]
-        frontend._respond_ephemeral.assert_awaited_once_with(
-            "https://hooks.slack.test/actions/9", NOT_COUNTED_RATE
-        )
-
-        now[0] += 60.0
-        await frontend._on_suggestion_action(self._press(message_ts="97.1"))
-        assert len(self._lines()) == 7
-        assert frontend._on_message.await_count == 7
-
-    async def test_the_rate_limit_is_per_presser(self, frontend):
-        frontend._press_rate._clock = lambda: 1.0
-        frontend._is_allowed = lambda uid: uid in {"U_ALLOWED", "U_OTHER"}
-        for i in range(6):
-            await frontend._on_suggestion_action(self._press(message_ts=f"9{i}.1"))
-        await frontend._on_suggestion_action(
-            self._press(message_ts="97.1", user_id="U_OTHER")
-        )
-        assert frontend._on_message.await_count == 7
 
     async def test_only_the_pressed_block_retires(self, frontend):
         body = self._press(block_id="menu-a", blocks=("menu-a", "menu-b"))

@@ -26,10 +26,7 @@ import logging
 import os
 import re
 import subprocess
-import time
 import unicodedata
-from collections import deque
-from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -40,13 +37,7 @@ MARKER_NAME = "slack.button-presses.marker.json"
 LEDGER_VERSION = 1
 MARKER_VERSION = 1
 
-# Counted presses one presser may make inside the window. A person answering a
-# menu presses once; six a minute leaves room for a quick run of answers and
-# stops a stuck client or a script from flooding the agent with turns.
-RATE_LIMIT = 6
-RATE_WINDOW_SECONDS = 60.0
-
-DROP_REASONS = ("duplicate", "rate-limited", "ledger-write-failed", "retire-failed")
+DROP_REASONS = ("duplicate", "ledger-write-failed", "retire-failed")
 
 Key = tuple[str, str, str]
 
@@ -207,35 +198,6 @@ def write_marker(path: Path, *, ledger_name: str) -> None:
         os.fsync(handle.fileno())
     os.replace(temporary, path)
     _fsync_dir(path.parent)
-
-
-class PressRateLimit:
-    """At most `limit` counted presses per presser in any `window` seconds.
-
-    Only presses that were let through count, so a refused press never extends
-    the wait.
-    """
-
-    def __init__(
-        self,
-        limit: int = RATE_LIMIT,
-        window: float = RATE_WINDOW_SECONDS,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._limit = limit
-        self._window = window
-        self._clock = clock
-        self._seen: dict[str, deque[float]] = {}
-
-    def allow(self, presser: str) -> bool:
-        now = self._clock()
-        seen = self._seen.setdefault(presser, deque())
-        while seen and now - seen[0] >= self._window:
-            seen.popleft()
-        if len(seen) >= self._limit:
-            return False
-        seen.append(now)
-        return True
 
 
 def _field(value: str) -> str:

@@ -690,9 +690,6 @@ PRESS_NOT_COUNTED = {
     "ledger-write-failed": (
         "This press was passed on, but it may not have been recorded."
     ),
-    "rate-limited": (
-        "This press was not counted: too many presses in a minute, press again shortly."
-    ),
 }
 # Prompt characters per listed row. Long enough to recognise the job you asked
 # for, short enough that ten of them stay one screen.
@@ -1467,7 +1464,6 @@ class SlackFrontend(Frontend):
         self._watermarks_restored = False
         self._failed_events_cache: tuple[Path, FailedSlackEvents] | None = None
         self._press_ledger_cache: tuple[Path, button_presses.PressLedger] | None = None
-        self._press_rate = button_presses.PressRateLimit()
         self._active_channels: dict[str, str] = {}  # channel_id -> last event_ts
         # (channel_id, thread_ts) -> last event_ts. History omits thread replies.
         self._active_threads: dict[tuple[str, str], str] = {}
@@ -2416,15 +2412,6 @@ class SlackFrontend(Frontend):
                 self._spent_menus.pop(next(iter(self._spent_menus)))
         thread_ts = message.get("thread_ts")
         display = (body.get("user") or {}).get("name", "")
-        if not self._press_rate.allow(sender_id):
-            # Unspent again, still before any await, so the same press can be
-            # made once the window has room; the menu is left as it was.
-            self._spent_menus.pop(key, None)
-            drop("rate-limited")
-            await self._respond_ephemeral(
-                response_url, PRESS_NOT_COUNTED["rate-limited"]
-            )
-            return
         # A tap can arrive after a restart or a cap eviction emptied _sessions,
         # so the thread is registered here exactly as a typed message registers
         # it: the route, or send() has nowhere to reply, and the workspace, or
