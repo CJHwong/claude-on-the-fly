@@ -29,7 +29,7 @@ from slack_sdk.http_retry.builtin_async_handlers import (
 )
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
-from claude_on_the_fly import checks, logs, settings
+from claude_on_the_fly import button_presses, checks, logs, settings
 from claude_on_the_fly.agent import (
     DATA_DIR,
     MAX_ATTACHMENT_BYTES,
@@ -680,7 +680,17 @@ def _bot_policy_decision(
 JOB_LIST_LIMIT = 10
 # Cap on remembered tapped suggestion menus. A tap usually retires the menu, so
 # the spent set only grows on marks that failed; the cap bounds it regardless.
+# An evicted press is still a duplicate: the press ledger remembers it.
 SUGGESTION_SPENT_CAP = 500
+# The one line a presser sees, only them, for a press that dispatched nothing.
+PRESS_NOT_COUNTED = {
+    "duplicate": "This press was not counted: it repeats an earlier press.",
+    # Unlike the other two, this press did reach the agent: only its record is
+    # in doubt (a failed fsync can leave the bytes written).
+    "ledger-write-failed": (
+        "This press was passed on, but it may not have been recorded."
+    ),
+}
 # Prompt characters per listed row. Long enough to recognise the job you asked
 # for, short enough that ten of them stay one screen.
 JOB_LIST_PROMPT_CHARS = 80
@@ -911,26 +921,47 @@ def _mention_notice_blocks(
     ]
 
 
-def _retire_suggestion_block(blocks: list[dict], label: str) -> list[dict]:
-    """Rebuild message blocks with the suggestion menu collapsed to a status line.
+def _retire_suggestion_block(
+    blocks: list[dict],
+    label: str,
+    *,
+    mark: str = "✓",
+    block_id: str = "",
+    display: str = "",
+    note: str = "",
+) -> list[dict]:
+    """Rebuild message blocks with the pressed menu collapsed to a status line.
 
-    The whole menu goes on any tap, not just the tapped button: a second click
-    must not send a second message. The context block keeps the ✓ pick visible
-    in the chat as history. The label is the clicked button's own text rather
-    than something parsed out of the message body, so agent-rendered content
-    is never re-read out of the payload.
+    The whole pressed block goes on a tap, not just the tapped button: a second
+    click must not send a second message. With `block_id`, only that actions
+    block retires, and its status line keeps the id as `cotf-retired:<block_id>`
+    so a reader can tell which menu was answered; other menus on the message stay
+    live. Without one (or when no block carries it), every actions block retires,
+    as before. The context block keeps the ✓ pick, and who made it, visible in
+    the chat as history. The label is the clicked button's own text rather than
+    something parsed out of the message body, so agent-rendered content is never
+    re-read out of the payload.
     """
+    text = f"{mark} {label} ({display})" if display else f"{mark} {label}"
+    if note:
+        text = f"{text} — {note}"
+    targeted = bool(block_id) and any(
+        b.get("type") == "actions" and b.get("block_id") == block_id for b in blocks
+    )
     retired: list[dict] = []
     for block in blocks:
-        if block.get("type") != "actions":
+        if block.get("type") != "actions" or (
+            targeted and block.get("block_id") != block_id
+        ):
             retired.append(block)
             continue
-        retired.append(
-            {
-                "type": "context",
-                "elements": [{"type": "mrkdwn", "text": f"✓ {label}"}],
-            }
-        )
+        status: dict = {
+            "type": "context",
+            "elements": [{"type": "mrkdwn", "text": text}],
+        }
+        if targeted:
+            status["block_id"] = f"cotf-retired:{block_id}"
+        retired.append(status)
     return retired
 
 
@@ -1432,6 +1463,7 @@ class SlackFrontend(Frontend):
         self._watermarks_cache: tuple[Path, SlackWatermarks] | None = None
         self._watermarks_restored = False
         self._failed_events_cache: tuple[Path, FailedSlackEvents] | None = None
+        self._press_ledger_cache: tuple[Path, button_presses.PressLedger] | None = None
         self._active_channels: dict[str, str] = {}  # channel_id -> last event_ts
         # (channel_id, thread_ts) -> last event_ts. History omits thread replies.
         self._active_threads: dict[tuple[str, str], str] = {}
@@ -1463,10 +1495,11 @@ class SlackFrontend(Frontend):
             int, deque[tuple[str, str]]
         ] = {}  # session -> FIFO of (channel, ts)
         self._pending_reply_suppressed: dict[int, deque[bool]] = {}
-        # (channel, ts) -> None for suggestion menus already tapped. The menu
-        # retire is a cosmetic chat_update that can fail; this is the
-        # synchronous guard that actually stops a re-tap from sending twice.
-        self._spent_menus: dict[tuple[str, str], None] = {}
+        # (channel, ts, block_id) -> None for suggestion menus already tapped.
+        # The menu retire is a chat_update that can fail; this is the
+        # synchronous guard that stops a re-tap from sending twice, and the press
+        # ledger is its durable half across a restart or a cap eviction.
+        self._spent_menus: dict[tuple[str, str, str], None] = {}
         self._in_flight: dict[int, tuple[str, str]] = {}
         self._in_flight_reply_suppressed: dict[int, bool] = {}
         # session -> (channel, ts, body) of the running turn's progress messages,
@@ -1610,6 +1643,88 @@ class SlackFrontend(Frontend):
             cached = (path, SlackWatermarks(path))
             self._watermarks_cache = cached
         return cached[1]
+
+    @property
+    def _press_ledger(self) -> button_presses.PressLedger:
+        """Counted button presses, one JSON line each, surviving a restart."""
+        path = DATA_DIR / "state" / button_presses.LEDGER_NAME
+        cached = self._press_ledger_cache
+        if cached is None or cached[0] != path:
+            cached = (path, button_presses.PressLedger(path))
+            self._press_ledger_cache = cached
+        return cached[1]
+
+    @property
+    def _press_marker(self) -> Path:
+        return DATA_DIR / "state" / button_presses.MARKER_NAME
+
+    def _record_press(self, record: dict) -> bool:
+        """Append one press to the ledger; False when it was not recorded.
+
+        A press with no channel or message ts has nothing to be keyed on and is
+        not recorded. A failed write also withdraws the start-up marker, so a
+        reader stops trusting a ledger that has stopped recording until a
+        restart proves it writable again.
+        """
+        if not (record["channel"] and record["message_ts"]):
+            return False
+        try:
+            self._press_ledger.append(record)
+        except ValueError as exc:
+            logger.warning("press ledger: could not record press: %s", exc)
+            return False
+        except OSError as exc:
+            logger.warning("press ledger: could not record press: %s", exc)
+            button_presses.withdraw_marker(self._press_marker)
+            return False
+        return True
+
+    def _open_press_ledger(self) -> None:
+        """Create the press ledger if absent, then write the start-up marker.
+
+        The marker is written only once the ledger exists, so its presence says
+        this running process records presses. A failure here costs the ledger,
+        never the connection: presses still dispatch, and each one logs a
+        `ledger-write-failed` drop line. A failure of the marker alone (no
+        `ps`) leaves no marker, and presses are still recorded.
+        """
+        # An old marker goes first, so a failure below leaves none behind.
+        button_presses.withdraw_marker(self._press_marker)
+        try:
+            self._press_ledger.ensure()
+        except OSError as exc:
+            logger.error("press ledger: cannot open at start: %s", exc)
+            return
+        try:
+            button_presses.write_marker(
+                self._press_marker, ledger_name=button_presses.LEDGER_NAME
+            )
+        except button_presses.StartTimeError as exc:
+            logger.error(
+                "press ledger: cannot write the start-up marker, which needs `ps` "
+                "to read this process's start time: %s; no marker written, "
+                "presses are still recorded",
+                exc,
+            )
+        except OSError as exc:
+            logger.error(
+                "press ledger: cannot write the start-up marker: %s; no marker "
+                "written, presses are still recorded",
+                exc,
+            )
+
+    def _press_seen(self, key: tuple[str, str, str]) -> bool:
+        """Whether the ledger already holds `key`.
+
+        A ledger that cannot be read answers False, so duplicate protection is
+        off until it reads again; the start-up marker is withdrawn then, exactly
+        as for a failed append, so readers stop trusting it until a restart.
+        """
+        ledger = self._press_ledger
+        seen = ledger.has(key)
+        if ledger.read_failed:
+            button_presses.withdraw_marker(self._press_marker)
+        return seen
 
     @property
     def _failed_events(self) -> FailedSlackEvents:
@@ -1972,6 +2087,7 @@ class SlackFrontend(Frontend):
 
     async def start(self, on_message: IncomingMessageHandler) -> None:
         self._on_message = on_message
+        self._open_press_ledger()
 
         @self._app.event({"type": "message"})
         async def handle_message(event):
@@ -2282,28 +2398,54 @@ class SlackFrontend(Frontend):
             return
         chat_id = self._session_id_for(body)
         channel = (body.get("channel") or {}).get("id", "")
-        # Slack gives a clicked button no selected state, so the menu is
-        # retired on any tap: the whole actions block collapses to a status
-        # line, so nothing on it can be clicked twice, and the ✓ names the
-        # pick for anyone scrolling back. The retire is cosmetic and can fail
-        # (a transient API error, a dropped scope), so the spent set below is
-        # what actually enforces one tap, one message.
-        ts = (body.get("message") or {}).get("ts", "")
+        # Slack gives a clicked button no selected state, so the pressed menu
+        # is retired on any tap: its actions block collapses to a status line,
+        # so nothing on it can be clicked twice, and the ✓ names the pick and
+        # who made it for anyone scrolling back. The retire can fail (a
+        # transient API error, a dropped scope), so the spent set and the press
+        # ledger below are what actually enforce one press, one message.
+        message = body.get("message") or {}
+        ts = message.get("ts", "")
+        action = actions[0]
+        block_id = action.get("block_id", "")
+        action_ts = action.get("action_ts", "")
+        response_url = body.get("response_url", "")
+
+        def drop(reason: str) -> None:
+            logger.warning(
+                button_presses.drop_line(
+                    reason,
+                    channel=channel,
+                    message_ts=ts,
+                    block_id=block_id,
+                    action_ts=action_ts,
+                    user=sender_id,
+                )
+            )
+
+        # The key is checked and marked before the first `await`, so two
+        # presses delivered together cannot both pass: the second finds the
+        # first's mark even when the first is suspended later (registering an
+        # unknown thread, below). From the ledger append to the dispatch nothing
+        # awaits.
+        key = (channel, ts, block_id)
         if channel and ts:
-            key = (channel, ts)
-            if key in self._spent_menus:
-                logger.info("slack: suggestion on %s already spent, dropping", key)
+            if key in self._spent_menus or self._press_seen(key):
+                drop("duplicate")
+                await self._respond_ephemeral(
+                    response_url, PRESS_NOT_COUNTED["duplicate"]
+                )
                 return
             self._spent_menus[key] = None
             if len(self._spent_menus) > SUGGESTION_SPENT_CAP:
                 self._spent_menus.pop(next(iter(self._spent_menus)))
-        await self._retire_suggestion_menu(body, label)
+        thread_ts = message.get("thread_ts")
+        display = (body.get("user") or {}).get("name", "")
         # A tap can arrive after a restart or a cap eviction emptied _sessions,
         # so the thread is registered here exactly as a typed message registers
         # it: the route, or send() has nowhere to reply, and the workspace, or
         # the turn runs in `slack/<session key>` instead of the conversation's
         # directory. The tap carries who pressed it, which is all a DM needs.
-        thread_ts = (body.get("message") or {}).get("thread_ts")
         if chat_id in self._workspace_names:
             self._remember_session(chat_id, channel, thread_ts)
         else:
@@ -2313,7 +2455,32 @@ class SlackFrontend(Frontend):
         # turn's reactions with its own message instead of the next one's.
         self._pending_msg.setdefault(chat_id, deque()).append((channel, ts))
         self._pending_reply_suppressed.setdefault(chat_id, deque()).append(False)
-        display = (body.get("user") or {}).get("name", "")
+        # From the append to the dispatch nothing awaits, so a stop or a crash
+        # cannot leave a recorded press that never reached the agent; the
+        # retire, the one slow Slack call, goes last.
+        recorded = self._record_press(
+            {
+                "v": button_presses.LEDGER_VERSION,
+                "press_id": uuid4().hex,
+                "action_ts": action_ts,
+                "recorded_at": datetime.now(UTC).isoformat(),
+                "team_id": (body.get("team") or {}).get("id", ""),
+                "api_app_id": body.get("api_app_id", ""),
+                "user_id": sender_id,
+                "display": display,
+                "channel": channel,
+                "message_ts": ts,
+                "thread_ts": thread_ts or ts,
+                "message_user": message.get("user", ""),
+                "message_bot_id": message.get("bot_id", ""),
+                "block_id": block_id,
+                "action_id": action.get("action_id", ""),
+                "value": action.get("value", ""),
+                "label": label,
+            }
+        )
+        if not recorded:
+            drop("ledger-write-failed")
         # THE INBOUND LOG LINE, in the same shape and at the same moment a typed
         # message writes one: at dispatch, so a tap the gate above dropped leaves
         # no line, exactly as a dropped message leaves none.
@@ -2339,6 +2506,19 @@ class SlackFrontend(Frontend):
         # queued behind a running turn must be counted before the next gate check.
         self._charge_turn(chat_id)
         await self._on_message(chat_id, f"{sender_marker(sender_id, display)} {label}")
+        if not recorded:
+            await self._respond_ephemeral(
+                response_url, PRESS_NOT_COUNTED["ledger-write-failed"]
+            )
+        if not await self._retire_suggestion_menu(
+            body,
+            label,
+            mark="✓" if recorded else "⚠",
+            note="" if recorded else "not recorded",
+            block_id=block_id,
+            display=display,
+        ):
+            drop("retire-failed")
 
     async def _on_continue_action(self, body: dict) -> None:
         """Resume a gated thread from the gate notice's Continue button, and run
@@ -2500,8 +2680,54 @@ class SlackFrontend(Frontend):
         except Exception as exc:
             logger.warning("delete_ephemeral: could not reach response_url: %s", exc)
 
-    async def _retire_suggestion_menu(self, body: dict, label: str) -> None:
-        """Rewrite the clicked message, collapsing the menu to a status line."""
+    async def _respond_ephemeral(self, response_url: str, text: str) -> None:
+        """Answer a press with one line only the presser sees.
+
+        Through the interaction's `response_url`, under the app's own identity,
+        with `replace_original` off so the message pressed stays as it is.
+        Best-effort and logged on failure, like `_delete_ephemeral`.
+        """
+        if not response_url:
+            logger.warning("respond_ephemeral: no response_url on the payload")
+            return
+        payload = {
+            "response_type": "ephemeral",
+            "replace_original": False,
+            "text": text,
+        }
+        try:
+            async with (
+                aiohttp.ClientSession() as session,
+                session.post(response_url, json=payload) as resp,
+            ):
+                if resp.status >= 400:
+                    logger.warning(
+                        "respond_ephemeral: response_url returned %s: %s",
+                        resp.status,
+                        await resp.text(),
+                    )
+        except Exception as exc:
+            logger.warning("respond_ephemeral: could not reach response_url: %s", exc)
+
+    async def _retire_suggestion_menu(
+        self,
+        body: dict,
+        label: str,
+        *,
+        mark: str = "✓",
+        block_id: str = "",
+        display: str = "",
+        note: str = "",
+    ) -> bool:
+        """Rewrite the clicked message, collapsing the pressed menu to a status line.
+
+        `mark` leads the line: ✓ for a counted pick, anything else for one that
+        was not, so a reader scrolling back never takes one for the other.
+        Returns whether the pressed block was retired as asked: False when the
+        payload was incomplete, the update failed, or no block carried
+        `block_id`. In that last case nothing is retired: collapsing every menu
+        would put a check on menus nobody answered.
+        """
         message = body.get("message") or {}
         channel = (body.get("channel") or {}).get("id", "")
         ts = message.get("ts", "")
@@ -2517,7 +2743,16 @@ class SlackFrontend(Frontend):
                 ts,
                 "yes" if blocks else "no",
             )
-            return
+            return False
+        if block_id and not any(
+            b.get("type") == "actions" and b.get("block_id") == block_id for b in blocks
+        ):
+            logger.warning(
+                "slack: cannot retire suggestion menu, no block %r on %s",
+                block_id,
+                ts,
+            )
+            return False
         try:
             await self._app.client.chat_update(
                 channel=channel,
@@ -2530,12 +2765,21 @@ class SlackFrontend(Frontend):
                 # for older messages still sitting in history with full-length
                 # text.
                 text=fit_text_field(message.get("text", "")),
-                blocks=_retire_suggestion_block(blocks, label),
+                blocks=_retire_suggestion_block(
+                    blocks,
+                    label,
+                    mark=mark,
+                    block_id=block_id,
+                    display=display,
+                    note=note,
+                ),
             )
         except Exception as exc:
-            # The label is routed regardless; only the cosmetic mark failed,
-            # and the spent set keeps a re-tap from dispatching twice.
+            # The label is routed regardless; only the mark failed, and the
+            # spent set keeps a re-tap from dispatching twice.
             logger.warning("slack: could not retire suggestion menu: %s", exc)
+            return False
+        return True
 
     def _session_id_for(self, body: dict) -> int:
         """The chat whose thread a button lives in.
