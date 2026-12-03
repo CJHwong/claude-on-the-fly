@@ -21,7 +21,8 @@ fresh file, and the whole old file becomes the one backup `<name>.1`, replacing
 any earlier backup. Only the live file is read for duplicates, so a press older
 than the kept lines can count again if its menu is still live; a retired menu
 has no buttons left to press, so that needs a retire that failed thousands of
-presses earlier.
+presses earlier. Rotation needs hard links: where one fails, rotation is off for
+the rest of the process and the file grows past the limit.
 
 A press that was refused or only partly handled leaves one structured log line
 (`drop_line`), one reason per line, so another tool can find and explain it.
@@ -99,6 +100,9 @@ class PressLedger:
         # True while the last read of the file failed: duplicate protection is
         # then off, and the caller is expected to stop vouching for the ledger.
         self.read_failed = False
+        # Set once a hard link to the backup name has failed: retrying would
+        # fail the same way on every append past the limit.
+        self._rotation_off = False
 
     @property
     def backup(self) -> Path:
@@ -145,7 +149,8 @@ class PressLedger:
             try:
                 row = json.loads(line.decode("utf-8"))
                 keys.add((row["channel"], row["message_ts"], row["block_id"]))
-            except (ValueError, TypeError, KeyError):
+            # RecursionError: a long run of "[" nests past the parser's limit.
+            except (ValueError, TypeError, KeyError, RecursionError):
                 skipped += 1
         if skipped:
             logger.warning(
@@ -186,8 +191,26 @@ class PressLedger:
         live path. A failure anywhere leaves the live file as it was (logged),
         and the press that triggered it stays recorded.
         """
+        if self._rotation_off:
+            return
         temporary = self.path.with_name(f".{self.path.name}.tmp")
         backup_temporary = self.path.with_name(f".{self.backup.name}.tmp")
+        # The link comes first, so a filesystem without hard links costs one
+        # failed call here and never a written and fsynced copy; rotation is
+        # then off for the rest of this process, and the size bound with it.
+        try:
+            backup_temporary.unlink(missing_ok=True)
+            os.link(self.path, backup_temporary)
+        except OSError as exc:
+            self._rotation_off = True
+            logger.warning(
+                "press ledger: cannot rotate %s: cannot hard-link it to the backup "
+                "name: %s; rotation is off for this process, so the ledger grows "
+                "past its limit until a restart",
+                self.path,
+                exc,
+            )
+            return
         try:
             raw = self.path.read_bytes()
             # Complete lines only: a torn tail stays in the backup.
@@ -210,9 +233,11 @@ class PressLedger:
             # If the last replace below fails, the backup is a second name for
             # the live file and grows with it until the next rotation; nothing
             # is lost either way.
-            backup_temporary.unlink(missing_ok=True)
-            os.link(self.path, backup_temporary)
             os.replace(backup_temporary, self.backup)
+            # When `.1` already is a name of the live file (that same failure,
+            # or a crash between the two replaces), POSIX makes the replace a
+            # no-op and the temporary name would stay as a hidden full copy.
+            backup_temporary.unlink(missing_ok=True)
             os.replace(temporary, self.path)
             _fsync_dir(self.path.parent)
         except OSError as exc:
@@ -274,12 +299,16 @@ class PressLedger:
 _ISO_SECONDS = "%Y-%m-%dT%H:%M:%SZ"
 
 
+class StartTimeError(OSError):
+    """`ps` could not give this process's start time, so no marker is written."""
+
+
 def process_started_at(pid: int) -> str:
     """The OS's start time for `pid`, UTC, to the second, as `ps` reports it.
 
     Depends on the `ps` binary on PATH. Read with `ps -o lstart=` under
     `TZ=UTC0` and `LC_ALL=C`, so a reader that asks `ps` the same way gets the
-    same string for the same process. Raises OSError when it cannot be read or
+    same string for the same process. Raises StartTimeError (an OSError) when it cannot be read or
     parsed (no `ps` included); the caller then writes no marker, while presses
     are still recorded in the ledger.
     """
@@ -295,7 +324,7 @@ def process_started_at(pid: int) -> str:
         ).stdout.strip()
         started = datetime.strptime(out, "%a %b %d %H:%M:%S %Y")
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        raise OSError(f"cannot read the start time of pid {pid}: {exc}") from exc
+        raise StartTimeError(f"cannot read the start time of pid {pid}: {exc}") from exc
     return started.strftime(_ISO_SECONDS)
 
 

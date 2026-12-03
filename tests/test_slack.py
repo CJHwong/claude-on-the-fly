@@ -8968,7 +8968,10 @@ class TestButtonPressLedger:
         assert status["block_id"] == "cotf-retired:menu-a"
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root is never refused a read")
-    async def test_an_unreadable_ledger_withdraws_the_marker(self, frontend):
+    async def test_an_unreadable_unwritable_ledger_withdraws_the_marker(self, frontend):
+        # The combined case: with mode 000 the append fails too, so this passes
+        # even without the read-path withdrawal. The next test, whose append
+        # lands, is the one that proves the read path on its own.
         frontend._open_press_ledger()
         marker = self._ledger_path().parent / "slack.button-presses.marker.json"
         assert marker.exists()
@@ -9132,6 +9135,21 @@ class TestPressLedgerAtStart:
             "`ps`" in e and "no marker written" in e and "still recorded" in e
             for e in errors
         ), errors
+
+    async def test_a_marker_failure_not_from_ps_gives_the_real_error(
+        self, frontend, caplog, monkeypatch
+    ):
+        def full(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(slack_mod.button_presses, "write_marker", full)
+        with caplog.at_level(logging.ERROR):
+            await self._start(frontend)
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert any(
+            "No space left on device" in e and "no marker written" in e for e in errors
+        ), errors
+        assert not any("`ps`" in e for e in errors), errors
 
     async def test_no_marker_when_the_ledger_cannot_be_made(self, frontend):
         self._state().mkdir(parents=True)

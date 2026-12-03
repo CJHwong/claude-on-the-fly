@@ -98,6 +98,18 @@ class TestPressLedger:
         assert "press ledger: cannot read" in caplog.text
         assert ledger.read_failed
 
+    def test_a_deeply_nested_line_costs_only_its_own_line(self, tmp_path, caplog):
+        # json.loads recurses per bracket, so a long run of "[" raises
+        # RecursionError, which is not a ValueError.
+        path = tmp_path / "presses.jsonl"
+        path.write_text("[" * 200_000 + "\n" + json.dumps(_record()) + "\n")
+        ledger = PressLedger(path)
+        with caplog.at_level(logging.WARNING):
+            assert ledger.has(("C1", "99.1", "menu-a"))
+            assert ledger.has(("C1", "99.1", "menu-a"))
+        assert not ledger.read_failed
+        assert "press ledger: skipped 1 malformed line(s)" in caplog.text
+
     def test_a_successful_read_clears_read_failed(self, tmp_path):
         path = tmp_path / "presses.jsonl"
         path.mkdir()
@@ -347,6 +359,53 @@ class TestRotation:
         assert not self._backup(path).exists()
         assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
 
+    def test_no_hard_links_stops_rotating_for_this_process(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        # Without hard links every append past the limit would otherwise write
+        # and fsync the kept half again, only to fail at the link.
+        path = tmp_path / "presses.jsonl"
+        ledger = self._ledger(path)
+        links: list[str] = []
+        opened: list[str] = []
+        real_open = os.open
+
+        def failing(src, dst):
+            links.append(str(dst))
+            raise OSError("no hard links here")
+
+        def tracking_open(target, *args, **kwargs):
+            opened.append(str(target))
+            return real_open(target, *args, **kwargs)
+
+        monkeypatch.setattr(button_presses.os, "link", failing)
+        monkeypatch.setattr(button_presses.os, "open", tracking_open)
+        with caplog.at_level(logging.WARNING):
+            self._fill(ledger, 40)
+        assert len(links) == 1
+        assert not [o for o in opened if o.endswith(".tmp")]
+        assert caplog.text.count("press ledger: cannot rotate") == 1
+        assert "rotation is off for this process" in caplog.text
+        assert len([x for x in path.read_text().split("\n") if x]) == 40
+
+    def test_a_backup_already_linked_to_the_live_file_leaves_no_hidden_copy(
+        self, tmp_path
+    ):
+        # The state a crash between the two renames, or a failed final rename,
+        # leaves: `.1` is a second name for the live file. Renaming one name of
+        # a file onto another is a no-op under POSIX, so the temporary name
+        # would otherwise survive as a hidden full copy.
+        path = tmp_path / "presses.jsonl"
+        ledger = self._ledger(path)
+        self._fill(ledger, 5)
+        os.link(path, self._backup(path))
+        self._fill(ledger, 20)
+        assert sorted(p.name for p in tmp_path.iterdir()) == [
+            "presses.jsonl",
+            "presses.jsonl.1",
+        ]
+        assert self._backup(path).stat().st_ino != path.stat().st_ino
+
 
 class TestMarker:
     def test_the_marker_names_this_process_and_its_os_start_time(self, tmp_path):
@@ -375,7 +434,7 @@ class TestMarker:
 
         monkeypatch.setattr(button_presses.subprocess, "run", broken)
         path = tmp_path / "marker.json"
-        with pytest.raises(OSError, match="start time"):
+        with pytest.raises(button_presses.StartTimeError, match="start time"):
             write_marker(path, ledger_name="presses.jsonl")
         assert not path.exists()
 
@@ -385,7 +444,7 @@ class TestMarker:
             "run",
             lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "not a date\n", ""),
         )
-        with pytest.raises(OSError, match="start time"):
+        with pytest.raises(button_presses.StartTimeError, match="start time"):
             write_marker(tmp_path / "marker.json", ledger_name="presses.jsonl")
 
     def test_the_start_time_is_read_in_utc(self, monkeypatch):

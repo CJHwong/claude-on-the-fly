@@ -1699,11 +1699,17 @@ class SlackFrontend(Frontend):
             button_presses.write_marker(
                 self._press_marker, ledger_name=button_presses.LEDGER_NAME
             )
-        except OSError as exc:
+        except button_presses.StartTimeError as exc:
             logger.error(
                 "press ledger: cannot write the start-up marker, which needs `ps` "
                 "to read this process's start time: %s; no marker written, "
                 "presses are still recorded",
+                exc,
+            )
+        except OSError as exc:
+            logger.error(
+                "press ledger: cannot write the start-up marker: %s; no marker "
+                "written, presses are still recorded",
                 exc,
             )
 

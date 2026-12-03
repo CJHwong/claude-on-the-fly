@@ -21,12 +21,6 @@ that to another directory, which is how a second daemon gets its own config, its
 own credentials, and its own heartbeat and pid files instead of fighting the
 first for all three.
 
-A Slack daemon always keeps a press ledger, `state/slack.button-presses.jsonl`, with
-no setting to turn it off: one line per counted suggestion-button press, storing the
-presser's user id, display name and the button text on disk (mode 0600). Past 8 MiB it
-keeps its newest 4 MiB and the whole old file becomes one backup,
-`slack.button-presses.jsonl.1`.
-
 It has to be a real environment variable, not a setting in `config.yaml` or
 `.env`: both files live inside the data directory, so a file in the directory
 cannot point at the directory. An empty value behaves like an absent one.
@@ -51,6 +45,14 @@ See [authentication boundaries](../explanation/security-model.md#authentication-
 before relying on OAuth-based backends.
 
 `DEBUG` logs include message text and vendor payloads. Treat them as sensitive.
+
+A Slack daemon also keeps a press ledger in its data directory,
+`state/slack.button-presses.jsonl`, at every log level and with no setting to turn it
+off: one line per counted suggestion-button press, storing the presser's user id,
+display name and the button text on disk (mode 0600). Past 8 MiB it keeps its newest
+4 MiB and the whole old file becomes one backup, `slack.button-presses.jsonl.1`. On a
+filesystem without hard links it cannot rotate, logs one warning per process, and
+grows past that limit.
 
 Legacy names such as `SLACK_USER_TOKEN`, `SLACK_BOT_TOKEN`, and environment forms of
 `config.yaml` settings remain compatibility inputs, not the current configuration API.
