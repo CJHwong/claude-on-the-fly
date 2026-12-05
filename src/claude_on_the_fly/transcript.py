@@ -336,9 +336,9 @@ def _find_codex_rollout_by_cwd(
     thread id (and we only persist the uuid->thread mapping) after the first
     turn finishes, so a fresh session has no mapping to look up yet.
 
-    Bounded for a 1Hz caller: cheap stat-filter to recently-written rollouts (a
-    live run keeps its mtime current), then read only the freshest candidate's
-    first line. Old rollouts are skipped without being opened.
+    For the 1Hz caller, stat-filter to recently-written rollouts, then read
+    their first lines newest first. A concurrent turn in a different workspace
+    may be newer than the completed rollout this caller is waiting for.
 
     A workspace is shared by every thread of one conversation, so the cwd alone
     no longer names one session. `exclude` holds the rollouts that existed when
@@ -347,7 +347,7 @@ def _find_codex_rollout_by_cwd(
     if not cwd:
         return None
     cutoff = time.time() - max_age_s
-    freshest: tuple[float, Path] | None = None
+    candidates: list[tuple[float, Path]] = []
     for path in _iter_rollouts("**/rollout-*.jsonl"):
         if path in exclude:
             continue
@@ -355,18 +355,17 @@ def _find_codex_rollout_by_cwd(
             mtime = path.stat().st_mtime
         except OSError:
             continue
-        if mtime < cutoff:
+        if mtime >= cutoff:
+            candidates.append((mtime, path))
+    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+    for _, path in candidates:
+        meta = _read_first_jsonl(path)
+        if meta is None or meta.get("type") != "session_meta":
             continue
-        if freshest is None or mtime > freshest[0]:
-            freshest = (mtime, path)
-    if freshest is None:
-        return None
-    meta = _read_first_jsonl(freshest[1])
-    if meta is None or meta.get("type") != "session_meta":
-        return None
-    recorded = (meta.get("payload") or {}).get("cwd")
-    if isinstance(recorded, str) and _same_dir(recorded, cwd):
-        return freshest[1]
+        payload = meta.get("payload")
+        recorded = payload.get("cwd") if isinstance(payload, dict) else None
+        if isinstance(recorded, str) and _same_dir(recorded, cwd):
+            return path
     return None
 
 
@@ -789,12 +788,9 @@ _PAYLOAD_PATTERN = re.compile(r"[\w./~-]+\.(?:py|sh)\b")
 def _find_finished_rollout_by_cwd(cwd: str, *, max_age_s: float) -> Path | None:
     """The rollout a *finished* run wrote for a workspace, newest first.
 
-    Deliberately not `_find_codex_rollout_by_cwd`, which reads only the single
-    freshest rollout in the store. That is right for its 1Hz live tailer, where
-    the run being watched is by definition the freshest file. It is wrong here:
-    a failed run is diagnosed after the fact, and on a host firing cron every
-    15 minutes several newer rollouts already exist. Checking only the freshest
-    found nothing on every real failure it was tried against.
+    Diagnosis runs after the fact and looks further back than live discovery.
+    On a busy host, many other workspaces may have written newer rollouts by
+    the time the failure is diagnosed.
 
     So this walks candidates newest first and stops at the first cwd match,
     reading one line each. It runs once per failed job rather than every
