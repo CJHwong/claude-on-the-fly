@@ -1088,15 +1088,24 @@ class TestFindCodexRolloutByCwd:
         self._rollout(codex_sessions_dir, "stale", "/ws", age_s=1000)
         assert transcript._find_codex_rollout_by_cwd("/ws") is None
 
-    def test_the_freshest_rollout_belonging_to_another_workspace_is_refused(
+    def test_a_newer_rollout_from_another_workspace_does_not_hide_this_one(
         self, codex_sessions_dir
     ):
-        """Only the freshest candidate is read, so a match for a different cwd means
-        no answer rather than falling back to an older rollout: attaching to another
-        workspace's session is worse than attaching to none."""
-        self._rollout(codex_sessions_dir, "mine", "/ws", age_s=10)
+        mine = self._rollout(codex_sessions_dir, "mine", "/ws", age_s=10)
         self._rollout(codex_sessions_dir, "theirs", "/other")
-        assert transcript._find_codex_rollout_by_cwd("/ws") is None
+        assert transcript._find_codex_rollout_by_cwd("/ws") == mine
+
+    def test_discovery_skips_an_incomplete_newer_rollout_and_excludes_old_turns(
+        self, codex_sessions_dir
+    ):
+        mine = self._rollout(codex_sessions_dir, "mine", "/ws", age_s=10)
+        excluded = self._rollout(codex_sessions_dir, "excluded", "/ws", age_s=5)
+        incomplete = self._rollout(codex_sessions_dir, "incomplete", "/ws")
+        incomplete.write_text("")
+        assert (
+            transcript._find_codex_rollout_by_cwd("/ws", exclude=frozenset({excluded}))
+            == mine
+        )
 
     def test_a_rollout_that_cannot_be_stated_is_skipped(
         self, codex_sessions_dir, monkeypatch
