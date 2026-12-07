@@ -2540,7 +2540,7 @@ class TestSuccessMarker:
     @pytest.mark.parametrize(
         ("producer", "body", "expected_ok"),
         [
-            (False, " \n\r\nCACHE_PUBLISHED\r\nGeneration 14", True),
+            (False, " \n\r\nCACHE_PUBLISHED  \r\nGeneration 14", True),
             (False, "CACHE_PUBLISHED_PARTIAL\nGeneration 14", False),
             (True, "Cache publication failed\nCACHE_PUBLISHED", False),
             (True, "CACHE_PUBLISHED", True),

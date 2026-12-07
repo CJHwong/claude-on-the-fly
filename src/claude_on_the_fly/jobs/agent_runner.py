@@ -135,7 +135,11 @@ def _evaluate_response(job: Job, response: agent.Response) -> Result:
         first_line = next(
             (line for line in response.body.splitlines() if line.strip()), None
         )
-        if first_line != job.success_marker:
+        # Markdown hard breaks can add trailing spaces to a standalone marker.
+        if first_line is None or (
+            first_line != job.success_marker
+            and first_line.rstrip(" \t") != job.success_marker
+        ):
             return Result(
                 ok=False,
                 text=f"Job missing success marker {job.success_marker!r} on the first nonblank reply line.\n{response.body}",

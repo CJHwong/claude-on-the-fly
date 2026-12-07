@@ -721,7 +721,7 @@ class TestMinToolCalls:
             return await runner.run(_job("p", **job_kwargs))
 
     @pytest.mark.parametrize(
-        "body", ["", "  \n", "OK ", " OK", "ok", "OKAY", "no\nOK", "**OK**"]
+        "body", ["", "  \n", " OK", "ok", "OKAY", "no\nOK", "**OK**", "OK details"]
     )
     async def test_missing_exact_marker_fails_even_above_the_tool_floor(
         self, tmp_path: Path, body: str
@@ -736,6 +736,17 @@ class TestMinToolCalls:
         assert result.tool_calls == 3
         assert "OK" in result.text
         assert result.text.endswith(body)
+
+    @pytest.mark.parametrize(
+        ("marker", "body"),
+        [("OK", " \nOK  \nDetails"), ("OK", "OK\t"), ("OK ", "OK \nDetails")],
+    )
+    async def test_marker_matches_with_trailing_whitespace(
+        self, tmp_path: Path, marker: str, body: str
+    ):
+        result = await self._run(tmp_path, Response(body=body), success_marker=marker)
+        assert result.ok is True
+        assert result.text == body
 
     async def test_a_marker_cannot_bypass_the_tool_floor(self, tmp_path: Path):
         result = await self._run(
