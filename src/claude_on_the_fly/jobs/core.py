@@ -21,7 +21,7 @@ from typing import Any, Protocol, TypeGuard, runtime_checkable
 
 
 def valid_success_marker(value: object) -> TypeGuard[str]:
-    """A marker must be able to match one nonblank line without normalization."""
+    """A configured marker must be a single nonblank line."""
     return (
         isinstance(value, str) and bool(value.strip()) and value.splitlines() == [value]
     )

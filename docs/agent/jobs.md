@@ -29,9 +29,10 @@ One worker drains both producers, so delivery fans back out by where a job came 
 
 `Result` carries `ok`, `text`, and `tool_calls` — how many tool calls the run made. The count defaults to 0, so a runner that cannot know it constructs a `Result` from `ok` and `text` alone. It exists because a run that answers without acting raises nothing and so used to be recorded as a success: `Job.min_tool_calls` is the per-job floor, and `agent_runner` returns `ok=False` when the run's count is below it. See [cron.md](cron.md) for why that floor is per entry and off by default.
 
-For a job carrying `success_marker`, the agent runner also compares the first
-nonblank line of the final reply with that literal marker. Both optional checks feed
-the same `Result`. The worker handles notification, recording, and alerts once.
+For a job carrying `success_marker`, the agent runner compares the first nonblank
+line of the final reply with the configured marker. It tries the exact line and
+the line with trailing spaces and tabs removed. Both optional checks feed the
+same `Result`. The worker handles notification, recording, and alerts once.
 
 A `Job` carries an opaque `origin` dict. The core, the queue, and the worker pass it through untouched; only the notifier reads it. That is what keeps vendor vocabulary (`channel`, `thread_ts`) out of the core.
 

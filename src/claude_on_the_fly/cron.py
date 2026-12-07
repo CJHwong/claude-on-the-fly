@@ -163,9 +163,10 @@ EXAMPLE_YAML = """\
 #                    fires while the daemon was stopped fires ONCE, for the latest
 #                    missed time, if that time is inside the window. Missed fires
 #                    are logged and alerted either way. Not allowed with 'at'.
-#   success_marker   require this exact first nonblank line in the agent's final
-#                    reply. Set on a prompt or producer and tell the prompt when
-#                    to emit the marker. Omit to accept any reply text.
+#   success_marker   require this marker on the first nonblank line of the
+#                    agent's final reply. The worker allows trailing spaces or
+#                    tabs on a marker configured without them. Set on a prompt
+#                    or producer. Omit to accept any reply text.
 #   min_tool_calls   fewest tool calls a fire must make to count as a success;
 #                    default 0, meaning no floor. A run below it is recorded
 #                    FAILED and alerts, which is how an agent that refused or
