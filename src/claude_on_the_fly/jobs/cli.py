@@ -23,6 +23,7 @@ import signal
 import sys
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
@@ -215,6 +216,29 @@ def _running_jobs(runner: OrchestratorAgentRunner) -> dict:
     }
 
 
+def _startup_sweeps(ledger: ProcessLedger) -> tuple[int, list[Path]]:
+    """Run the startup sweeps in order. Returns (orphans killed, workspaces retired).
+
+    Blocking. Call it off the event loop. The order is the one the worker always
+    had: orphaned process groups first, since `recover_stale` would otherwise
+    re-run a job whose first copy is still executing.
+
+    Panes this worker's last life left behind come second. It is the same
+    startup-is-the-cadence argument, and a pane is a child of cotf's tmux server
+    rather than of this worker, so the process ledger never saw it. Only
+    `cotf-job-`: chat panes belong to the orchestrator, which reaps its own.
+
+    Retention for finished one-shot workspaces comes last. The sweep is bounded
+    by what one worker's lifetime accumulated, and a worker that never restarts is
+    not accumulating either. It runs before the loop claims anything, so a long
+    rmtree cannot compete with a running job for the disk.
+    """
+    killed = ledger.sweep()
+    tmux.sweep(tmux.JOB_SESSION_PREFIX)
+    retired = sweep_run_workspaces(agent.DATA_DIR, days=_workspace_keep_days())
+    return killed, retired
+
+
 async def _run(token: str) -> None:
     """Wire the heartbeat + signal handlers, and drive the worker loop until
     stopped; then tear the heartbeat down."""
@@ -259,11 +283,26 @@ async def _run(token: str) -> None:
             token, settings.environment(), brokers
         )
 
+        # The heartbeat comes first. The starter (`supervisor.spawn`) kills a
+        # daemon that has not heartbeated within DEFAULT_SPAWN_TIMEOUT_S (20s), and
+        # the retention sweep below took about 70s on a real install: the worker was
+        # killed mid-sweep and no follow-up ran until someone restarted it by hand.
+        # The composition root knows the runner is the concrete
+        # OrchestratorAgentRunner (build_components constructs it); the port type
+        # only promises `run`, so the in_flight access needs the cast.
+        heartbeat.set_extra_provider(
+            lambda: _running_jobs(cast(OrchestratorAgentRunner, runner))
+        )
+        heartbeat_task = asyncio.create_task(heartbeat.run())
+
         # Reap what a previous worker orphaned, before anything claims work:
         # run_loop's first act is recover_stale, and re-running a job whose earlier
         # copy is still executing is exactly what this prevents.
         ledger = ProcessLedger(agent.DATA_DIR / "jobs" / LEDGER_NAME)
-        killed = ledger.sweep()
+        # Off the event loop. The sweeps block, and a blocked loop cannot run the
+        # heartbeat task above, so starting it first would change nothing. Awaited,
+        # so nothing claims a job until all three are done.
+        killed, retired = await asyncio.to_thread(_startup_sweeps, ledger)
         if killed:
             logger.warning(
                 "claude-jobs: reaped %d orphaned agent process group(s) from a "
@@ -272,32 +311,12 @@ async def _run(token: str) -> None:
             )
         agent.add_process_listener(ledger.on_process)
         listener_attached = True
-
-        # Panes this worker's last life left behind. Beside the workspace sweep
-        # because it is the same startup-is-the-cadence argument, and a pane is a
-        # child of cotf's tmux server rather than of this worker, so the process
-        # ledger above never saw it. Only `cotf-job-`: chat panes belong to the
-        # orchestrator, which reaps its own on its own restart.
-        tmux.sweep(tmux.JOB_SESSION_PREFIX)
-
-        # Retention for finished one-shot workspaces. Startup is the whole cadence:
-        # the sweep is bounded by what one worker's lifetime accumulated, and a worker
-        # that never restarts is not accumulating either. Before the loop claims
-        # anything, so a long rmtree cannot compete with a running job for the disk.
-        retired = sweep_run_workspaces(agent.DATA_DIR, days=_workspace_keep_days())
         if retired:
             logger.info(
                 "claude-jobs: retired %d finished job workspace(s) past retention",
                 len(retired),
             )
 
-        # The composition root knows the runner is the concrete
-        # OrchestratorAgentRunner (build_components constructs it); the port type
-        # only promises `run`, so the in_flight access needs the cast.
-        heartbeat.set_extra_provider(
-            lambda: _running_jobs(cast(OrchestratorAgentRunner, runner))
-        )
-        heartbeat_task = asyncio.create_task(heartbeat.run())
         concurrency = _concurrency()
         logger.info(
             "claude-jobs: started (poll every %.1fs, up to %d job(s) at once)",

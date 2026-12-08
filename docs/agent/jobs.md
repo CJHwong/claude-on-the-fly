@@ -137,6 +137,10 @@ It is here because this worker spawns jailed agents through `agent.run` exactly 
 
 A failure is **fatal** — `_cmd_run` returns 2 with one line on stderr, the same shape as the already-running and no-token refusals, so the supervisor treats all three alike. Nobody watching is the argument *for* that: the worker runs `bypassPermissions` turns against whatever a producer queued. The queue is durable and the jobs wait, so a refusal costs a restart; a start on an unverified boundary cannot be undone once the reads have happened. See [broker.md](broker.md) for the outcomes and for why the cron producer is not gated.
 
+## The heartbeat comes before the startup sweeps
+
+`_run` starts the heartbeat task before the orphan, tmux and workspace sweeps, and runs the three through `asyncio.to_thread` (`_startup_sweeps`). Both halves are needed. `supervisor.spawn` kills a daemon that has not heartbeated within `DEFAULT_SPAWN_TIMEOUT_S` (20s), and the workspace sweep took about 70s on a real install, so a worker that swept first was killed mid-sweep and nothing drained the queue until a manual restart. The sweeps block, so starting the task first is not enough: a blocked loop never runs it. The worker still claims nothing until all three finish, because the call is awaited. The jail check and the broker start stay before the heartbeat, so a refused boundary still exits before anything reports the worker alive.
+
 ## Orphaned agent processes
 
 `agent._exec` spawns the CLI with `start_new_session=True` so one `killpg` reaps the CLI *and* every tool subprocess it forked. The cost: the child is unreachable from the parent's group, and `supervisor.stop()` signals the worker pid alone before SIGKILLing it after a five-second grace. A worker that misses that window would leave a full agent CLI running with no parent and no record of its pid.
