@@ -523,6 +523,62 @@ class TestRunLoopWiring:
         ]
         assert handed == [fake]
 
+    async def test_the_heartbeat_lands_while_the_startup_sweeps_are_still_running(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """The starter kills a daemon with no heartbeat after 20s, and a real
+        retention sweep took about 70s. The sweeps block, so the heartbeat can
+        only be written while they run if they run off the event loop."""
+        import time
+        from unittest.mock import MagicMock
+
+        from claude_on_the_fly.heartbeat import HeartbeatWriter
+
+        real_writer = HeartbeatWriter
+        state_dir = tmp_path / "state"
+        heartbeat_file = state_dir / "jobs.json"
+        monkeypatch.setattr(
+            cli,
+            "HeartbeatWriter",
+            lambda role, **_kw: real_writer(role, state_dir=state_dir, interval_s=0.05),
+        )
+        monkeypatch.setattr(
+            cli,
+            "build_components",
+            lambda *_a: (MagicMock(), MagicMock(), MagicMock(), MagicMock(), None),
+        )
+        # Each sweep stands in for the slow one: it holds its thread for 0.3s,
+        # then records whether the worker was already heartbeating.
+        beating_during: dict[str, bool] = {}
+
+        def slow(name: str, result):
+            def sweep(*_args, **_kwargs):
+                time.sleep(0.3)
+                beating_during[name] = heartbeat_file.is_file()
+                return result
+
+            return sweep
+
+        ledger = MagicMock()
+        ledger.sweep.side_effect = slow("ledger", 0)
+        monkeypatch.setattr(cli, "ProcessLedger", lambda _path: ledger)
+        monkeypatch.setattr(cli.tmux, "sweep", slow("tmux", 0))
+        monkeypatch.setattr(cli, "sweep_run_workspaces", slow("workspaces", []))
+        order: list[str] = []
+
+        async def fake_run_loop(*_args, **_kwargs):
+            order.append("run_loop")
+            order.append("swept" if len(beating_during) == 3 else "unswept")
+
+        monkeypatch.setattr(cli, "run_loop", fake_run_loop)
+
+        await cli._run("xoxb-token")
+
+        assert beating_during == {"ledger": True, "tmux": True, "workspaces": True}
+        # Moving the sweeps off the loop must not let work be claimed before
+        # they finish: recover_stale would re-run a job whose first copy lives.
+        assert order == ["run_loop", "swept"]
+
 
 @pytest.mark.parametrize(
     "error",
