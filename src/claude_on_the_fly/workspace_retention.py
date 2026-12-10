@@ -6,6 +6,7 @@ import argparse
 import os
 import stat
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from claude_on_the_fly.agent import data_dir_from
@@ -14,7 +15,13 @@ PROTECTED = {"memory", "inbox", "outbox", ".git", ".hg", ".svn", ".claude", ".co
 PERSONAS = {"claude.md", "agents.md"}
 
 
-def sweep(data: Path, days: int, *, apply: bool = False) -> tuple[int, int]:
+def sweep(
+    data: Path,
+    days: int,
+    *,
+    apply: bool = False,
+    stopping: Callable[[], bool] | None = None,
+) -> tuple[int, int]:
     """Count eligible (or removed) regular files and their logical bytes."""
     if days < 1:
         raise ValueError("Retention days must be positive")
@@ -32,6 +39,8 @@ def sweep(data: Path, days: int, *, apply: bool = False) -> tuple[int, int]:
             raise error
 
     for folder, dirs, files, fd in os.fwalk(root, onerror=fail):
+        if stopping and stopping():
+            break
         parts = Path(folder).relative_to(root).parts
         names = set(dirs) | set(files)
         if (
@@ -61,6 +70,8 @@ def sweep(data: Path, days: int, *, apply: bool = False) -> tuple[int, int]:
                 ):
                     continue
                 if apply:
+                    if stopping and stopping():
+                        return count, size
                     current = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if (current.st_ino, current.st_ctime_ns) != (
                         info.st_ino,

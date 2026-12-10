@@ -54,14 +54,7 @@ uv run claude-slack  # or claude-telegram, claude-cron, claude-jobs
 
 ## Workspace retention
 
-Slack channel workspace retention is opt-in. Preview eligible files with `claude-workspace-sweep --days 30`. To enable automatic cleanup, add this entry to `cron.yaml`:
-
-```yaml
-entries:
-  - name: channel-workspace-retention
-    cron: "30 3 * * *"
-    workspace_retention_days: 30
-```
+Slack channel workspace retention is opt-in. Preview eligible files with `claude-workspace-sweep --days 30`. Set top-level `workspace_retention_days: 30` in `cron.yaml` to have the engine insert a built-in daily job at 03:30 local time. Set it to zero or remove it to disable cleanup. The scheduler runs the sweep directly and records its result in the job log.
 
 Channel memory, inboxes, outboxes and Git checkouts are protected. Directory structure, symlinks, persona files and multiply linked files are preserved. Other regular files expire according to modification time.
 

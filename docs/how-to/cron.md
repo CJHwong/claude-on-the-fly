@@ -48,6 +48,8 @@ dashboard's cron tab shows the highlighted entry's command and prompt, with a
 
 For entries a real deployment runs, see [Cron recipes](cron-recipes.md).
 
+Set top-level `workspace_retention_days: 30` to enable the built-in daily Slack channel sweep. The cron engine inserts the job automatically. Zero disables it.
+
 ## Entry types
 
 | Keys | What happens |
@@ -55,7 +57,6 @@ For entries a real deployment runs, see [Cron recipes](cron-recipes.md).
 | `prompt` or `prompt_file` | One job per fire. Keyed to the entry, so a slow run blocks the next fire instead of overlapping. Fresh session every time. |
 | `command` + a prompt | Producer. Each stdout line is one work item; each becomes a job whose session **resumes** across fires. Runs in the background, one at a time per entry. |
 | `command` alone | Subprocess run for its side effects. No job, no agent. |
-| `workspace_retention_days` alone | Opt in to removing old Slack channel workspace files at this cron time. Set a positive integer. Preview with `claude-workspace-sweep --days N`. |
 
 `prompt` and `prompt_file` are mutually exclusive. `max_concurrent` above 1 needs
 a `command`, since without one there is only ever a single item.

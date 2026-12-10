@@ -62,29 +62,52 @@ def test_invalid_or_missing_root(tmp_path, monkeypatch):
         retention.sweep(tmp_path, 30, apply=True)
 
 
-def test_native_cron_entry(tmp_path):
-    import shlex
+async def test_engine_inserts_and_runs_daily_job(tmp_path, monkeypatch):
+    import asyncio
 
-    from claude_on_the_fly.cron import load_config
+    from claude_on_the_fly import agent, cron
+    from claude_on_the_fly.tui.state import _job_preview
+    from tests.test_cron import WHEN, daemon
 
     config = tmp_path / "cron.yaml"
-    entry = 'entries:\n  - name: maintenance\n    cron: "30 3 * * *"\n    workspace_retention_days: '
-    config.write_text(entry + "40\n")
-    (job,) = load_config(config)
-    assert job.kind == "command"
-    assert shlex.split(job.command or "") == [
-        sys.executable,
-        "-I",
-        "-m",
-        "claude_on_the_fly.workspace_retention",
-        "--days",
-        "40",
-        "--apply",
-    ]
-    for bad in ("0", "true", "30\n    prompt: wrong", "30\n    command: wrong"):
-        config.write_text(entry + bad + "\n")
-        with pytest.raises(ValueError):
-            load_config(config)
+    config.write_text("workspace_retention_days: 40\n")
+    monkeypatch.setattr(agent, "DATA_DIR", tmp_path)
+    folder = tmp_path / "workspaces/slack/channel/sample"
+    folder.mkdir(parents=True)
+    old = folder / "old"
+    old.touch()
+    os.utime(old, (1, 1))
+    engine = daemon(tmp_path, config)
+    engine.reload()
+    job = engine._state["channel-workspace-retention"].entry
+    assert job.kind == "retention" and job.cron == "30 3 * * *"
+    assert "40 days" in _job_preview(job)
+    assert job.command is None
+    await engine._fire(job, WHEN)
+    await engine._fire(job, WHEN)
+    assert len(engine._command_tasks) == 1
+    await asyncio.gather(*engine._command_tasks)
+    assert not old.exists()
+    config.write_text("workspace_retention_days: 0\n")
+    assert engine.reload()[1] == {job.name}
+    config.write_text(
+        'workspace_retention_days: 3\nentries:\n  - name: channel-workspace-retention\n    cron: "1 * * * *"\n    command: date\n'
+    )
+    with pytest.raises(ValueError, match="conflicts"):
+        cron.load_config(config)
+
+
+def test_stop_before_deletion(tmp_path):
+    folder = tmp_path / "workspaces/slack/channel/sample"
+    folder.mkdir(parents=True)
+    old = folder / "old"
+    old.touch()
+    os.utime(old, (1, 1))
+    for replies in ([True], [False, False, True]):
+        assert retention.sweep(
+            tmp_path, 30, apply=True, stopping=iter(replies).__next__
+        ) == (0, 0)
+    assert old.exists()
 
 
 def test_file_disappears_or_changes_during_scan(tmp_path, monkeypatch):
