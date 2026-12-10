@@ -675,7 +675,7 @@ def load_config(path: Path) -> list[CronEntry]:
         for index, item in enumerate(entries_raw)
     ]
     if days:
-        name = "channel-workspace-retention"
+        name = "workspace-retention"
         if name in seen:
             raise ValueError(
                 f"{name!r} conflicts with the enabled built-in retention job"

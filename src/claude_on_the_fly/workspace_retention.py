@@ -25,7 +25,7 @@ def sweep(
     """Count eligible (or removed) regular files and their logical bytes."""
     if days < 1:
         raise ValueError("Retention days must be positive")
-    root = data / "workspaces/slack/channel"
+    root = data / "workspaces"
     if root.resolve() != root.absolute():
         raise ValueError("Workspace path traverses a symlink")
     if not root.exists():

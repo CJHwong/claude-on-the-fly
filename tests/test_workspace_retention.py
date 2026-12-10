@@ -55,7 +55,7 @@ def test_invalid_or_missing_root(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["sweep", "--days", "-1"])
     with pytest.raises(SystemExit):
         retention.main()
-    root = tmp_path / "workspaces/slack/channel"
+    root = tmp_path / "workspaces"
     root.parent.mkdir(parents=True, exist_ok=True)
     root.symlink_to(tmp_path)
     with pytest.raises(ValueError):
@@ -79,7 +79,7 @@ async def test_engine_inserts_and_runs_daily_job(tmp_path, monkeypatch):
     os.utime(old, (1, 1))
     engine = daemon(tmp_path, config)
     engine.reload()
-    job = engine._state["channel-workspace-retention"].entry
+    job = engine._state["workspace-retention"].entry
     assert job.kind == "retention" and job.cron == "30 3 * * *"
     assert "40 days" in _job_preview(job)
     assert job.command is None
@@ -91,7 +91,7 @@ async def test_engine_inserts_and_runs_daily_job(tmp_path, monkeypatch):
     config.write_text("workspace_retention_days: 0\n")
     assert engine.reload()[1] == {job.name}
     config.write_text(
-        'workspace_retention_days: 3\nentries:\n  - name: channel-workspace-retention\n    cron: "1 * * * *"\n    command: date\n'
+        'workspace_retention_days: 3\nentries:\n  - name: workspace-retention\n    cron: "1 * * * *"\n    command: date\n'
     )
     with pytest.raises(ValueError, match="conflicts"):
         cron.load_config(config)
@@ -103,7 +103,7 @@ def test_stop_before_deletion(tmp_path):
     old = folder / "old"
     old.touch()
     os.utime(old, (1, 1))
-    for replies in ([True], [False, False, True]):
+    for replies in ([True], [False] * 4 + [True]):
         assert retention.sweep(
             tmp_path, 30, apply=True, stopping=iter(replies).__next__
         ) == (0, 0)
@@ -144,3 +144,36 @@ def test_unreadable_directory_surfaces_error(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "fwalk", inaccessible)
     with pytest.raises(PermissionError):
         retention.sweep(tmp_path, 30)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "slack/channel/C",
+        "slack/dm/U",
+        "slack/mpim/G",
+        "slack/canary",
+        "telegram/123",
+        "cron/ticket",
+        "jobs/stable-key",
+        "jobs/__runs/run-id",
+    ],
+)
+def test_all_workspace_layouts_only_expire_old_task_output(tmp_path, layout):
+    work = tmp_path / "workspaces" / layout
+    stale = work / "artifact.txt"
+    protected = [
+        work / "memory/notes.md",
+        work / "outbox/.sent/file",
+        tmp_path / "jobs/cur/claimed.json",
+        tmp_path / "state/session.json",
+        tmp_path / "memory/knowledge/index.md",
+        tmp_path / ".env",
+    ]
+    for item in [stale, *protected]:
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_bytes(b"saved")
+        os.utime(item, (1, 1))
+    assert retention.sweep(tmp_path, 30, apply=True) == (1, 5)
+    assert not stale.exists() and work.is_dir()
+    assert all(item.exists() for item in protected)

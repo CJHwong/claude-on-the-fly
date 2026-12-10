@@ -48,7 +48,7 @@ dashboard's cron tab shows the highlighted entry's command and prompt, with a
 
 For entries a real deployment runs, see [Cron recipes](cron-recipes.md).
 
-Set top-level `workspace_retention_days: 30` to enable the built-in daily Slack channel sweep. The cron engine inserts the job automatically. Zero disables it.
+Set top-level `workspace_retention_days: 30` to enable the built-in daily workspace sweep. The cron engine inserts the job automatically. Zero disables it.
 
 ## Entry types
 

@@ -352,7 +352,7 @@ def _job_detail(entry: CronEntry) -> str:
     collapses whitespace at display time.
     """
     if entry.retention_days is not None:
-        return f"Expire Slack channel workspace files older than {entry.retention_days} days"
+        return f"Expire workspace files older than {entry.retention_days} days"
     return (
         entry.command
         or entry.prompt
