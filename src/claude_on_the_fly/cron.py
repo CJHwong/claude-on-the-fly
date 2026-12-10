@@ -352,6 +352,7 @@ ENTRY_KEYS = frozenset(
         "command",
         "timeout",
         "producer_timeout",
+        "workspace_retention_days",
         "max_concurrent",
         "max_fires",
         "profile",
@@ -418,6 +419,28 @@ def _validate_entry(
 
     data = _translate_legacy_entry(data, where)
     _reject_unknown_keys(data, where)
+    if "workspace_retention_days" in data:
+        if {"prompt", "prompt_file", "command"} & data.keys():
+            raise ValueError(
+                f"{where}: workspace_retention_days must be a standalone job"
+            )
+        days = _positive_int(data, "workspace_retention_days", 30, where)
+        if days == 0:
+            raise ValueError(f"{where}: workspace_retention_days must be positive")
+        data = {
+            **data,
+            "command": shlex.join(
+                [
+                    sys.executable,
+                    "-I",
+                    "-m",
+                    "claude_on_the_fly.workspace_retention",
+                    "--days",
+                    str(days),
+                    "--apply",
+                ]
+            ),
+        }
 
     has_prompt = "prompt" in data
     has_file = "prompt_file" in data
