@@ -52,6 +52,12 @@ uv run claude-tui    # supervisor TUI: start/stop daemons, tail logs, doctor
 uv run claude-slack  # or claude-telegram, claude-cron, claude-jobs
 ```
 
+## Workspace retention
+
+Workspace retention is opt-in. From the checkout, preview eligible files with `uv run python -m claude_on_the_fly.workspace_retention --days 30`. Set top-level `workspace_retention_days: 30` in `cron.yaml` to have the engine insert a built-in daily job at 03:30 local time. Set it to zero or remove it to disable cleanup. The scheduler runs the sweep directly and records its result in the job log.
+
+The sweep covers task output throughout `workspaces/`, including Slack channels, DMs and group DMs, Telegram, cron and background jobs. Keyed workspace directories and session records are preserved. Files outside `workspaces/`, including shared memory, transcripts, configuration, credentials, the job queue and daemon state, stay under their existing lifecycle policies. Workspace memory, inboxes, outboxes and Git checkouts are protected. Directory structure, symlinks, persona files and multiply linked files are preserved. Other regular files expire according to modification time.
+
 ## Documentation
 
 - [Documentation map](docs/index.md)

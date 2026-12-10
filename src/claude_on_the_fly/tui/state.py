@@ -351,6 +351,8 @@ def _job_detail(entry: CronEntry) -> str:
     else the prompt text, else the prompt_file path. Kept raw — the cell
     collapses whitespace at display time.
     """
+    if entry.retention_days is not None:
+        return f"Expire workspace files older than {entry.retention_days} days"
     return (
         entry.command
         or entry.prompt
@@ -407,6 +409,8 @@ def _job_preview(entry: CronEntry) -> str:
     A section is labelled only when the label adds something — an entry with
     just a prompt, or just a command, reads as its own text and nothing else.
     """
+    if entry.retention_days is not None:
+        return _job_detail(entry)
     prompt = ""
     if entry.prompt_file is not None:
         prompt = (

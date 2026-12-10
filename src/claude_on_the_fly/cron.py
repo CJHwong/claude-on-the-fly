@@ -47,7 +47,7 @@ from croniter import croniter
 from liquid import Environment, StrictUndefined
 from liquid.exceptions import LiquidError, LiquidSyntaxError
 
-from claude_on_the_fly import agent, logs
+from claude_on_the_fly import agent, logs, workspace_retention
 from claude_on_the_fly.agent import DATA_DIR
 from claude_on_the_fly.jobs.core import (
     AlertSink,
@@ -240,9 +240,12 @@ class CronEntry:
     # Seconds: how old the latest missed fire may be and still run on start.
     catch_up: float | None = None
     success_marker: str | None = None
+    retention_days: int | None = None
 
     @property
-    def kind(self) -> Literal["prompt", "producer", "command"]:
+    def kind(self) -> Literal["prompt", "producer", "command", "retention"]:
+        if self.retention_days is not None:
+            return "retention"
         if self.command is None:
             return "prompt"
         return "command" if not self.has_prompt else "producer"
@@ -418,7 +421,6 @@ def _validate_entry(
 
     data = _translate_legacy_entry(data, where)
     _reject_unknown_keys(data, where)
-
     has_prompt = "prompt" in data
     has_file = "prompt_file" in data
     has_command = "command" in data
@@ -660,17 +662,26 @@ def load_config(path: Path) -> list[CronEntry]:
         raise ValueError("config root must be a mapping with an 'entries' key")
     data = cast(dict[str, object], raw)
     key = "entries" if "entries" in data else "jobs"
-    entries_raw = data.get(key)
+    days = _positive_int(data, "workspace_retention_days", 0, "cron config")
+    entries_raw = data.get(key, [] if "workspace_retention_days" in data else None)
     if not isinstance(entries_raw, list):
         raise ValueError(f"{key!r} must be a list")
-    if not entries_raw:
+    if not entries_raw and "workspace_retention_days" not in data:
         raise ValueError(f"{key!r} must contain at least one entry")
     seen: set[str] = set()
     config_dir = path.parent
-    return [
+    entries = [
         _validate_entry(item, index, seen, config_dir)
         for index, item in enumerate(entries_raw)
     ]
+    if days:
+        name = "workspace-retention"
+        if name in seen:
+            raise ValueError(
+                f"{name!r} conflicts with the enabled built-in retention job"
+            )
+        entries.append(CronEntry(name=name, cron="30 3 * * *", retention_days=days))
+    return entries
 
 
 def _rename_root_key(text: str) -> tuple[str, bool]:
@@ -1226,7 +1237,10 @@ class CronDaemon:
         logger.info("cron: firing %s (%s)", entry.name, entry.kind)
         stamp = _run_stamp(scheduled)
         try:
-            if entry.kind == "command":
+            if entry.kind == "retention":
+                if not self._is_running(entry.name):
+                    self._spawn(entry, self._run_retention)
+            elif entry.kind == "command":
                 self._spawn_command(entry, stamp)
             elif entry.kind == "prompt":
                 self._enqueue_plain(entry, stamp)
@@ -1236,6 +1250,17 @@ class CronDaemon:
             # One broken entry must not take the daemon down; the next fire of
             # every other entry is still due.
             logger.exception("cron %s: fire failed", entry.name)
+
+    async def _run_retention(self, entry: CronEntry) -> None:
+        assert entry.retention_days is not None
+        count, size = await asyncio.to_thread(
+            workspace_retention.sweep,
+            agent.DATA_DIR,
+            entry.retention_days,
+            apply=True,
+            stopping=self._stop.is_set,
+        )
+        append_log(entry.name, f"Removed {count} files ({size} bytes)\n")
 
     def _enqueue_plain(self, entry: CronEntry, scheduled_at: str) -> None:
         """One job per fire, keyed to the entry so two cannot overlap."""
