@@ -21,7 +21,6 @@ dependencies = [
 ]
 
 [project.scripts]
-claude-workspace-sweep = "claude_on_the_fly.workspace_retention:main"
 claude-slack = "claude_on_the_fly.slack:main"
 claude-telegram = "claude_on_the_fly.telegram:main"
 claude-cron = "claude_on_the_fly.cron:main"
