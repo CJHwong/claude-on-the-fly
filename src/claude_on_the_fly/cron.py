@@ -35,7 +35,7 @@ import shlex
 import signal
 import sys
 import time
-from collections.abc import Callable, Coroutine, Iterable
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -47,8 +47,17 @@ from croniter import croniter
 from liquid import Environment, StrictUndefined
 from liquid.exceptions import LiquidError, LiquidSyntaxError
 
-from claude_on_the_fly import agent, logs, workspace_retention
+from claude_on_the_fly import (
+    agent,
+    logs,
+    sandbox,
+    sandbox_ops,
+    sandbox_routes,
+    settings,
+    workspace_retention,
+)
 from claude_on_the_fly.agent import DATA_DIR
+from claude_on_the_fly.jobs.brokers import JobBrokers
 from claude_on_the_fly.jobs.core import (
     AlertSink,
     Job,
@@ -908,6 +917,19 @@ def _with_scheduled_at(scheduled_at: str) -> dict[str, str]:
     return {**os.environ, SCHEDULED_AT_ENV: scheduled_at}
 
 
+def _scheduled_entries(config: Path) -> list[CronEntry]:
+    """Reject stale sandbox selectors before replacing the active schedule."""
+    entries = load_config(config)
+    targets = {entry.name for entry in entries if entry.kind != "retention"}
+    unknown = sandbox_routes.policy().jobs.keys() - targets
+    if unknown:
+        raise ValueError(
+            "sandbox.scheduler.jobs must name existing command or prompt definitions: "
+            + ", ".join(sorted(unknown))
+        )
+    return entries
+
+
 class CronDaemon:
     """Fires due entries and enqueues the work they produce."""
 
@@ -926,11 +948,69 @@ class CronDaemon:
         self._mtime = 0.0
         self._stop = asyncio.Event()
         self._command_tasks: set[asyncio.Task] = set()
+        self._shell_brokers: JobBrokers | None = None
+
+    @contextlib.asynccontextmanager
+    async def shell_services(self) -> AsyncIterator[None]:
+        """Only explicit scheduler rules opt host shell commands into a jail."""
+        mode = sandbox_routes.policy().shell_mode()
+        if mode in (None, "off"):
+            yield
+            return
+        with sandbox_routes.use(mode, shell=True):
+            await sandbox.verify_boundary()
+        brokers = JobBrokers()
+        await brokers.start(scheduler=True)
+        self._shell_brokers = brokers
+        try:
+            yield
+        finally:
+            await self.stop()
+            self._shell_brokers = None
+            await brokers.stop()
+
+    @contextlib.asynccontextmanager
+    async def _shell_process(
+        self, name: str, command: str, scheduled_at: str, **streams: Any
+    ) -> AsyncIterator[asyncio.subprocess.Process]:
+        mode = sandbox_routes.policy().shell(name)
+        logger.info("cron %s: shell sandbox=%s", name, mode or "off")
+        if mode in (None, "off"):
+            yield await asyncio.create_subprocess_shell(
+                command,
+                **streams,
+                env=_with_scheduled_at(scheduled_at),
+                start_new_session=True,
+            )
+            return
+        if self._shell_brokers is None:
+            raise sandbox.SandboxModeError("Missing scheduler sandbox services")
+        # Cron entry names are validated at load. Keep the producer's cwd
+        # apart from every downstream agent and every other producer.
+        workspace = DATA_DIR / "workspaces" / "scheduler" / name
+        workspace.mkdir(parents=True, exist_ok=True)
+        with sandbox_routes.use(mode, shell=True, target=("job", name)):
+            async with self._shell_brokers.for_job(workspace, name) as env:
+                token = sandbox.session_env(env)
+                try:
+                    argv = sandbox.wrap(["/bin/sh", "-c", command], workspace)
+                    child_env = sandbox.agent_env()
+                    assert child_env is not None
+                    child_env[SCHEDULED_AT_ENV] = scheduled_at
+                    yield await asyncio.create_subprocess_exec(
+                        *argv,
+                        **streams,
+                        cwd=workspace,
+                        env=child_env,
+                        start_new_session=True,
+                    )
+                finally:
+                    sandbox.reset_session_env(token)
 
     # --- config ---
 
     def reload(self) -> tuple[set[str], set[str], set[str]]:
-        entries = load_config(self._config_path)
+        entries = _scheduled_entries(self._config_path)
         now = datetime.now()
         fresh: dict[str, EntryState] = {}
         for entry in entries:
@@ -1234,6 +1314,9 @@ class CronDaemon:
         the slow one: it used to be awaited inline, and a 38s poll pushed the
         other entries due at `:00` 38s late.
         """
+        if sandbox_ops.paused(("job", entry.name)):
+            logger.warning("cron: %s paused by operator, skipping fire", entry.name)
+            return
         logger.info("cron: firing %s (%s)", entry.name, entry.kind)
         stamp = _run_stamp(scheduled)
         try:
@@ -1287,6 +1370,7 @@ class CronDaemon:
         assert entry.command is not None
         stdout, rc = await self._run_command(
             entry.command,
+            entry_name=entry.name,
             timeout=entry.producer_timeout,
             capture=True,
             scheduled_at=scheduled_at,
@@ -1459,23 +1543,23 @@ class CronDaemon:
         _log_header(entry.name, "command", f"$ {entry.command}")
         try:
             with log_path(entry.name).open("a", encoding="utf-8") as handle:
-                proc = await asyncio.create_subprocess_shell(
+                async with self._shell_process(
+                    entry.name,
                     entry.command,
+                    scheduled_at,
                     stdout=handle,
                     stderr=asyncio.subprocess.STDOUT,
-                    env=_with_scheduled_at(scheduled_at),
-                    start_new_session=True,
-                )
-                try:
-                    rc = await asyncio.wait_for(proc.wait(), timeout=entry.timeout)
-                    note = ""
-                except TimeoutError:
-                    await _kill_command_group(proc)
-                    rc = proc.returncode
-                    note = f" (timed out after {entry.timeout}s)"
-                except asyncio.CancelledError:
-                    await _kill_command_group(proc)
-                    raise
+                ) as proc:
+                    try:
+                        rc = await asyncio.wait_for(proc.wait(), timeout=entry.timeout)
+                        note = ""
+                    except TimeoutError:
+                        await _kill_command_group(proc)
+                        rc = proc.returncode
+                        note = f" (timed out after {entry.timeout}s)"
+                    except asyncio.CancelledError:
+                        await _kill_command_group(proc)
+                        raise
         except asyncio.CancelledError:
             append_log(entry.name, "*** cancelled during shutdown ***\n")
             raise
@@ -1497,6 +1581,10 @@ class CronDaemon:
         channel must not take the daemon down. The entry's log already has
         the full story either way.
         """
+        mode = sandbox_routes.policy().shell(entry.name)
+        if mode in ("jail", "env"):
+            with sandbox_routes.use(mode, shell=True, target=("job", entry.name)):
+                sandbox_ops.failure(sandbox_ops.classify(text), sandbox_routes.turn())
         if self._alert_sink is None:
             return
         try:
@@ -1507,25 +1595,31 @@ class CronDaemon:
             logger.exception("cron %s: could not alert its failure", entry.name)
 
     async def _run_command(
-        self, command: str, *, timeout: float, capture: bool, scheduled_at: str
+        self,
+        command: str,
+        *,
+        timeout: float,
+        capture: bool,
+        scheduled_at: str,
+        entry_name: str = "",
     ) -> tuple[str, int | None]:
         """Run a shell command, optionally capturing stdout. Returns (stdout, rc)."""
         pipe = asyncio.subprocess.PIPE if capture else None
-        proc = await asyncio.create_subprocess_shell(
+        async with self._shell_process(
+            entry_name,
             command,
+            scheduled_at,
             stdout=pipe,
             stderr=asyncio.subprocess.PIPE,
-            env=_with_scheduled_at(scheduled_at),
-            start_new_session=True,
-        )
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except TimeoutError:
-            await _kill_command_group(proc)
-            return f"timed out after {timeout}s", None
-        except asyncio.CancelledError:
-            await _kill_command_group(proc)
-            raise
+        ) as proc:
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except TimeoutError:
+                await _kill_command_group(proc)
+                return f"timed out after {timeout}s", None
+            except asyncio.CancelledError:
+                await _kill_command_group(proc)
+                raise
         if err:
             # A producer's stderr is where its own diagnostics go, and swallowing
             # them is what makes "it just stopped finding tickets" unanswerable.
@@ -1611,20 +1705,12 @@ def main() -> int:
     config = resolve_config_path(args.config)
     if not config.is_file():
         raise SystemExit(f"config not found: {config}")
+    settings.check_operator_settings()
     try:
-        load_config(config)
-    except ValueError as exc:
+        _scheduled_entries(config)
+    except (ValueError, sandbox.SandboxModeError) as exc:
         raise SystemExit(f"config error: {exc}") from exc
 
-    # No `sandbox.verify_boundary()` here, unlike the chat daemon and the job
-    # worker, and the reason is the split at the top of docs/agent/cron.md: this
-    # daemon runs shell and enqueues, and never calls `agent.run`. It crosses no
-    # jail, so the self-test could only report on a boundary this process never
-    # uses -- and being fatal on it would take the producer down for a fault that
-    # cannot reach it, while the worker that *does* cross the jail already
-    # refuses to drain what cron queued. Move this line in the moment cron
-    # spawns an agent itself.
-    from claude_on_the_fly import settings
     from claude_on_the_fly.jobs.alerts import build_alert_sink
 
     queue = make_queue()
@@ -1649,7 +1735,11 @@ def main() -> int:
         heartbeat.claim()
         beat = asyncio.create_task(heartbeat.run())
         try:
-            await daemon.run()
+            async with daemon.shell_services():
+                heartbeat.sandbox = sandbox_ops.started(
+                    "cron", daemon._shell_brokers, None
+                )
+                await daemon.run()
         finally:
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)
@@ -1659,7 +1749,12 @@ def main() -> int:
     try:
         with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(_run())
-    except (InstanceAlreadyClaimed, InstanceLockUnavailable) as exc:
+    except (
+        InstanceAlreadyClaimed,
+        InstanceLockUnavailable,
+        sandbox.SandboxModeError,
+        sandbox.SandboxBoundaryError,
+    ) as exc:
         # One line and exit 2, the shape every other startup refusal uses. The
         # freshness guard above cannot cover the case that matters here: a
         # heartbeat old enough to look dead while its process is still running.

@@ -9,12 +9,14 @@ needs an agent becomes a job. That split is the design, not an implementation
 detail: the daemon decides *what* to work on, the worker decides *how long* and
 *how many at once*.
 
-That split is why `cron.main` does **not** call `sandbox.verify_boundary()`, unlike
-the chat daemon and the job worker. This process crosses no jail, so the self-test
-could only report on a boundary it never uses, and a fatal result would stop the
-producer for a fault that cannot reach it. The worker already refuses to drain what
-cron queued when the boundary is unproven, so nothing runs unverified either way.
-Move the call in the moment cron spawns an agent itself.
+By default, cron runs host shell commands. An explicit scheduler mode
+or a named job rule can opt those commands into sandboxing.
+`CronDaemon.shell_services` verifies the strongest enabled shell mode
+and starts the unattended command broker before polling. Shells get
+a per-definition workspace and a per-fire token, without a model login.
+The agent worker independently resolves the same definition name from
+`origin.entry`. Internal retention is daemon maintenance and cannot be
+selected as a sandboxed job.
 
 ## Why there is no reconcile pass
 

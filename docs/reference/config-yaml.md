@@ -8,17 +8,89 @@ Lifecycle terms are defined in [Configuration files and lifecycle](settings.md).
 | Key | Type / default | Values and effect | Lifecycle |
 |---|---|---|---|
 | `mode` | string / `off` | `off`, `env`, `jail`; an unrecognised value refuses to start, an absent or empty one means `off` | Restart required |
+| `chat.mode` | mode / inherit | Default for Slack and Telegram turns and Slack-origin background jobs | Restart required |
+| `chat.slack`, `chat.telegram` | mapping / empty | Exact conversation ID to mode. A Slack channel ID covers its threads. Quote Telegram IDs. | Restart required |
+| `profiles` | mapping / empty | [Named sandbox profiles](#named-sandbox-profiles) restrict selected jailed workloads | Restart required |
+| `scheduler.mode` | mode / inherit for agents | Default for scheduled work. Setting it explicitly also selects the mode for command-only jobs and producer shells. | Restart required |
+| `scheduler.jobs` | mapping / empty | Exact `cron.yaml` entry name to mode, applied to its shell and every agent job it produces. Unknown names and retention-only targets fail schedule validation. | Restart required |
 | `fs` | string / allow reads | `deny-most` narrows home-directory reads; jail only | Next turn |
 | `extra_paths` | list / empty | Up to three read grants for `deny-most`; an entry that resolves to the home directory, an ancestor of it, or a credential store or file the profile denies is logged at ERROR and dropped | Next turn |
 | `write_paths` | list / empty | Up to three write grants for `deny-most`, readable as well as writable. Refuses everything `extra_paths` refuses, plus entries reaching a shell rc, a git config, a systemd or autostart unit, a LaunchAgent, a directory on the daemon's PATH, or an agent config tree (`~/.claude`, `~/.codex`, `~/.agents`). A refused entry is logged at ERROR and dropped. The list catches common mistakes; it is not a substitute for granting the narrowest tree that works. Inside a grant, `.git/hooks`, `.git/config` and the file behind a linked `cron.yaml` or `config.yaml` stay read-only unless named as their own entry | Next turn |
 | `broker_only_loopback` | boolean / false | Limit jail loopback to published broker/proxy ports | Next turn |
+| `macos_loopback_ports` | list of integers / empty | Allow additional localhost ports in a macOS jail with `broker_only_loopback` enabled. The whole worker can contact any listener on those ports. Ports must be 1 through 65535. The turn fails if the configured ports and dynamic services together exceed five distinct ports. | Next turn |
 | `scope_sessions` | boolean / false | Give each chat thread its own agent session store; jail only | Next turn |
+
+Each route accepts `"off"`, `env` or `jail`. The most specific rule takes
+precedence over the section default, which takes precedence over the global
+mode for agents. A shell command with neither an exact rule nor an explicit
+scheduler default keeps its original host execution. An explicitly routed
+`"off"` turn uses the host login and does not receive a broker endpoint,
+including for ChatGPT. Without routing blocks, the standalone
+`agent.codex.chatgpt_via_broker` option keeps its previous behavior.
+See [rolling out one channel or job](../how-to/enable-sandboxing.md#start-with-one-channel-or-job).
 
 In `jail` mode, the agent may read the global Claude configuration needed to start but
 cannot persist turn-created global `~/.claude` settings, hooks, or plugins. The
 workspace-created `CLAUDE.md`/`AGENTS.md` persona symlinks remain intentional and are
 still loaded by the backend CLIs; this read-side policy is about untrusted handoff and
 configuration writes, not those persona links.
+
+### Named sandbox profiles
+
+Use an exact channel or job selector with `{mode: jail, profile: NAME}`.
+Names use ASCII letters, digits, underscores and hyphens. A missing profile,
+unknown rule field or any mode other than `jail` fails validation. An agent
+profile controls model selection separately.
+
+```yaml
+sandbox:
+  mode: "off"
+  fs: deny-most
+  broker_only_loopback: true
+  profiles:
+    google-ping:
+      tools:
+        gws:
+          allow: ["gmail users getProfile"]
+    review:
+      hosts: [docs.example.org]
+      credentials:
+        /anthropic: ["POST v1/messages", "POST v1/messages/count_tokens"]
+      tools:
+        gh:
+          allow_read_only: ["api"]
+          exact: [["pr", "list", "--limit", "5"]]
+  chat:
+    slack:
+      C0123456789: {mode: jail, profile: review}
+  scheduler:
+    jobs:
+      sys-ping-gws: {mode: jail, profile: google-ping}
+```
+
+Configure corresponding global command and destination rules first. For a
+shell script outside the workspace, include its approved read grant in both
+lists. Every profile field defaults to empty.
+
+| Field | Effect |
+|---|---|
+| `tools` | Tool name to `allow`, `allow_read_only` and/or `exact`. The first two use the normal command broker prefix semantics. Each `exact` entry matches an entire argv vector after the executable. Global refusals still apply. Profiled host CLIs get no extra `allow_paths` outside the workspace. |
+| `hosts` | Exact lowercase CONNECT hosts on port 443, subject to the existing egress policy. This controls network contact. It grants no managed login. |
+| `credentials` | Broker route prefix to exact uppercase HTTP method and path tail pairs. Example `/chatgpt: ["POST backend-api/codex/responses"]`. Each named account needs its own route. Base route restrictions still apply. Additional SDK operations may be needed. |
+| `extra_paths`, `write_paths` | Keep only matching entries in the corresponding global path lists. Use the same path spelling. |
+| `macos_loopback_ports` | Keep only matching ports from the global additional-port list. Broker ports are automatic. |
+
+Profiles use deny-most and restricted loopback on macOS. They suppress
+direct Claude OAuth handoff and hide Codex login files. Provision the model
+broker and explicitly list the required operations. Jobs cannot approve
+exceptions. A profile denial cannot be widened by a chat approval.
+
+Credential routes authorize method and path. Query parameters, request bodies
+and CLI stdin still need provider-side controls. CONNECT cannot inspect TLS
+payloads. Host CLIs execute with their configured host credentials. Restrict
+commands that accept arbitrary recipients or destinations. Workspace,
+shared memory, transcript and same-user trust rules still apply. See the
+[rollout guide](../how-to/sandbox-rollout.md).
 
 ## `agent`
 

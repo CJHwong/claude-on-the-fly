@@ -35,7 +35,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import cast
 
-from claude_on_the_fly import settings
+from claude_on_the_fly import sandbox_ops, sandbox_routes, settings
 from claude_on_the_fly.approvals import ApprovalBroker, ApprovalRequest
 
 logger = logging.getLogger(__name__)
@@ -427,6 +427,7 @@ class EgressProxy:
             default_never_ask() if never_ask is None else self._front_loaded_never_ask
         )
         self._private_allowed = self._front_loaded_private | default_private_hosts()
+        self._turn = sandbox_routes.turn()
         self._ttl = grant_ttl_seconds
         self._server: asyncio.Server | None = None
         self._port: int | None = None
@@ -583,6 +584,7 @@ class EgressProxy:
         host, port = parsed
         decision = await self._permitted(host, port)
         if decision.address is None:
+            sandbox_ops.failure("destination", self._turn)
             await self._refuse(
                 writer, 403, decision.refusal.body, hint=decision.refusal.hint
             )
@@ -632,6 +634,12 @@ class EgressProxy:
         if not is_valid_host(lowered):
             logger.warning("%s: refuse %r (host is not DNS-safe)", self._tag, host)
             return _Decision(None, "host is not DNS-safe", _MALFORMED_HOST)
+        if (
+            self._turn
+            and self._turn.profile
+            and (port != 443 or lowered not in self._turn.profile.raw.get("hosts", []))
+        ):
+            return _Decision(None, "sandbox profile", _NEVER_ASK)
         if lowered in self._never_ask:
             logger.warning("%s: refuse %s:%d (never-ask policy)", self._tag, host, port)
             return _Decision(None, "never-ask policy", _NEVER_ASK)

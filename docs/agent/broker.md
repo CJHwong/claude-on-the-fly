@@ -20,6 +20,17 @@ The credential broker is daemon-wide because provider routes are operator policy
 and tool grants are per session because a CONNECT or tool request otherwise carries no
 reliable chat identity.
 
+## Named sandbox profiles
+
+The trusted channel ID or cron name selects the profile in `sandbox_routes`.
+The command broker captures that turn when issuing its token and the CONNECT
+proxy captures it at construction. Profiled model URLs use independent tokens
+bound to one route. The handler checks the exact method/path pair before
+credential lookup and the dispatch context revokes those tokens on exit.
+A denied profile operation cannot reach the approval path. The broker
+records fixed refusal categories in `sandbox_ops`. See the
+[operator guide](../how-to/sandbox-rollout.md) for the limits of those signals.
+
 ## Credential broker
 
 `broker.py` strips caller authentication, injects the keychain credential on the
@@ -138,6 +149,13 @@ sweep skips dot files, so neither daemon can hand an agent half a shim or sweep 
 other's temp file. `sandbox._with_shims_on_path` still puts the shims on PATH only when
 the spawn env carries `COTF_CMD_ENDPOINT`, so a daemon with no broker runs the real
 binary rather than a shim with nothing to reach.
+
+On macOS, a Codex turn holding a command session uses
+[`allow_login_shell=false`](https://learn.chatgpt.com/docs/config-file/config-reference).
+This keeps the shims ahead of Homebrew when the shell tool omits its login
+option. Codex rejects explicit login requests. A nested shell or an absolute
+executable path can still select a different binary. Credential isolation
+continues to depend on the outer jail.
 
 `jobs/brokers.JobBrokers` gives a job what a chat turn gets: the credential broker, the
 command broker, a per-job egress proxy, and the jail relay. The token is bound to the
@@ -280,8 +298,8 @@ The claude grant is derived from `envfile.claude_config_dir()`, and `agent_env` 
 deployment setting it in `DATA_DIR/.env` would leave the daemon and the CLI resolving
 different stores, and the grant pointing at a directory the CLI never writes.
 
-`CODEX_HOME` is set on the child by the codex backend rather than published as a session
-override, because the jobs and cron daemons never open a session.
+The Codex backend sets `CODEX_HOME` on the child using the current workspace
+and the effective mode of its turn.
 
 ## Operator read grants
 
@@ -379,13 +397,13 @@ exists as one name because the order is load-bearing and the call sites are now 
 of the probed credentials it spawns nothing at all, and a jail that never started would
 report a clean sheet. `preflight` is what makes that silence mean something.
 
-Two daemons call it, and one deliberately does not:
+Each daemon verifies the strongest mode it can dispatch.
 
 | Daemon | Calls it | Failure | Why |
 |---|---|---|---|
 | chat (`orchestrator._start_sandbox`) | yes | refuse to serve | Spawns a jailed agent per turn |
 | jobs worker (`jobs/cli._run`) | yes | refuse to start, exit 2 | Spawns a jailed agent per job, unattended |
-| cron producer (`cron.main`) | no | n/a | Runs shell and enqueues; never calls `agent.run` |
+| cron producer (`CronDaemon.shell_services`) | for explicit protected scheduler routes | refuse to start, exit 2 | Can launch sandboxed shell commands and tracker producers |
 
 The worker's refusal is fatal rather than advisory, and being unattended is the argument
 for that rather than against it: it runs `bypassPermissions` turns against whatever a
@@ -393,11 +411,9 @@ producer queued, so an unproven credential boundary is worth more there than in 
 daemon. The queue is durable, so a refusal costs a restart and the jobs wait; the
 opposite choice is silent and cannot be undone once the reads have happened.
 
-Cron is left out on the split stated at the top of [cron.md](cron.md): it runs shell and
-never spawns an agent, so the self-test could only report on a boundary that process
-never crosses, and a fatal result there would stop the producer for a fault that cannot
-reach it. The worker that *does* cross the jail already refuses to drain what cron
-queued, so nothing runs unverified either way.
+See [cron.md](cron.md) for the split between scheduled shell commands
+and agent jobs. A legacy schedule with no scheduler rules keeps running
+its commands on the host. The global mode still governs its agent jobs.
 
 ### Five outcomes, and only one of them is proof
 

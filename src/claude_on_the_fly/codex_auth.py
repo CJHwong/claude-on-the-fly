@@ -40,7 +40,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from claude_on_the_fly import settings
+from claude_on_the_fly import sandbox_routes, settings
 
 logger = logging.getLogger(__name__)
 
@@ -100,13 +100,18 @@ class RefreshRejected(Exception):
 
 def enabled() -> bool:
     """Whether the operator asked for the brokered login. Off by default."""
-    return settings.get(SETTING).strip().lower() in _TRUTHY
+    return (
+        sandbox_routes.current() != "off"
+        and settings.get(SETTING).strip().lower() in _TRUTHY
+    )
 
 
 def published_url() -> str | None:
     """The broker URL codex should use, or None when no broker serves the route."""
     from claude_on_the_fly import accounts
 
+    if sandbox_routes.current() == "off":
+        return None
     account = accounts.current()
     if account is not None:
         if account.backend != "codex" or account.mode == "ollama":
@@ -114,14 +119,22 @@ def published_url() -> str | None:
         published = _account_urls.get(account.name)
         if published is not None:
             url, login = published
-            login.check()
-            return url
+            from claude_on_the_fly.broker import scoped_url
+
+            selected = scoped_url(url)
+            if selected:
+                login.check()
+            return selected
         if enabled():
             raise RuntimeError(
                 f"No Codex broker route for account {account.name!r}; restart the daemon"
             )
         return None
-    return os.environ.get(BASE_URL_ENV) or None
+    if sandbox_routes.profile():
+        return sandbox_routes.urls().get(BASE_URL_ENV)
+    return (
+        sandbox_routes.urls().get(BASE_URL_ENV) or os.environ.get(BASE_URL_ENV) or None
+    )
 
 
 def provider_args(base_url: str) -> list[str]:

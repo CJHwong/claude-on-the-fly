@@ -3,6 +3,11 @@
 Run agent prompts and shell commands on a schedule. Two daemons cooperate:
 `claude-cron` decides *what* to work on, `claude-jobs` runs it.
 
+To test just one definition under the sandbox, set
+`sandbox.scheduler.jobs.<name>` in `config.yaml` using the exact entry
+name. The rule covers the command, producer and any resulting agent turns.
+See [the rollout guide](enable-sandboxing.md#start-with-one-channel-or-job).
+
 Write `~/.claude-on-the-fly/cron.yaml`:
 
 ```yaml

@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from claude_on_the_fly import sandbox_ops, sandbox_routes
 from claude_on_the_fly.jobs.core import (
     Delivery,
     Job,
@@ -122,6 +123,9 @@ def _due(path: Path) -> bool:
         available_at = data.get("available_at")
     except (OSError, ValueError, AttributeError):
         return True
+    # Policy I/O failures must never be treated as a due item.
+    if sandbox_ops.held(data):
+        return False
     if available_at is None:
         return True
     try:
@@ -172,6 +176,9 @@ class FileInboxQueue:
                 else None
             ),
         }
+        boundary = sandbox_ops.queue_stamp(sandbox_routes.target_for(job.origin))
+        if boundary["mode"] != "off":
+            payload["sandbox_policy"] = boundary
         name = queue_filename(job.id, job.key)
         staging = self._tmp / name
         staging.write_text(json.dumps(payload), encoding="utf-8")

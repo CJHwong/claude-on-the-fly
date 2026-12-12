@@ -334,12 +334,40 @@ permissions:
 
 sandbox:
   # Whether the agent process ever holds a real credential.
-  # Changing mode needs a chat-daemon restart; the other sandbox keys apply on
-  # the next turn.
+  # Restart the affected daemons after changing mode, chat or scheduler.
   #   off (default) inherit the full environment
   #   env           drop every *_API_KEY / *_TOKEN, route models via the broker
   #   jail          as env, plus a seatbelt denying egress and keychain reads (macOS)
   # mode: "off"
+
+  # Optional rollout by exact conversation ID and cron definition name.
+  # Unlisted agents use their section mode, then the mode above.
+  # A Slack $job follows its source channel. Restart the jobs worker too.
+  # Exact selectors also accept {mode: jail, profile: reader}. A profile
+  # narrows global grants. Omitted grants are unavailable, including model
+  # credentials. See docs/how-to/sandbox-rollout.md and docs/reference/config-yaml.md.
+  # profiles:
+  #   reader:
+  #     hosts: [docs.example.org]
+  #     credentials:
+  #       /anthropic: ["POST v1/messages"]
+  #     tools:
+  #       gh:
+  #         allow_read_only: [api]
+  #         exact: [["pr", "list", "--limit", "5"]]
+  # chat:
+  #   mode: "off"
+  #   slack:
+  #     C0123456789: jail
+  #   telegram:
+  #     "-1001234567890": env
+  # A job rule covers a command, a producer and all its agent jobs.
+  # Shell commands stay on the host unless explicitly covered by scheduler
+  # mode or a job rule. Restart cron and jobs together after editing.
+  # scheduler:
+  #   mode: "off"
+  #   jobs:
+  #     daily-report: jail
 
   # What happens to the agent's outbound HTTPS. Needs a chat-daemon restart: it
   # decides whether the proxy is constructed at all.
@@ -392,6 +420,11 @@ sandbox:
 
   # Narrow egress to the broker's loopback port and the egress proxy's, nothing else.
   # broker_only_loopback: true
+
+  # macOS only, with broker_only_loopback enabled. Optional extra localhost
+  # ports for trusted services such as a privacy hook. The entire worker can
+  # reach each port. Broker and operator ports share five slots in total.
+  # macos_loopback_ports: []
 
   # jail mode only. Give each chat thread its own agent session store, so a turn
   # reads and writes only its own transcripts instead of every thread's. Off by

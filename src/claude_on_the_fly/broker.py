@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 from aiohttp import ClientResponse, ClientSession, ClientTimeout, web
 from aiohttp.abc import AbstractAccessLogger
 
+from claude_on_the_fly import sandbox_ops, sandbox_routes
 from claude_on_the_fly.approvals import ApprovalBroker, ApprovalRequest
 
 logger = logging.getLogger(__name__)
@@ -297,6 +298,31 @@ def _forward_response_headers(headers) -> dict[str, str]:
     }
 
 
+_listeners: dict[int, Broker] = {}
+
+
+def scoped_url(url: str) -> str | None:
+    """Replace a daemon capability with a revocable, single-route turn token."""
+    turn = sandbox_routes.turn()
+    if not turn or not turn.profile:
+        return url
+    if url in turn.scoped_urls:
+        return turn.scoped_urls[url]
+    parsed = urlsplit(url)
+    listener = _listeners.get(parsed.port or 0)
+    if listener is None:
+        return None
+    prefix = listener._authorized_path(parsed.path)
+    if not prefix or not turn.profile.credentials(prefix):
+        return None
+    token = secrets.token_urlsafe(32)
+    listener._restricted[token] = (prefix, turn)
+    turn.stack.callback(listener._restricted.pop, token, None)
+    value = f"http://127.0.0.1:{listener.port}{_SESSION_PREFIX}{token}{prefix}"
+    turn.scoped_urls[url] = value
+    return value
+
+
 class Broker:
     """Loopback reverse proxy that injects keychain-backed credentials.
 
@@ -329,6 +355,7 @@ class Broker:
         # The route is on loopback, but loopback is not authentication. A
         # random path capability keeps an unrelated local process that merely
         # discovers the port from invoking a credentialed upstream request.
+        self._restricted: dict[str, tuple[str, sandbox_routes.Turn]] = {}
         self._token = secrets.token_urlsafe(32)
         self._route_tokens = {
             route.prefix: secrets.token_urlsafe(32)
@@ -385,6 +412,7 @@ class Broker:
         site = web.TCPSite(self._runner, host, port)
         await site.start()
         self._port = self._runner.addresses[0][1]
+        _listeners[self.port] = self
         logger.info(
             "broker: listening on %s:%d with %d route(s)",
             host,
@@ -401,6 +429,8 @@ class Broker:
             await self._session.close()
             self._session = None
         self._creds.clear()
+        self._restricted.clear()
+        _listeners.pop(self._port or 0, None)
         self._port = None
 
     def _match(self, path: str) -> Route | None:
@@ -496,6 +526,9 @@ class Broker:
             return None
         route_path = "/" + route_tail
         route = self._match(route_path)
+        if token in self._restricted:
+            prefix, _ = self._restricted[token]
+            return route_path if route and route.prefix == prefix else None
         required = self._token
         if route is not None and route.isolated:
             required = self._route_tokens[route.prefix]
@@ -530,6 +563,21 @@ class Broker:
             )
 
         tail = route_path[len(route.prefix) :].lstrip("/")
+        capability = request.path[len(_SESSION_PREFIX) :].partition("/")[0]
+        if capability in self._restricted:
+            prefix, turn = self._restricted[capability]
+            # Never offer to widen a profile. Check both gates before fetching
+            # the credential, including when the upstream has a broader scope.
+            if (
+                not turn.profile
+                or f"{request.method} {tail}" not in turn.profile.credentials(prefix)
+                or (route.methods and request.method not in route.methods)
+                or (route.allowed_tails and tail not in route.allowed_tails)
+            ):
+                sandbox_ops.failure("credential", turn)
+                return web.Response(
+                    status=403, text="[sandbox] credential operation denied"
+                )
         denial = await self._scope_denial(route, request.method, tail)
         if denial is not None:
             return denial
@@ -687,7 +735,7 @@ async def start_default_broker(
     approvals: ApprovalBroker | None = None, *, keychain: bool = True
 ) -> Broker | None:
     """Start a broker for whichever DEFAULT_ROUTES have keychain items, publish
-    their token-scoped base-urls into os.environ for sandbox.agent_env to forward,
+    their token-scoped URLs into the current route or legacy daemon environment,
     and return it.
 
     The codex ChatGPT route joins them when the operator turned it on. With
@@ -708,7 +756,12 @@ async def start_default_broker(
         return None
     broker = Broker(routes, approvals=approvals)
     await broker.start()
-    os.environ.update(broker.base_url_env())
+    # Routed daemons can serve an unjailed turn concurrently. Its inherited
+    # environment must contain none of the sandbox's capability URLs.
+    if sandbox_routes.current() is None:
+        os.environ.update(broker.base_url_env())
+    else:
+        sandbox_routes.urls().update(broker.base_url_env())
     codex_auth.publish_account_urls(broker)
     logger.info("broker: started with %d route(s)", len(routes))
     return broker

@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, cast
 
-from claude_on_the_fly import logs, settings
+from claude_on_the_fly import logs, sandbox_ops, sandbox_routes, settings
 
 logger = logging.getLogger(__name__)
 
@@ -1045,6 +1045,7 @@ class CommandBroker:
         self._runner: Any = None
         self._port: int | None = None
         self._token = secrets.token_urlsafe(32)
+        self._turns: dict[str, sandbox_routes.Turn | None] = {}
         self._session_workspaces: dict[str, Path] = {}
 
     @property
@@ -1071,6 +1072,7 @@ class CommandBroker:
             token = self._token
         else:
             token = secrets.token_urlsafe(32)
+            self._turns[token] = sandbox_routes.turn()
             self._session_workspaces[token] = workspace.resolve(strict=False)
         return {ENDPOINT_ENV: self.endpoint(), TOKEN_ENV: token}
 
@@ -1087,6 +1089,7 @@ class CommandBroker:
 
     def revoke_token(self, token: str) -> None:
         """Revoke one per-turn workspace token after its agent is reaped."""
+        self._turns.pop(token, None)
         self._session_workspaces.pop(token, None)
 
     async def start(self, host: str = "127.0.0.1", port: int = 0) -> int:
@@ -1114,6 +1117,7 @@ class CommandBroker:
         return self._port
 
     async def stop(self) -> None:
+        self._turns.clear()
         if self._runner is None:
             self._session_workspaces.clear()
             return
@@ -1212,7 +1216,27 @@ class CommandBroker:
             str(body.get("argv0", "")),
             str(body.get("cwd", "")),
         )
+        turn = self._turns.get(supplied)
+        if turn and turn.profile:
+            if not turn.profile.permits(tool, argv):
+                sandbox_ops.failure("profile", turn, tool.name)
+                return web.json_response(
+                    CommandResult(
+                        stderr="[sandbox] command denied by sandbox profile.\n",
+                        rc=126,
+                        refused=True,
+                    ).as_payload()
+                )
+            # Absolute arguments to a host CLI can operate outside the jail.
+            # A profile only delegates file access within the workspace.
+            from dataclasses import replace
+
+            tool = replace(tool, allow_paths=frozenset())
         result = await self._run(tool, argv, body, workspace=workspace)
+        if result.rc or result.refused:
+            sandbox_ops.failure(
+                "command" if result.refused else "exit", turn, tool.name
+            )
         return web.json_response(result.as_payload())
 
     async def _run(

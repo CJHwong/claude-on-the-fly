@@ -173,6 +173,7 @@ class HeartbeatWriter:
         self._lock_path = self._state_dir / f"{frontend}.instance.lock"
         self._lock_fd: int | None = None
         self._instance_id = uuid4().hex
+        self.sandbox: dict | None = None
 
     @property
     def path(self) -> Path:
@@ -249,6 +250,7 @@ class HeartbeatWriter:
                 "resolved_executable": self._resolved_executable,
                 "instance_id": self._instance_id,
                 "extra": extra,
+                "sandbox": self.sandbox,
             }
             tmp = self._path.with_name(
                 f"{self._path.name}.{self._pid}.{self._instance_id}.tmp"

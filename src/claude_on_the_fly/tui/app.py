@@ -258,6 +258,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd")
 
+    from claude_on_the_fly import sandbox_cli
+
+    sandbox_cli.register(
+        sub.add_parser("sandbox", help="Plan, inspect and verify sandbox rollouts")
+    )
     status = sub.add_parser("status", help="Print a snapshot and exit")
     status.add_argument(
         "--json", action="store_true", help="Output JSON instead of a table"
@@ -298,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.cmd == "sandbox":
+        return sandbox_cli.run(args)
     if args.cmd == "status":
         return cmd_status(json_output=args.json)
     if args.cmd == "start":

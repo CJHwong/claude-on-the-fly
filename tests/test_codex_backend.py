@@ -3850,6 +3850,35 @@ class TestSharedWorkspaceFirstTurns:
         await asyncio.gather(first, second)
 
 
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_codex_keeps_command_shims_ahead_of_macos_path_helper(monkeypatch, platform):
+    from claude_on_the_fly import commands, sandbox
+
+    monkeypatch.setattr("sys.platform", platform)
+    backend = CodexBackend(pty=True)
+    workspace = Path("/ws")
+    flag = "allow_login_shell=false"
+    # The daemon publishes an endpoint even outside the current worker.
+    monkeypatch.setenv(commands.ENDPOINT_ENV, "http://127.0.0.1:12345")
+    assert flag not in backend._base_argv(workspace)
+    token = sandbox.session_env(
+        {commands.ENDPOINT_ENV: "http://127.0.0.1:12345", commands.TOKEN_ENV: "fixture"}
+    )
+    try:
+        for argv in (
+            backend._base_argv(workspace),
+            backend._interactive_argv(workspace, None, "first"),
+            backend._interactive_argv(workspace, "existing", "second"),
+        ):
+            if platform == "darwin":
+                assert argv[argv.index(flag) - 1] == "-c"
+            else:
+                assert flag not in argv
+    finally:
+        sandbox.reset_session_env(token)
+    assert flag not in backend._base_argv(workspace)
+
+
 def test_a_brokered_chatgpt_login_points_every_argv_at_the_broker(monkeypatch):
     """Both argv builders, and so compaction too, carry the provider overrides
     once the broker publishes its URL, and neither does before it."""

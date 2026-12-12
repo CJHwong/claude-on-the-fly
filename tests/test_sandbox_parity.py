@@ -588,6 +588,61 @@ def test_the_codex_login_stays_readable_when_the_broker_does_not_hold_it(
     assert _can_read(str(codex_login / "auth.json"), world["project"])
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt path and SQLite rules")
+def test_scoped_codex_can_resolve_its_home_without_reading_siblings(world, monkeypatch):
+    from claude_on_the_fly import codex_state
+
+    monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", "true")
+    monkeypatch.setattr(codex_state, "HOMES_DIR", world["data"] / "codex-homes")
+    project = world["project"]
+    home = codex_state.ensure_home(project)
+    sibling = home.parent / "other"
+    sibling.mkdir()
+    (sibling / "private").write_text("fixture")
+    assert (
+        _run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "from pathlib import Path; import sys; Path(sys.argv[1]).resolve(strict=True)",
+                str(home),
+            ],
+            project,
+        )
+        == 0
+    )
+    assert not _can_read(str(sibling / "private"), project)
+    assert not _can_write(str(sibling / "private"), project)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt SQLite sidecar rules")
+@pytest.mark.parametrize("mode", ["allow-reads", "deny-most"])
+def test_codex_can_bootstrap_a_new_sqlite_database(world, monkeypatch, mode):
+    monkeypatch.setenv("COTF_SANDBOX_FS", mode)
+    root = world["home"] / ".codex"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(root))
+    project = world["project"]
+    assert (
+        _run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute('create table probe(x)'); db.close()",
+                str(root / "state_5.sqlite"),
+            ],
+            project,
+        )
+        == 0
+    )
+    assert not _can_write(str(root / "config.toml-journal"), project)
+    assert not _can_write(str(root / "state_5.sqlite-journal.sh"), project)
+
+
 def test_a_relocated_codex_home_keeps_its_state_writable(world, monkeypatch):
     """codex opens `state_N.sqlite` in its home on every run. The rule granting
     it named `$HOME/.codex`, so a relocated CODEX_HOME made a jailed pty turn
