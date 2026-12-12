@@ -2,6 +2,8 @@
 
 import asyncio
 import os
+import tempfile
+from pathlib import Path
 
 import pytest
 import yaml
@@ -72,9 +74,18 @@ def test_bad_rules_are_never_off_by_accident(policy, block):
         routes.policy()
 
 
-async def test_job_origins_keep_concurrent_routes_separate(
-    policy, monkeypatch, tmp_path
-):
+@pytest.fixture
+def short_data_dir(policy, monkeypatch):
+    # A Linux relay adds a run UUID and port to the data path. The default
+    # xdist tmp_path leaves too little room for that Unix socket name.
+    with tempfile.TemporaryDirectory(dir="/tmp") as short:
+        data = Path(short)
+        (data / "config.yaml").write_bytes(policy.read_bytes())
+        monkeypatch.setattr(agent, "DATA_DIR", data)
+        yield data
+
+
+async def test_job_origins_keep_concurrent_routes_separate(short_data_dir, monkeypatch):
     monkeypatch.setattr(
         "claude_on_the_fly.jobs.agent_runner.tmux.hosting_available", lambda: False
     )
@@ -102,7 +113,7 @@ async def test_job_origins_keep_concurrent_routes_separate(
     brokers = JobBrokers(tools=(commands.ShimmedTool("echo", allow=((),)),))
     await brokers.start()
     try:
-        runner = OrchestratorAgentRunner(data_dir=tmp_path, brokers=brokers)
+        runner = OrchestratorAgentRunner(data_dir=short_data_dir, brokers=brokers)
         jobs = [
             Job(
                 "a",
