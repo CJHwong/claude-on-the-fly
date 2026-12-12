@@ -631,8 +631,14 @@ class TestFire:
         seen: list[float] = []
 
         async def record(
-            command: str, *, timeout: float, capture: bool, scheduled_at: str
+            command: str,
+            *,
+            timeout: float,
+            capture: bool,
+            scheduled_at: str,
+            entry_name: str,
         ):
+            assert entry_name == "jira"
             seen.append(timeout)
             return "", 0
 

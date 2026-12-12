@@ -31,6 +31,8 @@ from claude_on_the_fly import (
     permissions,
     quota,
     sandbox,
+    sandbox_ops,
+    sandbox_routes,
     settings,
     tmux,
     turns,
@@ -602,6 +604,7 @@ class Orchestrator:
         # Daemon-wide service, but each turn receives a token bound to its own
         # workspace before the backend process is spawned.
         self._commands = command_broker
+        self._sandbox_urls: dict[str, str] = {}
         self._frontend = frontend
         self._platform = platform
         self._running: dict[int, asyncio.Task] = {}
@@ -1067,7 +1070,29 @@ class Orchestrator:
         try:
             if not turn.background:
                 await self._frontend.notify_start(chat_id)
-            await self._process_with_account(chat_id, turn)
+            policy = sandbox_routes.policy()
+            channel, _ = self._frontend.account_subjects(chat_id)
+            mode = policy.chat(self._platform, channel)
+            target = (self._platform, channel)
+            with sandbox_routes.use(mode, self._sandbox_urls, target=target):
+                if sandbox_ops.paused(target):
+                    self._journal.forget(turn.journal_id)
+                    sandbox_ops.failure("paused", sandbox_routes.turn())
+                    if not turn.background:
+                        await self._frontend.send(
+                            chat_id,
+                            Response(
+                                body="This workload is paused by the operator. Please retry after it resumes."
+                            ),
+                        )
+                    return
+                logger.info(
+                    "chat: platform=%s chat=%s sandbox=%s",
+                    self._platform,
+                    chat_id,
+                    sandbox.mode(),
+                )
+                await self._process_with_account(chat_id, turn)
         finally:
             if not turn.background:
                 await self._frontend.notify_complete(chat_id)
@@ -1207,13 +1232,13 @@ class Orchestrator:
                     "tmux is not on PATH, so this turn runs unmirrored; "
                     "install tmux to watch the agent's own terminal"
                 )
-            if self._egress is not None:
+            if self._egress is not None and sandbox_routes.current() != "off":
                 session_overrides.update(await self._egress.env_for(chat_id, session))
             if self._permissions is not None:
                 session_overrides.update(
                     await self._permissions.env_for(chat_id, session, workspace)
                 )
-            if self._commands is not None:
+            if self._commands is not None and sandbox_routes.current() != "off":
                 command_env = self._commands.agent_env(workspace)
                 command_token = command_env[commands.TOKEN_ENV]
                 session_overrides.update(command_env)
@@ -1371,6 +1396,8 @@ class Orchestrator:
             interrupted = True
             raise
         except ClaudeUnavailableError as exc:
+            if sandbox.enabled():
+                sandbox_ops.failure("missing", sandbox_routes.turn())
             logger.warning("Claude unavailable for chat %s: %s", chat_id, exc)
             if not turn.background:
                 await self._frontend.send(
@@ -1388,6 +1415,8 @@ class Orchestrator:
                 reason="unavailable",
             )
         except Exception as exc:
+            if sandbox.enabled():
+                sandbox_ops.failure(sandbox_ops.classify(exc), sandbox_routes.turn())
             logger.exception("Agent error for chat %s", chat_id)
             public_message = (
                 exc.public_message
@@ -2105,7 +2134,8 @@ async def _start_sandbox(
         # harmless endpoint here; the session token is layered by _process().
         command_broker = commands.CommandBroker(sandbox.shim_dir())
         await command_broker.start()
-        command_broker.publish_endpoint()
+        if sandbox_routes.current() is None:
+            command_broker.publish_endpoint()
     except Exception:
         logger.exception("sandbox: startup failed, revoking what already started")
         if command_broker is not None:
@@ -2186,12 +2216,16 @@ async def run(frontend: Frontend, platform: str) -> None:
 
         # When sandboxing is enabled, the broker holds the real API keys and the
         # agent reaches them only through loopback. start_default_broker publishes
-        # base-urls into os.environ that sandbox.agent_env forwards to the agent.
+        # base URLs to the current route or the legacy daemon environment.
         #
         # The egress proxy covers everything the broker cannot: it gates ordinary
         # HTTPS by destination host and, via the approval broker, can ask the
         # operator to grant an unknown one mid-run instead of failing the task.
-        broker_instance, session_egress, command_broker = await _start_sandbox(frontend)
+        policy = sandbox_routes.policy()
+        with sandbox_routes.use(policy.chat_mode(platform)) as sandbox_urls:
+            broker_instance, session_egress, command_broker = await _start_sandbox(
+                frontend
+            )
 
         # Approvals are independent of COTF_SANDBOX, so this is built whenever the
         # config asks for it rather than only inside the sandbox branch.
@@ -2208,6 +2242,7 @@ async def run(frontend: Frontend, platform: str) -> None:
             command_broker=command_broker,
             alert_sink=build_alert_sink(settings.environment(), cron_only=False),
         )
+        orch._sandbox_urls = sandbox_urls
         frontend.set_orchestrator(orch)
 
         stop = asyncio.Event()
@@ -2215,6 +2250,9 @@ async def run(frontend: Frontend, platform: str) -> None:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop.set)
 
+        heartbeat.sandbox = sandbox_ops.started(
+            platform, command_broker, broker_instance
+        )
         heartbeat.set_extra_provider(orch.heartbeat_extra)
         heartbeat_task = asyncio.create_task(heartbeat.run())
         idle_task = asyncio.create_task(orch.idle_compact_loop())
@@ -2229,7 +2267,8 @@ async def run(frontend: Frontend, platform: str) -> None:
         frontend_task = asyncio.create_task(frontend.start(orch.on_message))
         # Beside the listener, not before it: a slow agent must not hold back
         # the messages that are already arriving.
-        canary_task = asyncio.create_task(orch.run_canary())
+        with sandbox_routes.use(policy.chat_default, sandbox_urls):
+            canary_task = asyncio.create_task(orch.run_canary())
         logger.info("Running (%s). Ctrl+C to stop.", platform)
 
         await stop.wait()

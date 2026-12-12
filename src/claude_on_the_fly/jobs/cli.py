@@ -27,7 +27,15 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
-from claude_on_the_fly import agent, checks, envfile, sandbox, settings, tmux
+from claude_on_the_fly import (
+    agent,
+    checks,
+    envfile,
+    sandbox,
+    sandbox_routes,
+    settings,
+    tmux,
+)
 from claude_on_the_fly.heartbeat import (
     HeartbeatWriter,
     InstanceAlreadyClaimed,
@@ -242,6 +250,7 @@ def _startup_sweeps(ledger: ProcessLedger) -> tuple[int, list[Path]]:
 async def _run(token: str) -> None:
     """Wire the heartbeat + signal handlers, and drive the worker loop until
     stopped; then tear the heartbeat down."""
+    settings.check_operator_settings()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -270,7 +279,8 @@ async def _run(token: str) -> None:
         # daemon. A refusal is loud in the supervisor and costs nothing permanent --
         # the queue is durable, the jobs wait, and the next start replays them. The
         # opposite choice is silent and irreversible: the reads have happened.
-        await sandbox.verify_boundary()
+        with sandbox_routes.use(sandbox_routes.policy().worker_mode()):
+            await sandbox.verify_boundary()
 
         # After the boundary is proven and before anything claims work: a job's
         # agent needs the brokers a chat turn has, or every brokered tool fails
@@ -290,6 +300,7 @@ async def _run(token: str) -> None:
         # The composition root knows the runner is the concrete
         # OrchestratorAgentRunner (build_components constructs it); the port type
         # only promises `run`, so the in_flight access needs the cast.
+        heartbeat.sandbox = brokers.startup_status()
         heartbeat.set_extra_provider(
             lambda: _running_jobs(cast(OrchestratorAgentRunner, runner))
         )

@@ -18,7 +18,16 @@ import os
 from collections.abc import AsyncGenerator, Mapping
 from pathlib import Path
 
-from claude_on_the_fly import approvals, broker, codex_auth, commands, egress, sandbox
+from claude_on_the_fly import (
+    approvals,
+    broker,
+    codex_auth,
+    commands,
+    egress,
+    sandbox,
+    sandbox_ops,
+    sandbox_routes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +59,15 @@ class JobBrokers:
         self._credentials: broker.Broker | None = None
         self._commands: commands.CommandBroker | None = None
 
-    async def start(self) -> None:
+        self.urls: dict[str, str] = {}
+
+    async def start(self, *, scheduler: bool = False) -> None:
+        policy = sandbox_routes.policy()
+        mode = policy.shell_mode() if scheduler else policy.worker_mode()
+        with sandbox_routes.use(mode, self.urls, shell=scheduler):
+            await self._start()
+
+    async def _start(self) -> None:
         if not sandbox.enabled():
             # Same as the chat daemon: the ChatGPT login is brokered on its own
             # when asked for, and nothing else starts.
@@ -61,9 +78,10 @@ class JobBrokers:
                 logger.info("jobs: sandbox off, broker=on for the codex ChatGPT login")
             return
         try:
-            self._credentials = await broker.start_default_broker(
-                approvals=_never_asking()
-            )
+            if not sandbox_routes.is_shell():
+                self._credentials = await broker.start_default_broker(
+                    approvals=_never_asking()
+                )
             self._commands = commands.CommandBroker(sandbox.shim_dir(), self._tools)
             await self._commands.start()
         except Exception:
@@ -72,7 +90,8 @@ class JobBrokers:
             )
             await self.stop()
             raise
-        self._commands.publish_endpoint()
+        if sandbox_routes.current() is None:
+            self._commands.publish_endpoint()
         logger.info(
             "jobs: sandbox services started (credential broker=%s, commands=%s, "
             "approvals denied without asking)",
@@ -80,7 +99,11 @@ class JobBrokers:
             ",".join(self._commands.shimmed) or "none",
         )
 
+    def startup_status(self) -> dict:
+        return sandbox_ops.started("jobs", self._commands, self._credentials)
+
     async def stop(self) -> None:
+        self.urls.clear()
         if self._commands is not None:
             await self._commands.stop()
             self._commands = None
@@ -99,7 +122,7 @@ class JobBrokers:
         so the relay bridges it along with the brokers.
         """
         command_broker = self._commands
-        if command_broker is None:
+        if command_broker is None or sandbox_routes.current() == "off":
             yield {}
             return
         overrides: dict[str, str] = {}

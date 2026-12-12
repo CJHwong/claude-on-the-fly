@@ -476,6 +476,9 @@ class TestRunLoopWiring:
         order: list[str] = []
 
         class FakeBrokers:
+            def startup_status(self):
+                return {}
+
             async def start(self):
                 order.append("brokers.start")
 

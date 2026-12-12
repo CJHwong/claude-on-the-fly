@@ -119,6 +119,7 @@ FIELDS: dict[str, Field] = {
     "sandbox.extra_paths": Field("COTF_SANDBOX_EXTRA_PATHS", sep=":"),
     "sandbox.write_paths": Field("COTF_SANDBOX_WRITE_PATHS", sep=":"),
     "sandbox.broker_only_loopback": Field("COTF_SANDBOX_BROKER_ONLY_LOOPBACK"),
+    "sandbox.macos_loopback_ports": Field("COTF_SANDBOX_MACOS_LOOPBACK_PORTS", sep=","),
     "sandbox.scope_sessions": Field("COTF_SANDBOX_SCOPE_SESSIONS"),
     "agent.backend": Field("AGENT_BACKEND"),
     "agent.claude.mode": Field("CLAUDE_MODE"),
@@ -191,6 +192,9 @@ RESTART_REQUIRED = (
     # The spawn path must keep using the mode whose broker/proxy/jail services
     # were constructed at startup.
     "sandbox.mode",
+    "sandbox.profiles",
+    "sandbox.chat",
+    "sandbox.scheduler",
     # Decides whether the per-session egress proxy is constructed at all.
     "sandbox.egress",
     # Adds a route to the credential broker, which is built once.

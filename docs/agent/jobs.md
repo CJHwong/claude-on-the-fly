@@ -11,6 +11,18 @@ settings are construction-time settings and require a worker restart. They are
 listed in `settings.RESTART_REQUIRED`; changing the YAML does not partially
 reconfigure an already-running worker.
 
+Sandbox selection is frozen on daemon startup. `sandbox_routes.Policy.job`
+uses `origin.channel` for Slack and `origin.entry` for cron, including
+producer items. The per-task context covers workspace preparation, agent
+invocation and cleanup. In mixed mode the credential URLs stay in the
+task context and the command endpoint travels with its per-turn token.
+A named sandbox profile can narrow the global command allowlist.
+`FileInboxQueue` stamps sandboxed records with the effective policy during
+enqueue. The due check skips mismatched and paused origins before claim,
+leaving other records claimable. Legacy and off records have no stamp.
+The durable stamp stays on the file across stale recovery. Older workers
+ignore this field, so deploy the worker before activating new producers.
+
 ## Layers
 
 `jobs/core.py` is the clean core — stdlib only, no chat/DB/network/LLM/filesystem client. It holds `Job`, `Result`, and the five ports the worker depends on:

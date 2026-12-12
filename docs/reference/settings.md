@@ -39,10 +39,13 @@ falls back for that section without discarding unrelated sections.
 
 | Setting | Restart | Reason |
 |---|---|---|
-| `sandbox.mode` | Chat daemon | Broker, proxy, and jail posture are constructed together |
-| `sandbox.egress` | Chat daemon | Decides whether the per-session egress proxy is constructed, and whether it asks |
+| `sandbox.mode` | Chat and jobs | Broker, proxy and jail posture are constructed together |
+| `sandbox.chat` | Chat and jobs | Conversation IDs also govern Slack-origin background jobs |
+| `sandbox.profiles` | Affected chat, cron and jobs daemons | Named limits are bound to a turn and its broker tokens |
+| `sandbox.scheduler` | Cron and jobs | A single definition can run a shell and enqueue agent work |
+| `sandbox.egress` | Chat, jobs and sandboxed cron | Decides whether the per-session egress proxy is constructed, and whether it asks |
 | `accounts` | Chat and jobs daemons | Account profiles and credential broker routes are constructed at startup |
-| `commands` | Chat daemon | PATH shims and command broker are constructed once |
+| `commands` | Chat, jobs and sandboxed cron | PATH shims and command broker are constructed once |
 | `permissions.mode` | Chat daemon | Approval service and backend artifacts are constructed once |
 | `slack.slash_command` | Slack daemon | Registered with Slack at startup |
 | `slack.job_command` | Slack daemon | Trigger and producer queue are constructed together |

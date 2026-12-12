@@ -32,7 +32,7 @@ from collections.abc import Iterable
 from contextvars import ContextVar, Token
 from pathlib import Path
 
-from claude_on_the_fly import sandbox_linux, sandbox_macos, settings
+from claude_on_the_fly import sandbox_linux, sandbox_macos, sandbox_routes, settings
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +259,14 @@ def session_env(values: dict[str, str]) -> Token[dict[str, str] | None]:
     return _SESSION_ENV.set(values)
 
 
+def has_command_session() -> bool:
+    """A daemon-wide endpoint alone does not give this turn a command broker."""
+    from claude_on_the_fly import commands
+
+    session = _SESSION_ENV.get() or {}
+    return bool(session.get(commands.ENDPOINT_ENV) and session.get(commands.TOKEN_ENV))
+
+
 class SessionRelay:
     """Per-turn handle for the Linux netns bridge. A no-op on macOS.
 
@@ -470,6 +478,11 @@ class SandboxModeError(RuntimeError):
 
 
 def mode() -> str:
+    """The active dispatch's boundary, falling back to the startup setting."""
+    return sandbox_routes.current() or default_mode()
+
+
+def default_mode() -> str:
     """Resolved `sandbox.mode`: 'off', 'env', or 'jail' (default 'off').
 
     An unrecognised value raises. This reverses an earlier choice to resolve it
@@ -488,7 +501,8 @@ def mode() -> str:
     """
     # The broker, proxy, and command service are built once. Keep the spawn
     # boundary on that same startup mode until the reported restart happens.
-    raw = str(settings.startup_value("sandbox.mode", "off")).strip()
+    configured = settings.startup_value("sandbox.mode", "off")
+    raw = "off" if configured is False else str(configured).strip()
     value = raw.lower()
     if value in _MODES:
         return value
@@ -593,6 +607,15 @@ def _account_env(env: dict[str, str]) -> dict[str, str]:
     """Select one profile without changing the daemon environment."""
     from claude_on_the_fly import accounts
 
+    if sandbox_routes.profile():
+        for key in list(env):
+            if (
+                key.endswith("_BASE_URL")
+                or key in _PASSTHROUGH_ENDPOINTS
+                or key == "SSH_AUTH_SOCK"
+            ):
+                del env[key]
+    env.update(sandbox_routes.urls())
     account = accounts.current()
     if account is None:
         return env
@@ -685,7 +708,11 @@ def agent_env() -> dict[str, str] | None:
     # shadows the CLI's stored credential, so setting it on a turn that can reach
     # the keychain would change how an unjailed turn authenticates for no reason.
     env = _account_env(env)
-    claude_token = _claude_oauth_token()
+    claude_token = (
+        None
+        if sandbox_routes.is_shell() or sandbox_routes.profile()
+        else _claude_oauth_token()
+    )
     if claude_token is not None:
         env["ANTHROPIC_AUTH_TOKEN"] = claude_token
     env.update(overrides)
@@ -765,6 +792,9 @@ def _with_shims_on_path(env: dict[str, str]) -> dict[str, str]:
     if not populated:
         return env
     current = env.get("PATH", "")
+    # Host adapters invoked by absolute path forward to this same shim
+    # directory, even on a worker with a non-default data directory.
+    env["COTF_DATA_DIR"] = str(shims.parent)
     env["PATH"] = f"{shims}:{current}" if current else str(shims)
     return env
 
@@ -1027,6 +1057,8 @@ def _extra_read_paths(cap: int | None = _MAX_EXTRA_PATHS) -> list[str]:
     three entries should not take the daemon down with it.
     """
     paths = [p for p in settings.get("COTF_SANDBOX_EXTRA_PATHS").split(":") if p]
+    profile = sandbox_routes.profile()
+    selected: set[str] = set()
     granted: list[str] = []
     for entry in paths:
         resolved = resolve_grant_entry(entry)
@@ -1042,6 +1074,8 @@ def _extra_read_paths(cap: int | None = _MAX_EXTRA_PATHS) -> list[str]:
             )
             continue
         granted.append(str(resolved))
+        if profile and entry in profile.raw.get("extra_paths", []):
+            selected.add(str(resolved))
     if cap is not None and len(granted) > cap:
         logger.warning(
             "sandbox.extra_paths has %d granted entries; granting only the first "
@@ -1050,6 +1084,8 @@ def _extra_read_paths(cap: int | None = _MAX_EXTRA_PATHS) -> list[str]:
             cap,
         )
         granted = granted[:cap]
+    if profile:
+        return [g for g in granted if g in selected]
     return granted
 
 
@@ -1166,6 +1202,8 @@ def _extra_write_paths(cap: int | None = _MAX_EXTRA_PATHS) -> list[str]:
     keeps one setting from meaning two things.
     """
     entries = [p for p in settings.get("COTF_SANDBOX_WRITE_PATHS").split(":") if p]
+    profile = sandbox_routes.profile()
+    selected: set[str] = set()
     granted: list[str] = []
     for entry in entries:
         resolved = resolve_grant_entry(entry)
@@ -1181,6 +1219,8 @@ def _extra_write_paths(cap: int | None = _MAX_EXTRA_PATHS) -> list[str]:
             )
             continue
         granted.append(str(resolved))
+        if profile and entry in profile.raw.get("write_paths", []):
+            selected.add(str(resolved))
     if cap is not None and len(granted) > cap:
         logger.warning(
             "sandbox.write_paths has %d granted entries; granting only the first "
@@ -1189,6 +1229,8 @@ def _extra_write_paths(cap: int | None = _MAX_EXTRA_PATHS) -> list[str]:
             cap,
         )
         granted = granted[:cap]
+    if profile:
+        return [g for g in granted if g in selected]
     return granted
 
 
@@ -1274,7 +1316,10 @@ def _deny_most_in_force() -> bool:
     """
     if _platform().startswith("linux"):
         return True
-    return settings.get("COTF_SANDBOX_FS").lower() == "deny-most"
+    return (
+        sandbox_routes.profile() is not None
+        or settings.get("COTF_SANDBOX_FS").lower() == "deny-most"
+    )
 
 
 def _readable_paths(workspace: Path | str) -> list[str]:
@@ -1370,8 +1415,8 @@ def agent_guidance(workspace: Path | None = None) -> str:
         # Local ports only. The proxy is one of the broker services, so external
         # hosts still work through it: measured, a public host answered 200.
         net = (
-            "Local network reaches only the broker services; no other local port "
-            f"is reachable. {external}"
+            "Only broker and operator-approved local services are reachable, "
+            f"and no other local port is reachable. {external}"
         )
     else:
         net = external
@@ -1557,7 +1602,10 @@ def scoped_sessions() -> bool:
     next turn, and turning it on mid-conversation is what `codex_state.adopt_rollout`
     exists to survive.
     """
-    return settings.get("COTF_SANDBOX_SCOPE_SESSIONS").lower() in _TRUTHY
+    return (
+        sandbox_routes.current() != "off"
+        and settings.get("COTF_SANDBOX_SCOPE_SESSIONS").lower() in _TRUTHY
+    )
 
 
 def _claude_session_paths(workspace: Path) -> tuple[Path, Path, Path]:
@@ -1605,7 +1653,11 @@ def _codex_auth_denied() -> Path | None:
     """
     from claude_on_the_fly import codex_auth
 
-    if codex_auth.published_url() is None:
+    if (
+        not sandbox_routes.profile()
+        and not sandbox_routes.is_shell()
+        and codex_auth.published_url() is None
+    ):
         return None
     from claude_on_the_fly import accounts, envfile
 

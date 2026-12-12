@@ -50,7 +50,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from claude_on_the_fly import agent, sandbox, settings, tmux, transcript
+from claude_on_the_fly import (
+    agent,
+    sandbox,
+    sandbox_ops,
+    sandbox_routes,
+    settings,
+    tmux,
+    transcript,
+)
 from claude_on_the_fly.agent import ClaudeUnavailableError, current_backend_key
 from claude_on_the_fly.jobs.brokers import JobBrokers
 from claude_on_the_fly.jobs.core import Job, Result
@@ -207,6 +215,21 @@ class OrchestratorAgentRunner:
     brokers: JobBrokers | None = None
 
     async def run(self, job: Job) -> Result:
+        mode = sandbox_routes.policy().job(job.origin)
+        with sandbox_routes.use(
+            mode,
+            self.brokers.urls if mode and self.brokers else None,
+            target=sandbox_routes.target_for(job.origin),
+        ):
+            logger.info("jobs: job=%s sandbox=%s", job.id, sandbox.mode())
+            result = await self._run_job(job)
+            if not result.ok and sandbox.enabled():
+                sandbox_ops.failure(
+                    sandbox_ops.classify(result.text), sandbox_routes.turn()
+                )
+            return result
+
+    async def _run_job(self, job: Job) -> Result:
         # A keyed job's run id IS its session key, which is what makes the
         # workspace and the session uuid below stable across runs. An unkeyed one
         # gets a random id it will never see again.

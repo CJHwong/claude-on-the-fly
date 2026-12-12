@@ -545,6 +545,25 @@ def test_a_relative_path_through_a_planted_symlink_is_refused(tmp_path):
     assert commands._unsafe_path_argument(["link/etc/passwd"]) is None
 
 
+def test_unresolvable_argument_cannot_hide_a_later_workspace_escape(
+    tmp_path, monkeypatch
+):
+    resolve = Path.resolve
+
+    def inaccessible(path, *args, **kwargs):
+        if path.name == "unreadable":
+            raise PermissionError("fixture")
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", inaccessible)
+    assert (
+        commands._unsafe_path_argument(
+            ["unreadable", "../other-channel/report"], str(tmp_path)
+        )
+        == "../other-channel/report"
+    )
+
+
 def test_a_symlink_loop_argument_is_not_refused(tmp_path):
     """A path that cannot be resolved cannot be opened by the CLI either, so
     treating the failure as an escape would refuse a command over an argument that

@@ -4,6 +4,55 @@ Use `env` on every platform to keep credentials out of the agent process. Use `j
 to add filesystem and network restrictions: Seatbelt on macOS, bubblewrap plus a
 network namespace on Linux.
 
+## Start with one channel or job
+
+After provisioning the usual credentials and command rules, update the
+existing `sandbox` section of `config.yaml`. Use just the selectors you
+need. Replace the example ID with a Slack **channel ID** and the example
+job name with the exact `name` of a definition in `cron.yaml`.
+
+```yaml
+sandbox:
+  mode: "off"
+  fs: deny-most
+  broker_only_loopback: true
+  chat:
+    mode: "off"
+    slack:
+      C0123456789: jail
+  scheduler:
+    mode: "off"
+    jobs:
+      daily-report: jail
+```
+
+1. [Preview and verify the pilot](sandbox-rollout.md). Drain pending work
+   first. A changed policy holds newly sandboxed queue records until their
+   original limits match. Restart the jobs worker and the affected frontend
+   or scheduler together. Routing is pinned at startup.
+2. Try a benign read in the selected channel and an ordinary control channel.
+   Check the logs for the effective sandbox mode and the broker decision.
+   Threads, retries, compaction and Slack `$job` requests use the channel ID.
+   DMs have their own conversation IDs. Model selection cannot change a rule.
+3. For a scheduled definition, check the cron log and the jobs log. A
+   producer runs under that rule and every item it emits inherits the same
+   selection. Command-only jobs are supported. A sandboxed shell starts in
+   `workspaces/scheduler/<name>` with a curated environment and its own
+   broker token. Use absolute paths to read approved scripts. Only `jail`
+   enforces OS restrictions. An unattended command cannot ask for approval.
+4. To roll back a pilot, remove its selectors and restart those same daemons.
+   To rename a scheduled definition, update its rule at the same time.
+   A schedule reload with an unknown selector keeps the last valid schedule.
+
+Selected workloads share the global grants unless they have a
+[named sandbox profile](../reference/config-yaml.md#named-sandbox-profiles).
+Putting
+a channel in the jail does **not** confine allowed Slack sends to that
+channel. Unrestricted turns still run as the same OS user. Shared memory
+and transcript access are separate settings. The daemon must pass startup
+checks for its strongest configured mode before serving traffic. Use a
+separate service account and worker for mutually untrusted workloads.
+
 ## 1. Provision provider credentials
 
 The credential broker reads supported API keys from the host keychain. For Claude:

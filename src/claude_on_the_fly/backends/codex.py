@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shlex
+import sys
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -1776,6 +1777,14 @@ class CodexBackend:
             **context,
         )
 
+    @staticmethod
+    def _shell_args() -> list[str]:
+        # macOS login shells run path_helper, putting Homebrew before the
+        # session's CLI shims. Keep the environment the broker prepared.
+        if sys.platform == "darwin" and sandbox.has_command_session():
+            return ["-c", "allow_login_shell=false"]
+        return []
+
     def _base_argv(self, workspace: Path) -> list[str]:
         """`codex exec` argv up to (not including) the prompt or `resume`."""
         # `ollama launch codex` already invokes the codex binary; repeating
@@ -1800,6 +1809,7 @@ class CodexBackend:
             "--skip-git-repo-check",
             "--yolo",
             *permissions.codex_argv(),
+            *self._shell_args(),
             "-C",
             str(workspace),
             *model_args,
@@ -1874,6 +1884,7 @@ class CodexBackend:
         flags = [
             "--dangerously-bypass-approvals-and-sandbox",
             *permissions.codex_argv(),
+            *self._shell_args(),
             "-C",
             str(workspace),
             *model_args,

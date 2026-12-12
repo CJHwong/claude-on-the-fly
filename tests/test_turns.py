@@ -474,3 +474,18 @@ class TestBothPhasesResume:
         assert [t.turn_id for t in replay] == ["ordinary"]
         assert [t.turn_id for t in nudge] == ["parked"]
         assert "parking" in caplog.text
+
+    def test_failed_archive_preserves_the_channel_without_an_extra_replay(
+        self, journal, monkeypatch
+    ):
+        journal.record(
+            _turn(turn_id="held", replays=turns.MAX_REPLAYS, route={"channel": "C1"})
+        )
+        monkeypatch.setattr(journal, "park", lambda entry: False)
+        assert journal.take(now=1000.0) == ([], [])
+
+        replay, nudge = TurnJournal(journal.path).take(now=1001.0)
+        assert replay == []
+        assert [(entry.turn_id, entry.route) for entry in nudge] == [
+            ("held", {"channel": "C1"})
+        ]

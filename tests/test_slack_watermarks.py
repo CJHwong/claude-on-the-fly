@@ -178,3 +178,15 @@ class TestThreadWatermarks:
         watermarks.record("C1", "100.0", thread_ts="bad")
 
         assert len(watermarks) == 0
+
+    def test_missing_channel_and_invalid_event_leave_restart_position_intact(
+        self, tmp_path
+    ):
+        path = tmp_path / "watermarks.json"
+        watermarks = SlackWatermarks(path)
+        watermarks.record("C1", "100.0", "channel")
+        watermarks.record("", "101.0")
+        watermarks.record("C1", "invalid")
+        assert [
+            (row.channel, row.ts) for row in SlackWatermarks(path).recent(now=102)
+        ] == [("C1", "100.0")]

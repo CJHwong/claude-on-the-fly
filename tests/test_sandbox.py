@@ -655,6 +655,42 @@ def test_loopback_open_by_default(monkeypatch):
     assert sandbox._loopback_specs() == ("localhost:*",) * sandbox._LOOPBACK_SLOTS
 
 
+def test_macos_local_services_share_the_restricted_port_budget(monkeypatch):
+    monkeypatch.setenv("COTF_SANDBOX_BROKER_ONLY_LOOPBACK", "true")
+    monkeypatch.setenv("COTF_SANDBOX_MACOS_LOOPBACK_PORTS", "9123, 9123,54321")
+    assert set(sandbox_macos._loopback_specs(["54321"])) == {
+        "localhost:54321",
+        "localhost:9123",
+    }
+    assert set(sandbox_macos._loopback_specs([])) == {
+        "localhost:9123",
+        "localhost:54321",
+    }
+    with pytest.raises(sandbox.SandboxModeError, match="slots"):
+        sandbox_macos._loopback_specs(["1", "2", "3", "4"])
+
+
+def test_mac_jail_logs_the_actual_service_grants(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/sandbox-exec")
+    monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
+    monkeypatch.setenv("COTF_SANDBOX", "jail")
+    monkeypatch.setenv("COTF_SANDBOX_BROKER_ONLY_LOOPBACK", "true")
+    monkeypatch.setenv("COTF_SANDBOX_MACOS_LOOPBACK_PORTS", "9123")
+    monkeypatch.setattr(sandbox, "_loopback_ports", lambda: ["55001", "55002", "55003"])
+    with caplog.at_level("INFO"):
+        argv = sandbox.wrap(["codex"], tmp_path)
+    assert "_LOOPBACK_ALT3=localhost:9123" in argv
+    assert "localhost:9123" in caplog.text
+
+
+@pytest.mark.parametrize("bad", ["0", "65536", "*", "1:80", "1,,2", "-1", "９", "3.0"])
+def test_macos_rejects_invalid_extra_ports(monkeypatch, bad):
+    monkeypatch.setenv("COTF_SANDBOX_BROKER_ONLY_LOOPBACK", "true")
+    monkeypatch.setenv("COTF_SANDBOX_MACOS_LOOPBACK_PORTS", bad)
+    with pytest.raises(sandbox.SandboxModeError, match="macos_loopback_ports"):
+        sandbox_macos._loopback_specs([])
+
+
 def test_loopback_narrows_to_broker_port(monkeypatch):
     monkeypatch.setenv("COTF_SANDBOX_BROKER_ONLY_LOOPBACK", "1")
     _clear_loopback_env(monkeypatch)
@@ -1535,6 +1571,7 @@ def test_shims_go_on_path_only_where_a_broker_answers(monkeypatch):
         {"PATH": "/usr/bin", commands.ENDPOINT_ENV: "http://127.0.0.1:1"}
     )
     assert brokered["PATH"] == f"{shims}:/usr/bin"
+    assert brokered["COTF_DATA_DIR"] == str(shims.parent)
 
 
 # --- the agent's own memory has to survive the jail ---

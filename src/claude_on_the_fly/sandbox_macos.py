@@ -23,7 +23,7 @@ import logging
 import os
 from pathlib import Path
 
-from claude_on_the_fly import settings
+from claude_on_the_fly import sandbox_routes, settings
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +89,10 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 def _fs_base_profile() -> Path:
     """Filesystem base that jail.sb imports. `sandbox.fs: deny-most` selects
     fs-deny-most.sb; anything else keeps fs-allow-reads.sb (the default)."""
-    if settings.get("COTF_SANDBOX_FS").lower() == "deny-most":
+    if (
+        sandbox_routes.profile()
+        or settings.get("COTF_SANDBOX_FS").lower() == "deny-most"
+    ):
         return _DENY_MOST_PROFILE
     return _BASE_PROFILE
 
@@ -104,11 +107,44 @@ def _loopback_specs(ports: list[str]) -> tuple[str, str, str, str, str]:
     known at all, loopback stays open rather than locking the agent out of a
     service it needs.
 
-    A port past _LOOPBACK_SLOTS would be silently unreachable, so that case warns
-    loudly instead -- the same fixed-slot trade as `sandbox.extra_paths`.
+    A port past _LOOPBACK_SLOTS would be unreachable. Reject overflow with
+    user-specified ports. Preserve the existing warning for internal services.
     """
-    if settings.get("COTF_SANDBOX_BROKER_ONLY_LOOPBACK").lower() not in _TRUTHY:
+    profile = sandbox_routes.profile()
+    if (
+        not profile
+        and settings.get("COTF_SANDBOX_BROKER_ONLY_LOOPBACK").lower() not in _TRUTHY
+    ):
         return (_DEFAULT_LOOPBACK,) * _LOOPBACK_SLOTS  # ty: ignore[invalid-return-type]
+    extra = settings.get("COTF_SANDBOX_MACOS_LOOPBACK_PORTS")
+    if extra:
+        from claude_on_the_fly.sandbox import SandboxModeError
+
+        # Only literal TCP ports may enter the Seatbelt remote-ip parameters.
+        # Never drop a required hook or displace a per-session broker.
+        ports = list(ports)
+        for value in extra.split(","):
+            port = value.strip()
+            if not (
+                port.isascii()
+                and port.isdecimal()
+                and len(port) <= 5
+                and 1 <= int(port) <= 65535
+            ):
+                raise SandboxModeError(
+                    "sandbox.macos_loopback_ports requires ports 1 through 65535"
+                )
+            if not profile or int(port) in profile.raw.get("macos_loopback_ports", []):
+                ports.append(str(int(port)))
+        ports = list(dict.fromkeys(ports))
+        if len(ports) > _LOOPBACK_SLOTS:
+            raise SandboxModeError(
+                f"sandbox.macos_loopback_ports and broker services exceed {_LOOPBACK_SLOTS} Seatbelt slots"
+            )
+    if not ports and profile:
+        from claude_on_the_fly.sandbox import SandboxModeError
+
+        raise SandboxModeError("profile has no broker ports, refusing open loopback")
     if not ports:
         logger.warning(
             "sandbox.broker_only_loopback set but no broker base-url, "
@@ -322,7 +358,7 @@ def jail_argv(
         "sandbox: jailed %s (fs=%s, loopback=%s, project=%s)",
         Path(argv[0]).name,
         base.name,
-        [first, second, third],
+        list(dict.fromkeys(loopback)),
         project,
     )
     logger.debug("sandbox: seatbelt params %s", params)
