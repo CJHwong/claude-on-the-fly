@@ -336,25 +336,29 @@ def test_fs_base_deny_most_swaps_profile(monkeypatch):
 def test_wrap_deny_most_passes_capped_extra_paths(monkeypatch, tmp_path):
     monkeypatch.setenv("COTF_SANDBOX", "jail")
     monkeypatch.setenv("COTF_SANDBOX_FS", "deny-most")
-    # Four grants supplied; only three fit (SBPL has no arrays).
-    monkeypatch.setenv("COTF_SANDBOX_EXTRA_PATHS", "/a:/b:/c:/d")
+    # Seven grants supplied; only six fit (SBPL has no arrays).
+    monkeypatch.setenv("COTF_SANDBOX_EXTRA_PATHS", "/a:/b:/c:/d:/e:/f:/g")
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/sandbox-exec")
     monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
     out = sandbox.wrap(["claude"], tmp_path)
     assert f"_BASE={sandbox._DENY_MOST_PROFILE}" in out
     extras = [a for a in out if a.startswith("_EXTRA_")]
-    # Exactly three slots, always filled (unused padded with the project dir).
+    # Exactly six slots, always filled (unused padded with the project dir).
     assert sorted(a.split("=", 1)[0] for a in extras) == [
         "_EXTRA_1",
         "_EXTRA_2",
         "_EXTRA_3",
+        "_EXTRA_4",
+        "_EXTRA_5",
+        "_EXTRA_6",
     ]
     assert "_EXTRA_1=/a" in out and "_EXTRA_2=/b" in out and "_EXTRA_3=/c" in out
-    # Scoped to the _EXTRA_ slots rather than the whole argv. Matching "/d" across
+    assert "_EXTRA_4=/d" in out and "_EXTRA_5=/e" in out and "_EXTRA_6=/f" in out
+    # Scoped to the _EXTRA_ slots rather than the whole argv. Matching "/g" across
     # every parameter made this fail about one run in sixteen once the session
     # params arrived: _CODEX_HOME ends in a sha256 of the workspace, so a hash
-    # beginning with "d" contains "/d" and has nothing to do with the 4th grant.
-    assert "/d" not in " ".join(extras)  # the 4th grant is dropped
+    # beginning with "g" contains "/g" and has nothing to do with the 7th grant.
+    assert "/g" not in " ".join(extras)  # the 7th grant is dropped
 
 
 def test_wrap_deny_most_pads_unused_slots_with_project(monkeypatch, tmp_path):
@@ -365,9 +369,9 @@ def test_wrap_deny_most_pads_unused_slots_with_project(monkeypatch, tmp_path):
     monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
     out = sandbox.wrap(["claude"], tmp_path)
     project = str(tmp_path.resolve())
-    # No grants => all three slots resolve to the (already-allowed) project dir.
+    # No grants => all six slots resolve to the (already-allowed) project dir.
     assert out.count(f"_EXTRA_1={project}") == 1
-    assert f"_EXTRA_2={project}" in out and f"_EXTRA_3={project}" in out
+    assert all(f"_EXTRA_{index}={project}" in out for index in range(2, 7))
 
 
 def test_home_ancestors_walks_from_the_home_to_the_project_parent():
@@ -2015,8 +2019,8 @@ def linux(monkeypatch):
 def test_extra_paths_are_uncapped_on_linux(monkeypatch):
     """The cap is a seatbelt artifact -- SBPL has no arrays -- so carrying it onto
     a mount namespace would be inventing a limit to look consistent."""
-    monkeypatch.setenv("COTF_SANDBOX_EXTRA_PATHS", "/a:/b:/c:/d:/e")
-    assert len(sandbox._extra_read_paths(cap=None)) == 5
+    monkeypatch.setenv("COTF_SANDBOX_EXTRA_PATHS", "/a:/b:/c:/d:/e:/f:/g")
+    assert len(sandbox._extra_read_paths(cap=None)) == 7
     assert len(sandbox._extra_read_paths()) == sandbox._MAX_EXTRA_PATHS
 
 
@@ -4119,7 +4123,7 @@ def test_the_codex_write_grant_is_the_per_thread_home_when_scoped(
 
 
 def test_the_cross_thread_session_denies_come_after_the_operator_allows():
-    """`sandbox.extra_paths` is operator-supplied, capped at 3, and `_RUNTIME_*` is
+    """`sandbox.extra_paths` is operator-supplied, capped at 6, and `_RUNTIME_*` is
     derived from the backend's own install location. Both are subpath allows, so an
     entry naming an ancestor of the session stores re-opens them.
 
@@ -5110,8 +5114,8 @@ def test_write_paths_refuse_a_symlink_to_an_escape_path(monkeypatch, caplog, tmp
 
 def test_write_paths_are_uncapped_on_linux(monkeypatch):
     """Same reasoning as the read grant: the cap is a seatbelt artifact."""
-    monkeypatch.setenv("COTF_SANDBOX_WRITE_PATHS", "/a:/b:/c:/d:/e")
-    assert len(sandbox._extra_write_paths(cap=None)) == 5
+    monkeypatch.setenv("COTF_SANDBOX_WRITE_PATHS", "/a:/b:/c:/d:/e:/f:/g")
+    assert len(sandbox._extra_write_paths(cap=None)) == 7
     assert len(sandbox._extra_write_paths()) == sandbox._MAX_EXTRA_PATHS
 
 

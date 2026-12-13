@@ -157,7 +157,7 @@ sandbox:
     - ~/soul/.git/hooks
 ```
 
-On macOS the named path uses one of the three entries.
+On macOS the named path uses one of the six entries.
 
 Treat that as a guard against the common mistakes, not as a boundary. The PATH
 directories are read from the daemon's own environment, so a directory that is only on
