@@ -1054,7 +1054,7 @@ def _extra_read_paths(cap: int | None = _MAX_EXTRA_PATHS) -> list[str]:
     grant fails closed. It costs the agent capability -- most likely its own
     interpreter, and then the run stops with a clear error -- and costs the
     operator nothing they were not already being protected from. A typo in one of
-    three entries should not take the daemon down with it.
+    six entries should not take the daemon down with it.
     """
     paths = [p for p in settings.get("COTF_SANDBOX_EXTRA_PATHS").split(":") if p]
     profile = sandbox_routes.profile()

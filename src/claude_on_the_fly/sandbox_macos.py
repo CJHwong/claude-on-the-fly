@@ -34,8 +34,11 @@ _BASE_PROFILE = _SEATBELT_DIR / "fs-allow-reads.sb"
 _DENY_MOST_PROFILE = _SEATBELT_DIR / "fs-deny-most.sb"
 _JAIL_PROFILE = _SEATBELT_DIR / "jail.sb"
 
-# SBPL has no arrays, so operator read grants are a fixed, documented cap.
-_MAX_EXTRA_PATHS = 3
+# SBPL has no arrays, so operator path grants are a fixed, documented cap.
+# Six per list. The first three carried the checkout, the Git config and the
+# Rhapsody event log; three more let a job add its own state or cache tree
+# without replacing one of them.
+_MAX_EXTRA_PATHS = 6
 # Default loopback allow: every loopback port (agent dev servers/tests work).
 _DEFAULT_LOOPBACK = "localhost:*"
 # Fixed loopback allow slots in the jail profile, since SBPL has no arrays. Five

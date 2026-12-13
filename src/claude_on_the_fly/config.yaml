@@ -392,7 +392,7 @@ sandbox:
   # egress: gated
 
   # jail mode only. deny-most makes $HOME opaque; grant the agent's own interpreter
-  # (mise, nvm, ~/.local/bin) via extra_paths or the run cannot start. Capped at 3
+  # (mise, nvm, ~/.local/bin) via extra_paths or the run cannot start. Capped at 6
   # on macOS only, because SBPL has no arrays; Linux takes a list of any length.
   # Entries are granted read-only; `write_paths` below is the one that grants
   # writes.

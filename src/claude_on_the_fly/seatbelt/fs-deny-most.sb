@@ -6,7 +6,7 @@
 ;; Same shape as fs-allow-reads.sb, but the home directory is opaque by default. Where fs-allow-reads.sb
 ;; does a global (allow file-read*) with a secret denylist, this denies every
 ;; read under _HOME and then re-grants only what the agent needs, plus up to
-;; three operator-named paths (_EXTRA_1.._EXTRA_3, from COTF_SANDBOX_EXTRA_PATHS).
+;; six operator-named paths (_EXTRA_1.._EXTRA_6, from COTF_SANDBOX_EXTRA_PATHS).
 ;; Reads outside _HOME (system libraries, the toolchain) stay allowed so the
 ;; binaries the agent runs still start.
 ;;
@@ -22,7 +22,7 @@
 ;; redirected daemon's data dir lives under _HOME and stays opaque like the rest.
 ;;
 ;; Parameters (injected by the wrapper): _HOME, _DATA_DIR, _PROJECT_DIR, _TMPDIR,
-;; _CLAUDE_PROJECTS, _CLAUDE_PROJECT, _EXTRA_1.._EXTRA_3, _WRITE_1.._WRITE_3,
+;; _CLAUDE_PROJECTS, _CLAUDE_PROJECT, _EXTRA_1.._EXTRA_6, _WRITE_1.._WRITE_6,
 ;; _RUNTIME_1.._RUNTIME_16,
 ;; _CODEX_LINK_1.._CODEX_LINK_8
 ;; and _ANCESTOR_1.._ANCESTOR_8
@@ -167,11 +167,14 @@
 (allow file-read* (subpath (param "_RUNTIME_14")))
 (allow file-read* (subpath (param "_RUNTIME_15")))
 (allow file-read* (subpath (param "_RUNTIME_16")))
-;; Operator grants (COTF_SANDBOX_EXTRA_PATHS, capped at 3). Unused slots point
+;; Operator grants (COTF_SANDBOX_EXTRA_PATHS, capped at 6). Unused slots point
 ;; at _PROJECT_DIR, already allowed above, so they add nothing.
 (allow file-read* (subpath (param "_EXTRA_1")))
 (allow file-read* (subpath (param "_EXTRA_2")))
 (allow file-read* (subpath (param "_EXTRA_3")))
+(allow file-read* (subpath (param "_EXTRA_4")))
+(allow file-read* (subpath (param "_EXTRA_5")))
+(allow file-read* (subpath (param "_EXTRA_6")))
 ;; Metadata on every directory above a runtime or operator grant. A subpath
 ;; grant says nothing about the parents that lead to it, and the opaque $HOME
 ;; denies stat() on them, so anything that canonicalizes its own path dies
@@ -200,6 +203,9 @@
 (allow file-read-metadata (path-ancestors (param "_EXTRA_1")))
 (allow file-read-metadata (path-ancestors (param "_EXTRA_2")))
 (allow file-read-metadata (path-ancestors (param "_EXTRA_3")))
+(allow file-read-metadata (path-ancestors (param "_EXTRA_4")))
+(allow file-read-metadata (path-ancestors (param "_EXTRA_5")))
+(allow file-read-metadata (path-ancestors (param "_EXTRA_6")))
 ;; Metadata on the directories between $HOME and the project dir. The subpath
 ;; grant on _PROJECT_DIR does not reach its parents, and the opaque $HOME denies
 ;; stat() on them, so a tool that canonicalizes its cwd fails before it starts:
@@ -388,7 +394,7 @@
 (deny file-write* (subpath (string-append (param "_PROJECT_DIR") "/.idea")))
 
 ;; ---------------------------------------------------------------------------
-;; -- Operator write grants (COTF_SANDBOX_WRITE_PATHS, capped at 3) --
+;; -- Operator write grants (COTF_SANDBOX_WRITE_PATHS, capped at 6) --
 ;; ---------------------------------------------------------------------------
 ;; Read as well as write: a path the agent can write but cannot stat is not a
 ;; capability anyone asked for, and on Linux the bind grants both, so granting
@@ -410,14 +416,23 @@
 (allow file-write* (subpath (param "_WRITE_1")))
 (allow file-write* (subpath (param "_WRITE_2")))
 (allow file-write* (subpath (param "_WRITE_3")))
+(allow file-write* (subpath (param "_WRITE_4")))
+(allow file-write* (subpath (param "_WRITE_5")))
+(allow file-write* (subpath (param "_WRITE_6")))
 (allow file-read* (subpath (param "_WRITE_1")))
 (allow file-read* (subpath (param "_WRITE_2")))
 (allow file-read* (subpath (param "_WRITE_3")))
+(allow file-read* (subpath (param "_WRITE_4")))
+(allow file-read* (subpath (param "_WRITE_5")))
+(allow file-read* (subpath (param "_WRITE_6")))
 ;; Without the ancestor metadata the agent cannot resolve its way down to the
 ;; grant, and the write fails with ENOENT rather than a denial.
 (allow file-read-metadata (path-ancestors (param "_WRITE_1")))
 (allow file-read-metadata (path-ancestors (param "_WRITE_2")))
 (allow file-read-metadata (path-ancestors (param "_WRITE_3")))
+(allow file-read-metadata (path-ancestors (param "_WRITE_4")))
+(allow file-read-metadata (path-ancestors (param "_WRITE_5")))
+(allow file-read-metadata (path-ancestors (param "_WRITE_6")))
 ;; git runs the hooks and honours the config of any repository in a grant on
 ;; the operator's next command there, outside the jail. The workspace denies
 ;; the same two above; these cover the operator's own trees, at any depth. The
@@ -427,6 +442,9 @@
 (deny file-write* (require-all (subpath (param "_WRITE_1")) (regex "/\\.git(/hooks(/|$)|/config$|$)")))
 (deny file-write* (require-all (subpath (param "_WRITE_2")) (regex "/\\.git(/hooks(/|$)|/config$|$)")))
 (deny file-write* (require-all (subpath (param "_WRITE_3")) (regex "/\\.git(/hooks(/|$)|/config$|$)")))
+(deny file-write* (require-all (subpath (param "_WRITE_4")) (regex "/\\.git(/hooks(/|$)|/config$|$)")))
+(deny file-write* (require-all (subpath (param "_WRITE_5")) (regex "/\\.git(/hooks(/|$)|/config$|$)")))
+(deny file-write* (require-all (subpath (param "_WRITE_6")) (regex "/\\.git(/hooks(/|$)|/config$|$)")))
 ;; The data dir's `cron.yaml` and `config.yaml` when they link into a grant: the
 ;; cron daemon runs one unjailed and the broker obeys the other. The ancestors
 ;; are denied as nodes, which blocks renaming a parent away and back; creating
@@ -440,6 +458,9 @@
 (allow file-write* (subpath (param "_UNPROTECT_1")))
 (allow file-write* (subpath (param "_UNPROTECT_2")))
 (allow file-write* (subpath (param "_UNPROTECT_3")))
+(allow file-write* (subpath (param "_UNPROTECT_4")))
+(allow file-write* (subpath (param "_UNPROTECT_5")))
+(allow file-write* (subpath (param "_UNPROTECT_6")))
 ;; A dotenv inside a write grant stays unwritable, not merely unreadable. The
 ;; read deny at the end of this file already hides it; without these, a turn
 ;; could still truncate or overwrite the operator's token file in a tree they
@@ -450,6 +471,9 @@
 (deny file-write* (require-all (subpath (param "_WRITE_1")) (regex "(.*/)?\\.env")))
 (deny file-write* (require-all (subpath (param "_WRITE_2")) (regex "(.*/)?\\.env")))
 (deny file-write* (require-all (subpath (param "_WRITE_3")) (regex "(.*/)?\\.env")))
+(deny file-write* (require-all (subpath (param "_WRITE_4")) (regex "(.*/)?\\.env")))
+(deny file-write* (require-all (subpath (param "_WRITE_5")) (regex "(.*/)?\\.env")))
+(deny file-write* (require-all (subpath (param "_WRITE_6")) (regex "(.*/)?\\.env")))
 
 ;; ---------------------------------------------------------------------------
 ;; -- Every dotenv, everywhere --
