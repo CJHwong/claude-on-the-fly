@@ -1251,6 +1251,7 @@ class TestCodexBackendRun:
         }
         this_turn = {
             "input_tokens": 14000,
+            "cached_input_tokens": 9000,
             "output_tokens": 150,
             "reasoning_output_tokens": 0,
         }
@@ -1275,6 +1276,7 @@ class TestCodexBackendRun:
             )
 
         assert resp.tokens_in == 14000
+        assert resp.cached_input_tokens == 9000
         assert resp.tokens_out == 150
 
     async def test_tokens_in_falls_back_to_stdout_when_no_session_data(

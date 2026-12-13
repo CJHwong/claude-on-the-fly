@@ -2561,6 +2561,7 @@ class TestSuccessMarker:
             "cron": "* * * * *",
             "min_tool_calls": 1,
             "success_marker": "CACHE_PUBLISHED",
+            "record_usage": producer,
         }
         if producer:
             (tmp_path / "publish.md").write_text(prompt)
@@ -2584,7 +2585,16 @@ class TestSuccessMarker:
         monkeypatch.setattr(
             agent,
             "run",
-            AsyncMock(return_value=agent.Response(body=body, tool_counts={"Read": 1})),
+            AsyncMock(
+                return_value=agent.Response(
+                    body=body,
+                    tool_counts={"Read": 1},
+                    model="example",
+                    tokens_in=50,
+                    cached_input_tokens=30,
+                    tokens_out=7,
+                )
+            ),
         )
         notifier = AsyncMock()
         runner = OrchestratorAgentRunner(data_dir=tmp_path)
@@ -2592,6 +2602,16 @@ class TestSuccessMarker:
         notifier.notify.assert_awaited_once()
         origin, result = notifier.notify.await_args.args
         assert result.ok is expected_ok
+        assert result.usage == (
+            {
+                "model": "example",
+                "input_tokens": 50,
+                "cached_input_tokens": 30,
+                "output_tokens": 7,
+            }
+            if producer
+            else None
+        )
         assert result.tool_calls == 1
         if expected_ok:
             assert result.text == body
@@ -3161,3 +3181,14 @@ async def test_cron_shutdown_reaps_background_descendants_before_cancellation_co
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError, TimeoutError):
             await task
+
+
+def test_usage_flag_requires_boolean_and_prompt(tmp_path):
+    for fields in (
+        {"prompt": "test", "record_usage": "false"},
+        {"command": "true", "record_usage": True},
+    ):
+        with pytest.raises(ValueError, match="record_usage"):
+            load_config(
+                cfg(tmp_path, {"name": "example", "cron": "* * * * *", **fields})
+            )

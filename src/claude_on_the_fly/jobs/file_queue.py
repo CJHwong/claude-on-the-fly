@@ -241,6 +241,8 @@ class FileInboxQueue:
             "text": result.text,
             "completed_at": _utcnow_iso(),
         }
+        if result.usage is not None:
+            result_payload["usage"] = result.usage
         result_path = self._done / f"{job.id}.result.json"
         tmp = result_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(result_payload), encoding="utf-8")
@@ -332,7 +334,11 @@ class FileInboxQueue:
                 (self._done / f"{job_id}.json").read_text(encoding="utf-8")
             )
             origin = job_data["origin"]
-            result = Result(ok=bool(result_data["ok"]), text=str(result_data["text"]))
+            result = Result(
+                ok=bool(result_data["ok"]),
+                text=str(result_data["text"]),
+                usage=result_data.get("usage"),
+            )
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("jobs: cannot redeliver %s: %s", job_id, exc)
             return None
