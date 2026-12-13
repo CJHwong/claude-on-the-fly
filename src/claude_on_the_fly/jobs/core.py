@@ -130,6 +130,7 @@ class Result:
     ok: bool
     text: str
     tool_calls: int = 0
+    usage: dict[str, int | str | None] | None = None
 
 
 @dataclass(frozen=True)

@@ -1769,6 +1769,7 @@ class CodexBackend:
             verified_reply=result.get("verified_reply"),
             cost=computed_cost,
             duration=duration,
+            cached_input_tokens=usage.get("cached_input_tokens"),
             tokens_in=tokens_in,
             tokens_out=tokens_out,
             model=model_label,

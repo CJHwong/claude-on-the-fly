@@ -1265,3 +1265,26 @@ class TestAvailableAt:
         (row,) = q.list_unfinished()
         assert row.available_at == at
         assert not row.in_flight
+
+
+async def test_usage_receipt_survives_redelivery(tmp_path):
+    from claude_on_the_fly.jobs.notifiers import LogNotifier
+
+    queue = FileInboxQueue(tmp_path)
+    queue.enqueue(_job("100-test", kind="cron", entry="example", record_usage=True))
+    job = queue.claim()
+    assert job is not None
+    usage = {
+        "model": "example",
+        "input_tokens": 100,
+        "cached_input_tokens": 60,
+        "output_tokens": 5,
+    }
+    queue.complete(job, Result(ok=True, text="OK", usage=usage))
+    (delivery,) = queue.undelivered()
+    assert delivery.result.usage == usage
+    lines = []
+    await LogNotifier(lambda entry, line: lines.append(line)).notify(
+        delivery.origin, delivery.result
+    )
+    assert json.loads(lines[0].split("usage ")[1]) == usage

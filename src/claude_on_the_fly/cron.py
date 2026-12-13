@@ -249,6 +249,7 @@ class CronEntry:
     # Seconds: how old the latest missed fire may be and still run on start.
     catch_up: float | None = None
     success_marker: str | None = None
+    record_usage: bool = False
     retention_days: int | None = None
 
     @property
@@ -368,6 +369,7 @@ ENTRY_KEYS = frozenset(
         "max_fires",
         "profile",
         "min_tool_calls",
+        "record_usage",
         "success_marker",
         "catch_up",
     }
@@ -499,6 +501,13 @@ def _validate_entry(
             "bare command runs no agent"
         )
 
+    record_usage = data.get("record_usage", False)
+    if not isinstance(record_usage, bool) or (
+        record_usage and not (has_prompt or has_file)
+    ):
+        raise ValueError(
+            f"{where}: 'record_usage' requires a boolean and an agent prompt"
+        )
     success_marker = None
     if "success_marker" in data:
         success_marker = data["success_marker"]
@@ -527,6 +536,7 @@ def _validate_entry(
         producer_timeout=producer_timeout,
         min_tool_calls=min_tool_calls,
         catch_up=catch_up,
+        record_usage=record_usage,
         success_marker=success_marker,
     )
     _validate_template(entry, where)
@@ -1464,7 +1474,11 @@ class CronDaemon:
         job = Job(
             id=f"{time.time_ns()}-{uuid4().hex[:8]}",
             prompt=prompt,
-            origin={"kind": "cron", "entry": entry.name},
+            origin={
+                "kind": "cron",
+                "entry": entry.name,
+                **({"record_usage": True} if entry.record_usage else {}),
+            },
             key=key,
             session_key=session_key,
             timeout=float(entry.timeout),

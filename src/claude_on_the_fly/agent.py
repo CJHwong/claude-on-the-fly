@@ -793,6 +793,8 @@ class Response:
     delivery_receipt: dict | None = None
     fast_mode: bool = False
 
+    cached_input_tokens: int | None = None
+
     @property
     def has_stats(self) -> bool:
         return bool(self.cost or self.model)

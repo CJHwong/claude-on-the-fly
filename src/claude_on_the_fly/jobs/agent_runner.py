@@ -128,6 +128,15 @@ def sweep_run_workspaces(data_dir: Path, *, days: int) -> list[Path]:
 
 def _evaluate_response(job: Job, response: agent.Response) -> Result:
     """Keep the reply and tool count when a configured success condition fails."""
+    usage: dict[str, int | str | None] | None = None
+    if job.origin.get("kind") == "cron" and job.origin.get("record_usage") is True:
+        measured = bool(response.tokens_in or response.tokens_out)
+        usage = {
+            "model": response.model or None,
+            "input_tokens": response.tokens_in if measured else None,
+            "cached_input_tokens": response.cached_input_tokens,
+            "output_tokens": response.tokens_out if measured else None,
+        }
     tool_calls = sum(response.tool_counts.values())
     if job.min_tool_calls and tool_calls < job.min_tool_calls:
         return Result(
@@ -137,6 +146,7 @@ def _evaluate_response(job: Job, response: agent.Response) -> Result:
                 f"call{'' if tool_calls == 1 else 's'}, below the floor of "
                 f"{job.min_tool_calls}.\n{response.body}"
             ),
+            usage=usage,
             tool_calls=tool_calls,
         )
     if job.success_marker is not None:
@@ -151,9 +161,10 @@ def _evaluate_response(job: Job, response: agent.Response) -> Result:
             return Result(
                 ok=False,
                 text=f"Job missing success marker {job.success_marker!r} on the first nonblank reply line.\n{response.body}",
+                usage=usage,
                 tool_calls=tool_calls,
             )
-    return Result(ok=True, text=response.body, tool_calls=tool_calls)
+    return Result(ok=True, text=response.body, usage=usage, tool_calls=tool_calls)
 
 
 def _failure_signals(

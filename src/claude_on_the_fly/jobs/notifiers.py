@@ -12,6 +12,7 @@ rather than in the loop: the worker should not learn to branch on `origin`, and
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 from typing import Any, Protocol
@@ -49,6 +50,8 @@ class LogNotifier:
         stamp = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
         status = "done" if result.ok else "FAILED"
         body = result.text.rstrip()
+        if result.usage is not None:
+            body += f"\nusage {json.dumps(result.usage, sort_keys=True)}"
         self._append(str(entry), f"--- {stamp} reply ({status}) ---\n{body}\n")
 
 

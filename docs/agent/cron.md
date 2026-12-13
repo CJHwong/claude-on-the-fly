@@ -288,3 +288,10 @@ task again; only the agent wrapper announces an agent process ending.
 
 `heartbeat_extra` publishes `running_commands` for one reader:
 `supervisor.pending_work`, which says what a stop will cancel *before* it signals.
+
+## Usage receipts
+
+Set `record_usage: true` on an agent entry to include the model and token
+counts in the archived result and the entry's completion log. The default
+is off. Cached Codex input is a subset of input. Missing readings are
+null. The receipt adds no prompt or reply text to the usage fields.
