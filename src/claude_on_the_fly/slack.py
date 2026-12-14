@@ -29,7 +29,7 @@ from slack_sdk.http_retry.builtin_async_handlers import (
 )
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
-from claude_on_the_fly import button_presses, checks, logs, settings
+from claude_on_the_fly import button_presses, checks, logs, settings, slack_decisions
 from claude_on_the_fly.agent import (
     DATA_DIR,
     MAX_ATTACHMENT_BYTES,
@@ -3752,7 +3752,13 @@ class SlackFrontend(Frontend):
         messages = _reply_messages(response.body, response)
         for index, (text, blocks) in enumerate(messages, start=1):
             error = await self._post_reply_part(
-                channel, thread_ts, text, blocks, index, len(messages)
+                channel,
+                thread_ts,
+                text,
+                blocks,
+                index,
+                len(messages),
+                prompt=response.body,
             )
             if error is None:
                 continue
@@ -3793,15 +3799,26 @@ class SlackFrontend(Frontend):
         blocks: list[dict],
         index: int,
         total: int,
+        *,
+        prompt: str | None = None,
     ) -> str | None:
         """Post one part of a reply. `None` means it landed; anything else is the
         error code, with the part number in the log line so a reply that stops
         half way is diagnosable from the log alone."""
+        # Bind every suggestion to the full response before displaying it.
+        scoped = any(b.get("type") == "actions" for b in blocks)
+        if scoped:
+            for block in blocks:
+                if block.get("type") == "actions":
+                    block["block_id"] = "cotf-menu-" + uuid4().hex
+        initial = (
+            [b for b in blocks if b.get("type") != "actions"] if scoped else blocks
+        )
         try:
             resp = await self._app.client.chat_postMessage(
                 channel=channel,
                 text=text,
-                blocks=blocks,
+                blocks=initial,
                 thread_ts=thread_ts,
                 # A reply's links are for the user to click, not for Slack to
                 # fetch; an unfurl adds noise and pushes buttons off-screen.
@@ -3829,6 +3846,26 @@ class SlackFrontend(Frontend):
 
         if resp.get("ok"):
             self._remember_sent_timestamp(resp["ts"])
+            if scoped:
+                registered = slack_decisions.register(
+                    DATA_DIR / "state",
+                    self._user_id,
+                    channel,
+                    thread_ts,
+                    resp["ts"],
+                    blocks,
+                    prompt or text,
+                )
+                if not registered:
+                    return "approval_registration_failed"
+                try:
+                    updated = await self._app.client.chat_update(
+                        channel=channel, ts=resp["ts"], text=text, blocks=blocks
+                    )
+                    if not updated.get("ok"):
+                        return "approval_display_failed"
+                except Exception:
+                    return "approval_display_failed"
             logger.debug("send: ok ts=%s", resp["ts"])
             return None
         error = resp.get("error", "unknown_error")
@@ -4630,6 +4667,8 @@ class SlackFrontend(Frontend):
         )
         body = prefix + response.body
         for text, blocks in _reply_messages(body, response):
+            # A fallback DM has a different audience and no approval context.
+            blocks = [b for b in blocks if b.get("type") != "actions"]
             try:
                 resp = await self._app.client.chat_postMessage(
                     channel=dm_channel,
