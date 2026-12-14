@@ -1059,7 +1059,12 @@ class TestSend:
             assert len(call[1]["text"].encode()) <= SLACK_TEXT_FIELD_BYTES
         assert delivered == []
 
-    async def test_footer_and_buttons_close_the_last_message_only(self, frontend):
+    async def test_footer_and_buttons_close_the_last_message_only(
+        self, frontend, tmp_path, monkeypatch
+    ):
+        (tmp_path / "state").mkdir()
+        monkeypatch.setattr(slack_mod, "DATA_DIR", tmp_path)
+        frontend._app.client.chat_update = AsyncMock(return_value={"ok": True})
         session_id = _session_key("C1", "t1")
         frontend._sessions[session_id] = ("C1", "t1")
         frontend._app.client.chat_postMessage.return_value = {"ok": True, "ts": "99.0"}
@@ -1076,7 +1081,10 @@ class TestSend:
         first = [b["type"] for b in calls[0][1]["blocks"]]
         last = [b["type"] for b in calls[-1][1]["blocks"]]
         assert first == ["markdown"]
-        assert last == ["markdown", "context", "actions"]
+        assert last == ["markdown", "context"]
+        frontend._app.client.chat_update.assert_awaited_once()
+        updated = frontend._app.client.chat_update.call_args.kwargs["blocks"]
+        assert [b["type"] for b in updated] == ["markdown", "context", "actions"]
 
     async def test_every_part_records_its_timestamp(self, frontend):
         session_id = _session_key("C1", "t1")
@@ -5288,7 +5296,10 @@ class TestSuggestionActions:
             ],
         }
 
-    async def test_send_renders_suggestions(self, frontend):
+    async def test_send_renders_suggestions(self, frontend, tmp_path, monkeypatch):
+        (tmp_path / "state").mkdir()
+        monkeypatch.setattr(slack_mod, "DATA_DIR", tmp_path)
+        frontend._app.client.chat_update = AsyncMock(return_value={"ok": True})
         session_id = _session_key("C1", "t1")
         frontend._sessions[session_id] = ("C1", "t1")
         frontend._app.client.chat_postMessage.return_value = {"ok": True, "ts": "99.0"}
@@ -5297,7 +5308,7 @@ class TestSuggestionActions:
             session_id, Response(body="hello", suggestions=["alpha?", "beta?"])
         )
 
-        blocks = frontend._app.client.chat_postMessage.call_args[1]["blocks"]
+        blocks = frontend._app.client.chat_update.call_args[1]["blocks"]
         actions = next(b for b in blocks if b["type"] == "actions")
         labels = [e["text"]["text"] for e in actions["elements"]]
         assert labels == ["alpha?", "beta?"]
@@ -9224,3 +9235,170 @@ class TestRespondEphemeral:
         with caplog.at_level("WARNING", logger="claude_on_the_fly.slack"):
             await frontend._respond_ephemeral("", "x")
         assert "respond_ephemeral: no response_url" in caplog.text
+
+
+@pytest.mark.parametrize("natural", [False, True])
+async def test_scoped_suggestion_round_trip(frontend, monkeypatch, tmp_path, natural):
+    from types import SimpleNamespace
+
+    from claude_on_the_fly import slack_decisions as sd
+
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setattr(slack_mod, "DATA_DIR", tmp_path)
+    session = _session_key("C1", "100")
+    frontend._sessions[session] = ("C1", "100")
+    frontend._app.client.chat_postMessage.return_value = {"ok": True, "ts": "101"}
+    frontend._app.client.chat_update = AsyncMock(return_value={"ok": True})
+    label = "Open the runtime PR"
+    spec = dict(action=label, target="repo/main", details="revision 1, no merge")
+    body = f"Approval: <@U1>\n{label}\nrepo/main\nrevision 1, no merge"
+    if natural:
+        label = "發布草稿"
+        body = "12/14 Ebisu 會議紀錄草稿已完成，請確認是否發布。"
+        spec = dict(
+            action=label, target="meeting thread", details="draft v1, same audience"
+        )
+    await frontend.send(
+        session,
+        Response(body=body, suggestions=["查看內容", label] if natural else [label]),
+    )
+    args = SimpleNamespace(
+        user="U1",
+        channel="C1",
+        thread="100",
+        menu="101",
+        label=label,
+        mode="status",
+        evidence=None,
+    )
+
+    def decide():
+        return sd.decide(state, "channel/test", args, spec)
+
+    initial = frontend._app.client.chat_postMessage.call_args.kwargs["blocks"]
+    assert not any(b["type"] == "actions" for b in initial)
+    assert frontend._app.client.chat_update.call_args.kwargs["ts"] == "101"
+    assert decide() == "pending"
+    args.mode = "start"
+    press = dict(
+        v=1,
+        press_id="press",
+        channel="C1",
+        thread_ts="100",
+        message_ts="101",
+        user_id="U1",
+        display="test",
+        label=label,
+        action_ts="1700000000.1",
+        recorded_at="2023-11-14T22:13:20.200000+00:00",
+        message_user="U_SELF",
+        message_bot_id="B1",
+        action_id="cotf-sugg:1" if natural else "cotf-sugg:0",
+        block_id=frontend._app.client.chat_update.call_args.kwargs["blocks"][-1][
+            "block_id"
+        ],
+    )
+    marker = dict(
+        v=1,
+        pid=1,
+        ledger=sd.bridge.LEDGER_NAME,
+        process_started_at="start",
+        written_at="1970-01-01T00:00:01+00:00",
+    )
+    (state / sd.bridge.MARKER_NAME).write_text(json.dumps(marker))
+    (state / sd.bridge.LEDGER_NAME).write_text(json.dumps(press))
+    monkeypatch.setattr(sd.bridge, "process_started_at", lambda pid: "start")
+    turn = dict(
+        phase="dispatched",
+        compact=False,
+        replays=0,
+        source_event=None,
+        turn_id="1700000000300000000-abcd1234",
+        recorded_at=1700000030,
+        text='[from-id: U1] [display: "test"] ' + label,
+        route=dict(
+            channel="C1",
+            thread_ts="100",
+            message_ts="101",
+            workspace=dict(name="channel/test"),
+        ),
+    )
+    journal = state / "slack.turns.json"
+    journal.write_text(json.dumps([turn]))
+    with patch.object(sd.time, "time", return_value=1700001801):
+        assert decide() is None
+    with patch.object(sd.time, "time", return_value=1700000040):
+        for name in ("user", "channel", "thread", "menu", "label"):
+            with patch.object(args, name, "other"):
+                assert decide() is None
+        if not natural:
+            assert (
+                sd.decide(state, "channel/test", args, {**spec, "target": "other"})
+                is None
+            )
+        (state / sd.bridge.LEDGER_NAME).write_text(
+            json.dumps({**press, "block_id": "wrong"})
+        )
+        assert decide() is None
+        (state / sd.bridge.LEDGER_NAME).write_text(json.dumps(press))
+        journal.write_text(json.dumps([{**turn, "replays": 1}]))
+        assert decide() is None
+        journal.write_text(json.dumps([turn]))
+        assert decide() == "execution started"
+        assert decide() is None
+        args.mode = "completed"
+        args.evidence = "verified"
+        assert decide() == "completed"
+        args.mode = "corrected"
+        args.evidence = "same message, formatting verified"
+        for field in ("target", "details"):
+            assert (
+                sd.decide(state, "channel/test", args, {**spec, field: "other"}) is None
+            )
+        assert decide() == "corrected"
+        assert decide() is None
+        args.mode = "start"
+        assert decide() is None
+    args.menu = "102"
+    assert decide() is None
+    frontend._app.client.chat_postMessage.return_value = {"ok": True, "ts": "102"}
+    await frontend.send(session, Response(body=body, suggestions=[label]))
+    args.mode = "withdrawn"
+    assert decide() == "withdrawn"
+    args.mode = "start"
+    assert decide() is None
+
+
+async def test_no_buttons_in_fallback_dm(frontend):
+    frontend._session_sender_ids[1] = "U_ALLOWED"
+    frontend._app.client.conversations_open = AsyncMock(
+        return_value={"channel": {"id": "D1"}}
+    )
+    frontend._app.client.chat_postMessage.return_value = {"ok": True, "ts": "101"}
+    await frontend._fallback_dm(
+        1, Response(body="Draft", suggestions=["Publish"]), "C1", "error"
+    )
+    assert all(
+        b["type"] != "actions"
+        for b in frontend._app.client.chat_postMessage.call_args.kwargs["blocks"]
+    )
+
+
+async def test_no_approval_button_when_registration_fails(frontend, monkeypatch):
+    frontend._app.client.chat_postMessage.return_value = {"ok": True, "ts": "101"}
+    frontend._app.client.chat_update = AsyncMock()
+    monkeypatch.setattr(slack_mod.slack_decisions, "register", lambda *a: False)
+    body = "Approval: <@U1>\nPublish\nTarget\nDetails"
+    text, blocks = slack_mod._reply_messages(
+        body, Response(body=body, suggestions=["Publish"])
+    )[0]
+    assert (
+        await frontend._post_reply_part("C1", "100", text, blocks, 1, 1)
+        == "approval_registration_failed"
+    )
+    frontend._app.client.chat_update.assert_not_called()
+    assert not any(
+        b["type"] == "actions"
+        for b in frontend._app.client.chat_postMessage.call_args.kwargs["blocks"]
+    )
