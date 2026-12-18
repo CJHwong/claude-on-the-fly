@@ -1445,6 +1445,7 @@ class SlackFrontend(Frontend):
         )
         self._handler: AsyncSocketModeHandler | None = None
         self._on_message: IncomingMessageHandler | None = None
+        self._recovery_task: asyncio.Task | None = None
         self._orchestrator: Orchestrator | None = None
         self._warm_task: asyncio.Task | None = None
         # The catch-up a Socket Mode `hello` starts. Held so it is not
@@ -2124,6 +2125,11 @@ class SlackFrontend(Frontend):
 
         self._handler = AsyncSocketModeHandler(self._app, self._app_token)
         self._handler.client.message_listeners.append(self._on_socket_message)
+        from .recover import serve
+
+        self._recovery_task = asyncio.create_task(
+            serve(self, DATA_DIR / "state" / "slack-recovery")
+        )
         await self._handler.start_async()
         logger.info("Slack connected via Socket Mode (user_id=%s)", self._user_id)
 
@@ -3720,6 +3726,10 @@ class SlackFrontend(Frontend):
             self._failed_events.discard(channel, ts)
 
     async def stop(self) -> None:
+        if self._recovery_task is not None:
+            self._recovery_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._recovery_task
         hello_task = self._hello_task
         if hello_task is not None and not hello_task.done():
             hello_task.cancel()

@@ -23,6 +23,7 @@ empty configuration and ends with a sandboxed agent whose tool calls require app
 - [Migrate old thread directories](how-to/migrate-workspaces.md).
 - [Review skill proposals from past sessions](how-to/reflect-on-skills.md).
 - [Recover a wedged daemon](how-to/recover-a-wedged-daemon.md).
+- [Recover a parked Slack request](how-to/recover-slack.md).
 - [Troubleshoot configuration](how-to/troubleshoot-configuration.md).
 
 ## Look something up
