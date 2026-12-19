@@ -492,7 +492,7 @@ not an unbounded workspace history replay. None of these bounds is a setting.
 | `slash_command` | string / unset | Bot-token Slack command | Restart required |
 | `job_command` | string / `$job` | Prefix for background work; empty disables | Restart Slack |
 | `alert_target` | string / unset | Slack channel or DM id for alerts: cron and job failures, a Slack message handler that raises (at most one alert per 30 minutes), and a failed startup canary; unset disables alerts | Restart chat, jobs and cron |
-| `startup_canary` | boolean / `false` | At startup, run one agent turn that must answer `PONG`; a failure is logged, shown in the dashboard and `claude-tui status`, and sent to `alert_target`. Costs one agent turn per start | Restart Slack |
+| `startup_canary` | boolean / `false` | At startup, run one agent turn that must answer `PONG`; a failure is logged, shown in the dashboard and `claude-tui status`, and sent to `alert_target`. Costs one agent turn per start | Startup |
 | `progress_end_label` | boolean / `false` | When a turn ends, add `✓ Completed` or `■ Stopped` as the last line of its progress timeline in a DM or group DM | Immediate |
 | `session_cap` | positive integer / `1000` | Retained thread sessions; invalid uses default | Immediate |
 | `reply_soft_limit` | positive integer / `10` | Turns admitted per thread before `$continue` is required; a turn counts when it reaches the agent, so messages queued behind a running one are counted too | Immediate |
@@ -685,15 +685,15 @@ See [Upgrade safely](../how-to/upgrade-safely.md).
 
 | Key | Type / default | Effect | Lifecycle |
 |---|---|---|---|
-| `strict_config` | string / `enforce` | `enforce` (default): broken security config **refuses to load** instead of degrading to weaker bundled defaults, at three places — (1) the whole file: unparseable YAML, duplicate keys, or `config.yaml` not a regular file; (2) unknown keys: an unrecognised top-level section, or an unrecognised nested key inside a security section; (3) a security section that is not a mapping, or a security field whose value cannot be read as its type. Security sections are `accounts`, `routing`, `egress`, `commands`, `permissions`, `sandbox`, `slack`, `telegram`, `security`, `policy`, `jobs`, `broker`, `limits`, `agent`, `verified_reply`. Individual readers add their own refusals on top (e.g. a malformed `egress.never_ask`, an unusable `permissions` block, a bad `commands` tool entry). `warn` restores the old degrade-and-log behaviour for a migration window: the broken piece falls back to bundled/code defaults and everything else still loads. An unrecognised `strict_config` value itself is an error in both modes | Restart required |
-| `taint` | string / `warn` (new installs seed `enforce`) | Execution-risk taint gate for cloned/downloaded content: `enforce` refuses to execute tainted paths until a path+digest-bound approval clears them; `warn` logs; `off` disables | Restart required |
+| `strict_config` | string / `enforce` | `enforce` (default): broken security config **refuses to load** instead of degrading to weaker bundled defaults, at three places — (1) the whole file: unparseable YAML, duplicate keys, or `config.yaml` not a regular file; (2) unknown keys: an unrecognised top-level section, or an unrecognised nested key inside a security section; (3) a security section that is not a mapping, or a security field whose value cannot be read as its type. Security sections are `accounts`, `routing`, `egress`, `commands`, `permissions`, `sandbox`, `slack`, `telegram`, `security`, `policy`, `jobs`, `broker`, `limits`, `agent`, `verified_reply`. Individual readers add their own refusals on top (e.g. a malformed `egress.never_ask`, an unusable `permissions` block, a bad `commands` tool entry). `warn` restores the old degrade-and-log behaviour for a migration window: the broken piece falls back to bundled/code defaults and everything else still loads. An unrecognised `strict_config` value itself is an error in both modes | Immediate |
+| `taint` | string / `warn` (new installs seed `enforce`) | Execution-risk taint gate for cloned/downloaded content: `enforce` refuses to execute tainted paths until a path+digest-bound approval clears them; `warn` logs; `off` disables | Immediate |
 | `output_sanitize` | string / `on` | Sanitize untrusted output (ANSI/control stripping, secret-shape masking, length caps) before prompts/logs; `off` disables the command-broker pass | Next turn |
 
 ## `limits`
 
 | Key | Type / default | Effect | Lifecycle |
 |---|---|---|---|
-| `max_concurrent_turns` | integer / `4` (bundled; unset inherits it, no unlimited spelling) | Cross-process cap on concurrent agent turns: daemons/jobs sharing a data dir share one slot pool (`state/limits/`, strictest declared limit wins; different data dirs share only via a common absolute `COTF_LIMITS_STATE_DIR`); excess turns queue | Restart required |
+| `max_concurrent_turns` | integer / `4` (bundled; unset inherits it, no unlimited spelling) | Cross-process cap on concurrent agent turns: daemons/jobs sharing a data dir share one slot pool (`state/limits/`, strictest declared limit wins; different data dirs share only via a common absolute `COTF_LIMITS_STATE_DIR`); excess turns queue | Next turn |
 | `turn_timeout_seconds` | number / unset | Default turn timeout when a caller passes none | Next turn |
 
 ## `policy`

@@ -562,6 +562,34 @@ def test_startup_value_keeps_security_mode_pinned_until_restart(operator_setting
     assert settings.check_reload() == ("sandbox.mode", "permissions.mode")
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (
+            "limits:\n  max_concurrent_turns: 4\n",
+            "limits:\n  max_concurrent_turns: 8\n",
+        ),
+        ('security:\n  taint: "warn"\n', 'security:\n  taint: "enforce"\n'),
+        (
+            'security:\n  strict_config: "enforce"\n',
+            'security:\n  strict_config: "warn"\n',
+        ),
+        ("slack:\n  startup_canary: false\n", "slack:\n  startup_canary: true\n"),
+    ],
+)
+def test_settings_read_on_every_use_do_not_ask_for_a_restart(
+    operator_settings, before, after
+):
+    """Each of these is read where it is used, every time: the turn limit at
+    each turn start, taint at each check, strict_config at each load, the
+    canary flag when the canary runs. A restart notice for them told the
+    operator to do something that changes nothing."""
+    operator_settings.write_text(before)
+    settings.check_operator_settings()
+    operator_settings.write_text(after)
+    assert settings.check_reload() == ()
+
+
 def test_worker_construction_settings_are_restart_required():
     assert {
         "jobs.concurrency",

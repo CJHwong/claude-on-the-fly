@@ -497,14 +497,9 @@ RESTART_REQUIRED = (
     # producer and the chat daemons.
     "slack.alert_target",
     "telegram.alert_target",
-    # The canary runs once, when the Slack daemon starts.
-    "slack.startup_canary",
-    "security.strict_config",
-    "security.taint",
     # Decides whether credentials live in brokerd or in this process;
     # the brokers are constructed once at startup either way.
     "broker.privsep",
-    "limits.max_concurrent_turns",
     "policy.mode",
 )
 

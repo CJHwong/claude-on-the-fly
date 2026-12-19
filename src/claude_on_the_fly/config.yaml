@@ -925,7 +925,7 @@ security:
   # output_sanitize: "on"
 
 limits:
-  # Global turn governance. Restart to apply max_concurrent_turns.
+  # Global turn governance. max_concurrent_turns applies from the next turn.
   # The cap is cross-process: chat daemons and the jobs worker sharing
   # one data dir share one slot pool (state/limits/), and the strictest
   # declared limit wins. Daemons with different data dirs only share a

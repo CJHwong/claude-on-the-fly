@@ -58,7 +58,6 @@ migration window. See the [`security` reference](config-yaml.md#security).
 | `slack.slash_command` | Slack daemon | Registered with Slack at startup |
 | `slack.job_command` | Slack daemon | Trigger and producer queue are constructed together |
 | `slack.alert_target` | Chat, jobs and cron daemons | Alert sinks are constructed at startup |
-| `slack.startup_canary` | Slack daemon | The canary runs once, at startup |
 | `telegram.alert_target` | Chat, jobs and cron daemons | Alert sinks are constructed at startup |
 | `jobs.queue_kind` | Slack and jobs daemons | Producer and worker must use the same adapter |
 | `jobs.concurrency` | Jobs daemon | Worker pool size is fixed for the run |
@@ -67,10 +66,7 @@ migration window. See the [`security` reference](config-yaml.md#security).
 | `jobs.workspace_keep_days` | Jobs daemon | Read once, by the startup workspace sweep |
 | `jobs.keyed_workspace_max` | Jobs daemon | Read once, by the startup workspace sweep |
 | `agent.codex.chatgpt_via_broker` | Chat and jobs daemons | Adds a route to the credential broker, which is built once |
-| `security.strict_config` | All daemons | Governs the loaders themselves; a running process keeps its startup posture |
-| `security.taint` | Chat and jobs daemons | The execution-risk gate is wired at startup |
 | `broker.privsep` | Chat and jobs daemons | Decides whether credentials live in `cotf-brokerd` or in the frontend process; brokers are constructed once either way |
-| `limits.max_concurrent_turns` | Chat and jobs daemons | The cross-process slot pool is joined at startup; raising it takes effect after current holders drain |
 | `policy.mode` | Chat and jobs daemons | Observe/enforce is decided when the gate is constructed |
 
 The chat frontend reports changes represented by `settings.RESTART_REQUIRED` on the
