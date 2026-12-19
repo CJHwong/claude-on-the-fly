@@ -396,6 +396,25 @@ def _alive(pid: int) -> bool:
     return True
 
 
+async def _gone(pid: int, seconds: float = 5.0) -> bool:
+    """True once `pid` is dead or a zombie, within `seconds`.
+
+    A group kill is delivered, not finished, when the call returns. Under a
+    loaded CI runner the grandchild was still signalable for a moment after,
+    so a single `kill(pid, 0)` read a killed process as alive.
+    """
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        with contextlib.suppress(OSError, IndexError):
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            if stat.rsplit(") ", 1)[1].startswith("Z"):
+                return True
+        await asyncio.sleep(0.05)
+    return False
+
+
 async def _wait_for_file(path: Path, seconds: float = 10.0) -> str:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -492,4 +511,4 @@ async def test_a_grandchild_in_the_same_group_is_killed_and_output_is_kept(tmp_p
     assert time.monotonic() - started < 15
     assert result.stdout == b"parent output\n"
     assert result.returncode == 0
-    assert not _alive(int((tmp_path / "grandchild").read_text()))
+    assert await _gone(int((tmp_path / "grandchild").read_text()))
