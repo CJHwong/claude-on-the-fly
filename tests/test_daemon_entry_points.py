@@ -95,10 +95,10 @@ class TestCronMain:
         monkeypatch.setattr(registry, "make_queue", lambda: MagicMock())
         built: list[dict] = []
 
-        def fake_build(env, **kwargs):
+        def fake_build(**kwargs):
             built.append(kwargs)
 
-        monkeypatch.setattr(alerts, "build_alert_sink", fake_build)
+        monkeypatch.setattr(alerts, "live_alert_sink", fake_build)
         monkeypatch.setattr(cron_mod.asyncio, "run", lambda coro: coro.close())
         assert cron_mod.main() == 0
         assert built == [{"cron_only": False}]

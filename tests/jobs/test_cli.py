@@ -774,7 +774,9 @@ def test_running_jobs_with_nothing_in_flight_is_empty() -> None:
     assert cli._running_jobs(runner) == {"running_jobs": []}
 
 
-async def test_the_daily_sweep_reads_the_settings_each_time(monkeypatch) -> None:
+async def test_the_daily_sweep_reads_the_settings_each_time(
+    monkeypatch, caplog
+) -> None:
     """jobs.workspace_keep_days and jobs.keyed_workspace_max are live: each
     daily run reads them, and a running job's workspace is never swept."""
     import asyncio
@@ -785,7 +787,7 @@ async def test_the_daily_sweep_reads_the_settings_each_time(monkeypatch) -> None
         calls.append(
             {"days": days, "keyed_max": keyed_max, "busy": in_use(Path("/w/a"))}
         )
-        return []
+        return [Path("/w/old")]
 
     monkeypatch.setattr(cli, "sweep_run_workspaces", sweep)
     values = iter(["30", "7"])
@@ -796,12 +798,14 @@ async def test_the_daily_sweep_reads_the_settings_each_time(monkeypatch) -> None
         in_flight = {"j1": {"workspace": "/w/a"}}
 
     stop = asyncio.Event()
-    task = asyncio.create_task(cli._daily_sweeps(Runner(), stop, interval_s=0.01))
-    while len(calls) < 2:
-        await asyncio.sleep(0.005)
-    stop.set()
-    await asyncio.wait_for(task, timeout=1.0)
+    with caplog.at_level("INFO", logger=cli.logger.name):
+        task = asyncio.create_task(cli._daily_sweeps(Runner(), stop, interval_s=0.01))
+        while len(calls) < 2:
+            await asyncio.sleep(0.005)
+        stop.set()
+        await asyncio.wait_for(task, timeout=1.0)
 
+    assert "retired 1 finished job workspace(s)" in caplog.text
     assert calls[:2] == [
         {"days": 30, "keyed_max": 5, "busy": True},
         {"days": 7, "keyed_max": 5, "busy": True},
