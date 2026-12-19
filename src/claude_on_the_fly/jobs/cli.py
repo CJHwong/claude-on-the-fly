@@ -123,6 +123,14 @@ def _workspace_keep_days() -> int:
     return int(_env_float("JOBS_WORKSPACE_KEEP_DAYS", DEFAULT_WORKSPACE_KEEP_DAYS))
 
 
+def _keyed_workspace_max() -> int:
+    """How many keyed job workspaces each platform keeps, from
+    `JOBS_KEYED_WORKSPACE_MAX`. 0 (the default) keeps them all: a keyed
+    workspace is a job's continuity, so deleting one is an operator's choice.
+    """
+    return int(_env_float("JOBS_KEYED_WORKSPACE_MAX", 0))
+
+
 def _timeout_s() -> float | None:
     """Per-job wall-clock limit for `agent.run`, in seconds, from `JOBS_TIMEOUT`.
 
@@ -243,7 +251,9 @@ def _startup_sweeps(ledger: ProcessLedger) -> tuple[int, list[Path]]:
     """
     killed = ledger.sweep()
     tmux.sweep(tmux.JOB_SESSION_PREFIX)
-    retired = sweep_run_workspaces(agent.DATA_DIR, days=_workspace_keep_days())
+    retired = sweep_run_workspaces(
+        agent.DATA_DIR, days=_workspace_keep_days(), keyed_max=_keyed_workspace_max()
+    )
     return killed, retired
 
 

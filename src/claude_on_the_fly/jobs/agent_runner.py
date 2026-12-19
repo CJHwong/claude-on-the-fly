@@ -89,12 +89,6 @@ RUNS_DIRNAME = "__runs"
 # below is the bound — age first, then a total-size cap oldest-first.
 OUTBOX_ARCHIVE_KEEP_DAYS = 30
 OUTBOX_ARCHIVE_MAX_BYTES = 1024 * 1024 * 1024
-# Keyed-workspace count cap per platform (D12). A keyed workspace is never
-# age-swept (it is the continuity), but distinct keys are unbounded: a
-# producer minting a fresh session_key per poll leaves a workspace per
-# poll. Past the cap the least-recently-touched keyed workspaces go; a key
-# in active use keeps refreshing its mtime and is never the victim.
-KEYED_WORKSPACE_MAX_PER_PLATFORM = 500
 # Aggregate directories under a platform: Slack conversation workspaces
 # live at slack/dm/<user>, slack/channel/<id>, slack/mpim/<id>, so the
 # direct child is a container for many conversations, never one keyed
@@ -372,9 +366,15 @@ def sweep_outbox_archives(
 def prune_keyed_workspaces(
     data_dir: Path,
     *,
-    max_per_platform: int = KEYED_WORKSPACE_MAX_PER_PLATFORM,
+    max_per_platform: int,
 ) -> list[Path]:
     """Cap keyed workspaces per platform, least-recently-touched first (D12).
+
+    Opt-in through `jobs.keyed_workspace_max`. A keyed workspace is a job's
+    continuity, and a producer that mints a key per poll leaves one per poll,
+    so a cap bounds the disk. It deletes data the docs otherwise promise to
+    keep, so no build turns it on by itself: a hidden 500 default deleted 324
+    workspaces on a deployed host at upgrade on 2026-12-19.
 
     Keyed workspaces (direct children of `workspaces/<platform>/`, excluding
     `__runs/` and the Slack aggregate containers `dm`/`channel`/`mpim`,
@@ -419,7 +419,9 @@ def prune_keyed_workspaces(
     return removed
 
 
-def sweep_run_workspaces(data_dir: Path, *, days: int) -> list[Path]:
+def sweep_run_workspaces(
+    data_dir: Path, *, days: int, keyed_max: int = 0
+) -> list[Path]:
     """Delete one-shot workspaces last touched over `days` ago; return what went.
     `days` of 0 or less disables the age sweep. Blocking; call it off the
     event loop.
@@ -454,10 +456,11 @@ def sweep_run_workspaces(data_dir: Path, *, days: int) -> list[Path]:
             logger.info("jobs: swept %d outbox archive file(s)", len(archived))
     except Exception:
         logger.exception("jobs: outbox archive sweep failed")
-    try:
-        prune_keyed_workspaces(data_dir)
-    except Exception:
-        logger.exception("jobs: keyed workspace prune failed")
+    if keyed_max > 0:
+        try:
+            prune_keyed_workspaces(data_dir, max_per_platform=keyed_max)
+        except Exception:
+            logger.exception("jobs: keyed workspace prune failed")
     if days <= 0:
         return []
     cutoff = time.time() - days * 86400.0

@@ -347,6 +347,26 @@ def test_run_sweep_skips_a_platform_that_cannot_be_opened(
     assert refused.is_dir() and not swept.exists()
 
 
+def test_run_sweep_keeps_every_keyed_workspace_by_default(tmp_path: Path) -> None:
+    """A keyed workspace is a job's continuity, and the docs promise it is never
+    swept. A hidden 500-per-platform cap broke that promise on upgrade: on
+    2026-12-19 it deleted 324 workspaces on the deployed host before the jobs
+    daemon was stopped. The cap is now opt-in through `jobs.keyed_workspace_max`."""
+    # One past the old hidden cap, so the old default would have deleted one.
+    keyed = [_keyed(tmp_path, "cron", f"key-{age}", age) for age in range(1, 502)]
+    assert sweep_run_workspaces(tmp_path, days=30) == []
+    assert all(path.is_dir() for path in keyed)
+
+
+def test_run_sweep_applies_the_keyed_cap_only_when_set(tmp_path: Path) -> None:
+    oldest = _keyed(tmp_path, "cron", "oldest", 300)
+    older = _keyed(tmp_path, "cron", "older", 200)
+    newest = _keyed(tmp_path, "cron", "newest", 1)
+    sweep_run_workspaces(tmp_path, days=30, keyed_max=1)
+    assert not oldest.exists() and not older.exists()
+    assert newest.is_dir()
+
+
 def test_run_sweep_survives_a_failing_outbox_sweep_and_a_failing_prune(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -360,7 +380,7 @@ def test_run_sweep_survives_a_failing_outbox_sweep_and_a_failing_prune(
     monkeypatch.setattr(runner_mod, "sweep_outbox_archives", explode)
     monkeypatch.setattr(runner_mod, "prune_keyed_workspaces", explode)
     with caplog.at_level(logging.ERROR, logger=runner_mod.logger.name):
-        assert sweep_run_workspaces(tmp_path, days=30) == [old]
+        assert sweep_run_workspaces(tmp_path, days=30, keyed_max=1) == [old]
     assert "outbox archive sweep failed" in caplog.text
     assert "keyed workspace prune failed" in caplog.text
     assert not old.exists()

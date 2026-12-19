@@ -211,6 +211,7 @@ A keyed workspace is never swept, however old. It *is* the continuity for the ne
 | `jobs.timeout` | `agent.DEFAULT_TIMEOUT` | Per-job wall clock; `0` or negative means no limit. A `Job.timeout` from a producer overrides it |
 | `jobs.concurrency` | `1` | How many jobs run at once. A property of the machine, deliberately separate from a producer's own `max_concurrent` |
 | `jobs.workspace_keep_days` | `30` | How long a finished one-shot workspace is kept before the startup sweep retires it; `0` keeps them forever. Keyed workspaces are never swept |
+| `jobs.keyed_workspace_max` | `0` | Keyed workspaces kept per platform, least recently touched deleted first at startup. `0` keeps them all, as the retention notes above promise. Opt-in only: a hidden 500 default deleted 324 workspaces on a deployed host at upgrade on 2026-12-19 |
 | `jobs.diagnose_failures` | `false` | Experimental. On failure, read the run's own transcript and append deterministic signals to the alert text. codex and claude |
 | `JOBS_SLACK_TOKEN` | falls back to `SLACK_TOKEN` | Notifier token. Stays in `.env`: it is a credential |
 

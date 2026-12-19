@@ -344,9 +344,10 @@ class TestRunLoopWiring:
         order: list[str] = []
         seen: dict[str, object] = {}
 
-        def fake_sweep(data_dir, *, days):
+        def fake_sweep(data_dir, *, days, keyed_max):
             order.append("workspaces")
             seen["data_dir"], seen["days"] = data_dir, days
+            seen["keyed_max"] = keyed_max
             return [tmp_path / "dead-run"]
 
         async def fake_run_loop(*_args, **_kwargs):
@@ -363,7 +364,7 @@ class TestRunLoopWiring:
             await cli._run("xoxb-token")
 
         assert order == ["workspaces", "run_loop"]
-        assert seen == {"data_dir": cli.agent.DATA_DIR, "days": 30}
+        assert seen == {"data_dir": cli.agent.DATA_DIR, "days": 30, "keyed_max": 0}
         assert "retired 1 finished job workspace(s)" in "\n".join(
             r.getMessage() for r in caplog.records
         )
@@ -712,6 +713,36 @@ def test_workspace_keep_days_defaults_to_thirty() -> None:
 def test_workspace_keep_days_reads_the_setting(monkeypatch) -> None:
     monkeypatch.setenv("JOBS_WORKSPACE_KEEP_DAYS", "7")
     assert cli._workspace_keep_days() == 7
+
+
+def test_keyed_workspace_max_defaults_to_off() -> None:
+    """Off by default: deleting a keyed workspace deletes a job's continuity,
+    so an operator opts in to the cap rather than discovering it."""
+    assert cli._keyed_workspace_max() == 0
+
+
+def test_keyed_workspace_max_reads_the_setting(monkeypatch) -> None:
+    monkeypatch.setenv("JOBS_KEYED_WORKSPACE_MAX", "500")
+    assert cli._keyed_workspace_max() == 500
+
+
+def test_the_startup_sweep_passes_the_keyed_cap(monkeypatch) -> None:
+    seen: dict[str, int] = {}
+
+    def sweep(_data_dir, *, days, keyed_max):
+        seen.update(days=days, keyed_max=keyed_max)
+        return []
+
+    monkeypatch.setenv("JOBS_KEYED_WORKSPACE_MAX", "7")
+    monkeypatch.setattr(cli, "sweep_run_workspaces", sweep)
+    monkeypatch.setattr(cli.tmux, "sweep", lambda _prefix: None)
+
+    class Ledger:
+        def sweep(self):
+            return 0
+
+    cli._startup_sweeps(Ledger())
+    assert seen == {"days": 30, "keyed_max": 7}
 
 
 def test_workspace_keep_days_of_zero_disables_the_sweep(monkeypatch) -> None:
