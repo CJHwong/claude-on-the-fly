@@ -10174,3 +10174,55 @@ async def test_a_manual_compact_queued_first_leaves_a_silent_reply_unposted(fron
 
     frontend._app.client.chat_postMessage.assert_not_awaited()
     assert not frontend._pending_msg.get(chat)
+
+
+@pytest.mark.parametrize(
+    "sender,still_silent,legacy,notified",
+    [
+        # Silent when it asked and still silent: no notice.
+        ("U_SILENT", True, False, False),
+        # Silent when it asked, since removed from the list: the journal
+        # remembers what the turn was promised, so still no notice.
+        ("U_SILENT", False, False, False),
+        # A record from before the flag was journaled: the live list decides.
+        ("U_SILENT", True, True, False),
+        # Control: an ordinary sender's parked turn is offered back.
+        ("U_ALLOWED", False, False, True),
+    ],
+)
+async def test_a_silenced_senders_parked_turn_gets_no_notice_after_a_restart(
+    frontend, tmp_path, monkeypatch, sender, still_silent, legacy, notified
+):
+    from dataclasses import replace
+
+    from claude_on_the_fly import orchestrator as orchestrator_mod
+    from claude_on_the_fly.orchestrator import Orchestrator, Turn
+    from claude_on_the_fly.source_event import SourceEvent
+    from claude_on_the_fly.turns import MAX_REPLAYS
+
+    monkeypatch.setattr(orchestrator_mod, "DATA_DIR", tmp_path)
+    monkeypatch.delenv("SLACK_SILENT_SENDER_IDS", raising=False)
+    chat = _session_key("D1", "1.0")
+    frontend._pinned_silent_sender_ids = {"U_SILENT"}
+    frontend._remember_session(chat, "D1", "1.0")
+    # What intake leaves behind for the message, then the journal record.
+    frontend._pending_msg[chat] = deque([("D1", "2.0")])
+    frontend._pending_reply_suppressed[chat] = deque([sender == "U_SILENT"])
+    source = SourceEvent("slack", "D1", "2.0", "1.0", "alert", user=sender)
+    owner = Orchestrator(frontend, "slack")
+    owner._journal_turn(chat, Turn("alert", source_event=source))
+    (entry,) = owner._journal.pending()
+    # Replayed to its limit, so the next start parks it and offers it back.
+    route = {
+        k: v for k, v in entry.route.items() if not legacy or k != "suppress_reply"
+    }
+    owner._journal.record(replace(entry, route=route, replays=MAX_REPLAYS))
+
+    # The restart: a fresh session table, and the operator's current list.
+    frontend._forget_session(chat)
+    frontend._pinned_silent_sender_ids = {"U_SILENT"} if still_silent else set()
+    restarted = Orchestrator(frontend, "slack")
+    assert await restarted.resume_pending() == (0, 1)
+
+    assert [t.turn_id for t in restarted._journal.parked()] == [entry.turn_id]
+    assert frontend._app.client.chat_postMessage.await_count == int(notified)
