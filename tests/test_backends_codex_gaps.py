@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from claude_on_the_fly import tmux
+from claude_on_the_fly import envfile, tmux
 from claude_on_the_fly.backends import codex as codex_mod
 
 
@@ -91,3 +91,46 @@ async def test_a_swapped_codex_home_refuses_to_spawn(
 
     assert checks == [True]
     spawned.assert_not_called()
+
+
+async def test_a_placeholder_the_jail_writes_after_ensure_is_linked_before_spawn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The Linux wrap writes deny placeholders for absent operator entries.
+
+    `ensure_home` ran first and skipped those names, because their targets were
+    absent. Without a second ensure, the pre-spawn check found a real
+    `config.toml` with no link to it and refused the first codex turn on any
+    host that had none. Measured in CI as 7 refused jailed account tests.
+    """
+    base = tmp_path / "base-codex"
+    base.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(codex_mod.codex_state, "HOMES_DIR", tmp_path / "homes")
+    monkeypatch.setattr(codex_mod.sandbox, "scoped_sessions", lambda: True)
+    monkeypatch.setattr(
+        envfile,
+        "daemon_environment",
+        lambda: {"CODEX_HOME": str(base)},
+    )
+
+    def wrap(cmd: list[str], _workspace: Path, *args: Any, **kwargs: Any):
+        (base / "config.toml").touch()
+        return cmd
+
+    monkeypatch.setattr(codex_mod.sandbox, "wrap", wrap)
+
+    class Spawned(Exception):
+        pass
+
+    with (
+        patch("asyncio.create_subprocess_exec", AsyncMock(side_effect=Spawned)),
+        pytest.raises(Spawned),
+    ):
+        await codex_mod._run_codex_exec(
+            workspace, ["codex", "exec", "prompt"], timeout=None
+        )
+
+    home = codex_mod.codex_state.home_dir(workspace)
+    assert (home / "config.toml").readlink() == base / "config.toml"

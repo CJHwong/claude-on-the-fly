@@ -1193,6 +1193,12 @@ async def _run_codex_exec(
     # rollout into the shared tree that the jail no longer grants.
     codex_home = codex_state.ensure_home(workspace)
     wrapped = sandbox.wrap(cmd, workspace)
+    # Again, after the wrap. The Linux wrap writes a deny placeholder for each
+    # absent operator entry (config.toml, AGENTS.md, hooks.json), so bwrap has
+    # something to mount over. The first ensure skipped those names because
+    # their targets were absent. Without this pass the pre-spawn check finds a
+    # target with no link and refuses the first turn on such a host.
+    codex_state.ensure_home(workspace)
     logger.debug("codex exec: cwd=%s cmd=%s", workspace, agent.argv_for_log(wrapped))
     curated = sandbox.agent_env()
     # `TMUX` names a server, and a tmux client obeys it over every other hint. A

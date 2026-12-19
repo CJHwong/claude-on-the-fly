@@ -14,6 +14,7 @@ failure mode this suite is guarding against everywhere else.
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import subprocess
 import sys
@@ -227,6 +228,34 @@ async def test_verify_denials_reports_denied_not_absent(jail, monkeypatch):
     )
 
 
+def _host_pid(namespace_pid: int, marker: str) -> int:
+    """The host pid of the jailed process whose innermost pid is `namespace_pid`.
+
+    `NSpid` lists a process's pid in each nested namespace, outermost first. The
+    marker narrows the match to the agent: bwrap and the relay launcher carry it
+    in their argv too, but their innermost pids differ.
+    """
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            status = (entry / "status").read_text()
+            cmdline = (entry / "cmdline").read_bytes().decode(errors="replace")
+        except OSError:
+            continue
+        nspid = next(
+            (
+                line.split()[1:]
+                for line in status.splitlines()
+                if line.startswith("NSpid:")
+            ),
+            [],
+        )
+        if nspid and int(nspid[-1]) == namespace_pid and marker in cmdline:
+            return int(entry.name)
+    raise AssertionError(f"no host process has namespace pid {namespace_pid}")
+
+
 async def test_the_group_kill_still_reaches_the_agent_through_the_jail(
     jail, monkeypatch, process_gone
 ):
@@ -236,8 +265,12 @@ async def test_the_group_kill_still_reaches_the_agent_through_the_jail(
     The Linux jail puts two processes between the daemon and the agent (bwrap,
     then the relay launcher), and the control depends on all three sharing the
     process group the daemon kills. That holds only because nothing here passes
-    `--new-session` or `--unshare-pid`; either would move the agent out of reach
-    of `killpg` and the daemon would go on believing it had cleaned up.
+    `--new-session`, which would move the agent out of reach of `killpg` and the
+    daemon would go on believing it had cleaned up.
+
+    The strict jail does pass `--unshare-pid`. That keeps the host process group
+    intact, but the agent's `getpid()` is then a namespace pid, so the test maps
+    it to the host pid before it checks the kill.
     """
     from claude_on_the_fly import agent, netns_relay, sandbox
 
@@ -265,7 +298,7 @@ async def test_the_group_kill_still_reaches_the_agent_through_the_jail(
                 if pidfile.exists() and pidfile.read_text().strip():
                     break
                 await asyncio.sleep(0.1)
-            inner_pid = int(pidfile.read_text().strip())
+            inner_pid = _host_pid(int(pidfile.read_text().strip()), str(pidfile))
             os.kill(inner_pid, 0)  # raises if the agent never came up
 
             await agent._kill_process_tree(proc)
@@ -275,7 +308,9 @@ async def test_the_group_kill_still_reaches_the_agent_through_the_jail(
             await relay.stop()
 
 
-async def test_ungated_egress_reaches_an_unapproved_host_through_the_jail(jail):
+async def test_ungated_egress_reaches_an_unapproved_host_through_the_jail(
+    jail, monkeypatch
+):
     """`sandbox.egress: open`, end to end through a real namespace.
 
     The pieces have unit tests. What only this can answer is whether they
@@ -286,6 +321,7 @@ async def test_ungated_egress_reaches_an_unapproved_host_through_the_jail(jail):
     The refusals that are not allowlist decisions are asserted in the same run,
     because "open" would be worth nothing if it had quietly dropped those too.
     """
+    from claude_on_the_fly import egress
     from claude_on_the_fly.approvals import ApprovalBroker
     from claude_on_the_fly.egress import EgressProxy
 
@@ -305,7 +341,15 @@ async def test_ungated_egress_reaches_an_unapproved_host_through_the_jail(jail):
     server = await asyncio.start_server(handle, "127.0.0.1", 0)
     upstream = server.sockets[0].getsockname()[1]
 
-    proxy = EgressProxy(ApprovalBroker(RefusingGate()), ask=False)
+    # The proxy refuses a CONNECT without its session token (407) and, by
+    # default, any port but 443. The probe sends the token the way a client
+    # turns proxy URL userinfo into a header, and tunnels to a local port.
+    monkeypatch.setattr(
+        egress, "default_allowed_ports", lambda: frozenset(range(1, 65536))
+    )
+    token = "jail-live-token"
+    credential = base64.b64encode(f"cotf:{token}".encode()).decode()
+    proxy = EgressProxy(ApprovalBroker(RefusingGate()), ask=False, auth_token=token)
 
     async def resolve_public(host, port, **_kw):
         # The host is a name in no allowlist; resolution pins it to loopback so
@@ -320,7 +364,8 @@ async def test_ungated_egress_reaches_an_unapproved_host_through_the_jail(jail):
     probe = (
         "import socket,sys\n"
         f"s=socket.create_connection(('127.0.0.1',{port}),10)\n"
-        f"s.sendall(b'CONNECT unapproved.example:{upstream} HTTP/1.1\\r\\n\\r\\n')\n"
+        f"s.sendall(b'CONNECT unapproved.example:{upstream} HTTP/1.1\\r\\n"
+        f"Proxy-Authorization: Basic {credential}\\r\\n\\r\\n')\n"
         "head=s.recv(64)\n"
         "sys.stdout.write(head.split(b' ')[1].decode())\n"
         "s.sendall(b'x'); sys.stdout.write(s.recv(16).decode())\n"
