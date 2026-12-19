@@ -225,3 +225,26 @@ async def test_wrong_notice_link_blocks_recovery(scenario, tmp_path):
         }
     )
     assert (await recover.evaluate(front, tmp_path, "t1", "")).startswith("later")
+
+
+@pytest.mark.parametrize("kind", ["generic", "linked", "edited", "other", "file"])
+async def test_fixed_notice_needs_an_unmodified_source_link(
+    scenario, tmp_path, monkeypatch, kind
+):
+    front, _, msgs = scenario
+    monkeypatch.setattr(recover, "nudge_notice", lambda _: "Stopped retrying.")
+    notice = {"user": "U3", "ts": "3.1", "text": "Stopped retrying."}
+    if kind != "generic":
+        notice["text"] += (
+            " <https://example.slack.com/archives/C1/p21|Original request>"
+        )
+    if kind == "edited":
+        notice["edited"] = {"ts": "4.0"}
+    if kind == "other":
+        notice["user"] = "U2"
+    if kind == "file":
+        notice["files"] = [{"id": "F1"}]
+    msgs.append(notice)
+    result = await recover.evaluate(front, tmp_path, "t1", "")
+    assert result.startswith("ready " if kind == "linked" else "later activity")
+    front._orchestrator._replay_chat.assert_not_awaited()
