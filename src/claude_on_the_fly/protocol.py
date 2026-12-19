@@ -40,23 +40,9 @@ def interrupted_notice(*, running: bool, queued: int) -> str:
     return "Restarting. I'll get back to this in a moment."
 
 
-def nudge_notice(text: str) -> str:
-    """The text offering back a turn the daemon has stopped retrying.
-
-    Only reached when a replay is the wrong answer: a turn that has already been
-    replayed to its limit, most likely because running it is what keeps taking
-    the daemon down. Everything else resumes on its own.
-
-    The prompt is quoted with its sender markers stripped: they are prompt
-    grammar for the model, and quoting them back at the person who typed the
-    message shows them scaffolding they never wrote.
-    """
-    from claude_on_the_fly.agent import strip_sender_markers
-
-    return (
-        "I keep failing on this one, so I have stopped retrying it:\n\n"
-        f"{strip_sender_markers(text)}\n\nSend it again if you want me to try once more."
-    )
+def nudge_notice(text: str = "") -> str:
+    """Ignore the legacy text argument. The saved prompt can contain private context."""
+    return "I stopped retrying this request. Please check for completed work before resending it."
 
 
 class LegacyWorkspace(NamedTuple):
@@ -144,17 +130,9 @@ class Frontend(ABC):
         affordance at all may override this to say something.
         """
 
-    async def notify_nudge(self, chat_id: int, text: str) -> None:
-        """Offer back a turn the daemon has stopped retrying.
-
-        Recent recoverable work resumes silently. Stale turns and turns that
-        fail or exhaust their replay limit are preserved and offered back.
-        Default posts the prompt as
-        text for the person to resend. A frontend with a tappable affordance
-        should override and offer it as one, since a button carries the text back
-        verbatim with no copy and paste.
-        """
-        await self.send(chat_id, Response(body=nudge_notice(text)))
+    async def notify_nudge(self, chat_id: int, source: SourceEvent | None) -> None:
+        """Offer a parked request back without quoting any part of it."""
+        await self.send(chat_id, Response(body=nudge_notice()))
 
     async def retire_failed_turn(self, chat_id: int, route: dict) -> None:
         """Remove only this failed source from frontend queue bookkeeping."""

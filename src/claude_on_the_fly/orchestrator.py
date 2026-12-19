@@ -1867,10 +1867,12 @@ class Orchestrator:
         try:
             # A notice is not another queued turn. Restore its destination and
             # session without appending a reaction target that will never run.
+            if entry.route.get("suppress_reply"):
+                return
             route = dict(entry.route)
             route.pop("message_ts", None)
             self._restore_chat(replace(entry, route=route))
-            await self._frontend.notify_nudge(entry.chat_id, entry.text)
+            await self._frontend.notify_nudge(entry.chat_id, entry.source_event)
         except Exception:
             logger.exception(
                 "resume: could not offer chat_id=%s its interrupted turn",

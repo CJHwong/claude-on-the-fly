@@ -49,7 +49,12 @@ from claude_on_the_fly.event_dedupe import ProcessedEvents
 from claude_on_the_fly.heartbeat import live_pid
 from claude_on_the_fly.jobs.core import Job, JobQueue, QueueRow
 from claude_on_the_fly.jobs.registry import make_queue
-from claude_on_the_fly.protocol import Frontend, IncomingMessageHandler, LegacyWorkspace
+from claude_on_the_fly.protocol import (
+    Frontend,
+    IncomingMessageHandler,
+    LegacyWorkspace,
+    nudge_notice,
+)
 from claude_on_the_fly.slack_failed_events import FailedSlackEvents
 from claude_on_the_fly.slack_mrkdwn import (
     SLACK_MESSAGE_CHAR_LIMIT,
@@ -4493,6 +4498,88 @@ class SlackFrontend(Frontend):
         # A retired message never starts, so nothing else clears its waiting marks.
         await self._unreact(channel, message_ts, QUEUED_EMOJI)
         await self._unreact(channel, message_ts, INTERRUPTED_EMOJI)
+
+    async def notify_nudge(self, chat_id: int, source: SourceEvent | None) -> None:
+        """Post a fixed notice in the parked turn's own thread, never its text.
+
+        A turn with no source event (a suggestion tap, a gated or untagged
+        replay, a journal entry from before source events) still gets the
+        notice, in the thread the journal restored, but without a link.
+        """
+        target = self._nudge_target(chat_id, source)
+        if target is None:
+            return
+        channel, thread = target
+        body = nudge_notice()
+        link = await self._original_link(source) if source is not None else None
+        if link:
+            body += f" <{link}|Original request>"
+        # Do not fall back to another conversation if the thread is unavailable.
+        receipt = await self._app.client.chat_postMessage(
+            channel=channel,
+            thread_ts=thread,
+            text=body,
+            unfurl_links=False,
+            unfurl_media=False,
+        )
+        self._remember_sent_timestamp(receipt["ts"])
+
+    def _nudge_target(
+        self, chat_id: int, source: SourceEvent | None
+    ) -> tuple[str, str] | None:
+        """The (channel, thread) a parked-turn notice may go to, or None.
+
+        The restored session must hash back to this chat, so a corrupt or
+        swapped journal route cannot aim the notice at another conversation.
+        A source event must name that same thread. Silent and blocked senders
+        get nothing, because a notice is a reply they did not ask for.
+        """
+        route = self._sessions.get(chat_id)
+        if route is None:
+            return None
+        channel, thread = route
+        if (
+            not isinstance(thread, str)
+            or not re.fullmatch(r"[CDG][A-Z0-9]+", channel)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+", thread)
+            or _session_key(channel, thread) != chat_id
+        ):
+            return None
+        if source is None:
+            senders = {self._session_sender_ids.get(chat_id, "")}
+        elif (
+            source.platform != "slack"
+            or not (source.user or source.bot_id)
+            or (source.channel_id, source.thread_ts) != route
+            or not re.fullmatch(r"[0-9]+\.[0-9]+", source.ts)
+        ):
+            return None
+        else:
+            senders = {source.user, source.bot_id}
+        if (senders - {""}) & (self._silent_sender_ids | self._blocked_senders):
+            return None
+        return channel, thread
+
+    async def _original_link(self, source: SourceEvent) -> str | None:
+        """A permalink to the message that asked, only if it is exactly that."""
+        try:
+            result = await self._app.client.chat_getPermalink(
+                channel=source.channel_id, message_ts=source.ts
+            )
+            link = result.get("permalink")
+        except Exception:
+            # A failed lookup must never put the exception or prompt in Slack.
+            logger.warning("slack: no permalink for a parked turn's source message")
+            return None
+        channel, thread = source.channel_id, source.thread_ts
+        stamp = source.ts.replace(".", "")
+        if isinstance(link, str) and re.fullmatch(
+            rf"https://[a-z0-9-]+\.slack\.com/archives/{channel}/p{stamp}"
+            rf"(?:\?thread_ts={re.escape(thread)}&cid={channel})?",
+            link,
+        ):
+            return link
+        return None
 
     async def notify_interrupted(
         self, chat_id: int, *, running: bool, queued: int
