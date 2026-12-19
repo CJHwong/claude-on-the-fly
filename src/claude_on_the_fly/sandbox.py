@@ -4640,7 +4640,13 @@ async def _preflight_session_write(workspace: Path) -> None:
         ("claude session", claude_project),
         ("codex home", codex_home / "sessions"),
     ):
-        target = directory / _SESSION_PROBE_NAME
+        # A name of its own. Without scope_sessions every daemon probes one
+        # shared directory, and they start together: a fixed name let one
+        # daemon unlink the marker another had just written, and that one
+        # refused to start on a grant that worked.
+        target = (
+            directory / f"{_SESSION_PROBE_NAME}-{os.getpid()}-{secrets.token_hex(4)}"
+        )
         try:
             # No mkdir: `wrap` created the chain on the host, and a recursive mkdir
             # from inside would walk up into the opaque $HOME and fail there
