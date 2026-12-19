@@ -81,6 +81,10 @@ async def evaluate(
         )
     ):
         return "changed or unsupported source"
+    # Check both at preview and at dispatch. An older journal may predate
+    # the persisted suppression flag, or the live policy may have changed.
+    if route.get("suppress_reply") or {src.user, src.bot_id} & front._silent_sender_ids:
+        return "silent sender: manual review"
     if src.bot_id:
         if (
             src.bot_id not in front._allowed_bot_ids
@@ -97,10 +101,26 @@ async def evaluate(
             return "bot policy denied"
     elif not src.user or not front._is_allowed(src.user):
         return "sender denied"
+    notice = nudge_notice(entry.text)
+    # A generic notice alone cannot identify this particular request.
+    # Accept the old exact notice or the new one with a source-bound link.
+    link = (
+        rf"<https://[a-z0-9-]+\.slack\.com/archives/{re.escape(src.channel_id)}/"
+        rf"p{re.escape(src.ts.replace('.', ''))}"
+        rf"(?:\?thread_ts={re.escape(src.thread_ts)}&cid={re.escape(src.channel_id)})?"
+        r"\|Original request>"
+    )
     for msg in messages:
+        text = msg.get("text") or ""
         if float(msg["ts"]) > float(src.ts) and not (
             msg.get("user") == front._user_id
-            and msg.get("text") == nudge_notice(entry.text)
+            and not msg.get("edited")
+            and not msg.get("files")
+            and not msg.get("attachments")
+            and (
+                (text == notice and notice != nudge_notice(""))
+                or re.fullmatch(re.escape(notice) + " " + link, text)
+            )
         ):
             return "later activity: review manually"
     chat = entry.chat_id

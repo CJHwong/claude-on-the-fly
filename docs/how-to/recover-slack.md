@@ -10,3 +10,5 @@ Run these commands as the operator on the machine running the updated Slack daem
 The preview and run commands require a running daemon. Only the local operator submits turn IDs through the private state directory. Requests expire after 30 seconds and do not survive restart. No Slack credentials or prompt text are passed through the mailbox.
 
 Review later activity, edits, files, forwarded events, incomplete history, blocked senders and changed sessions manually. Long discussions and split notices may require manual review. A busy chat must finish before recovery. Earlier attempts remain claimed even if delivery cannot be confirmed. A second interruption parks the turn again without an automatic retry.
+
+Silent senders and previously suppressed turns require manual review. A generic notice without a link to the exact source also requires review.

@@ -33,6 +33,7 @@ def scenario(tmp_path):
     front = SimpleNamespace(
         _app=SimpleNamespace(client=client),
         _user_id="U3",
+        _silent_sender_ids=set(),
         _is_allowed=lambda u: u == "U1",
     )
     owner = SimpleNamespace(
@@ -49,7 +50,12 @@ def scenario(tmp_path):
 async def test_once(scenario, tmp_path):
     front, turn, messages = scenario
     messages.append(
-        {"user": "U3", "ts": "3.1", "text": recover.nudge_notice(turn.text)}
+        {
+            "user": "U3",
+            "ts": "3.1",
+            "text": recover.nudge_notice(turn.text)
+            + " <https://example.slack.com/archives/C1/p21?thread_ts=1.1&cid=C1|Original request>",
+        }
     )
     stamp = await recover.evaluate(front, tmp_path, "t1", "")
     assert stamp.startswith("ready ")
@@ -182,3 +188,40 @@ async def test_service(scenario, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(recover.time, "sleep", lambda _: None)
     with pytest.raises(SystemExit, match="No receipt"):
         cli("preview", "t1")
+
+
+@pytest.mark.parametrize("mode", ["human", "bot", "journal"])
+async def test_silence_rechecked_before_claim(scenario, tmp_path, mode, monkeypatch):
+    front, turn, msgs = scenario
+    if mode == "bot":
+        src = replace(turn.source_event, bot_id="B1")
+        turn = replace(turn, source_event=src)
+        msgs[-1]["bot_id"] = "B1"
+        front._allowed_bot_ids = {"B1"}
+        front._blocked_senders = set()
+        front._bot_policy = lambda _: None
+    monkeypatch.setattr(front._orchestrator._journal, "parked", lambda: [turn])
+    preview = await recover.evaluate(front, tmp_path, "t1", "")
+    assert preview.startswith("ready ")
+    if mode == "journal":
+        turn.route["suppress_reply"] = True
+    else:
+        front._silent_sender_ids.add("B1" if mode == "bot" else "U1")
+    assert (await recover.evaluate(front, tmp_path, "t1", preview[6:])).startswith(
+        "silent"
+    )
+    front._orchestrator._replay_chat.assert_not_awaited()
+    assert not list(tmp_path.glob("claim-*"))
+
+
+async def test_wrong_notice_link_blocks_recovery(scenario, tmp_path):
+    front, turn, msgs = scenario
+    msgs.append(
+        {
+            "ts": "3.1",
+            "user": "U3",
+            "text": recover.nudge_notice(turn.text)
+            + " <https://example.slack.com/archives/C1/p22|Original request>",
+        }
+    )
+    assert (await recover.evaluate(front, tmp_path, "t1", "")).startswith("later")
