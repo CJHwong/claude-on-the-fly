@@ -1312,13 +1312,18 @@ class Orchestrator:
                     self._frontend.workspace_name(chat_id), DATA_DIR
                 )
                 accounts.prepare(workspace)
-                await self._process_turn(chat_id, turn, profile)
         except (accounts.AccountError, OSError) as exc:
             logger.error("account selection failed: %s", exc)
             self._journal.forget(turn.journal_id)
             await self._frontend.send(
                 chat_id, Response(body=_public_error("Account selection failed", exc))
             )
+            return
+        # Outside the try: TimeoutError is an OSError, and a turn that fails
+        # after selection belongs to _drain, which parks it for recovery. Caught
+        # here, it would read as a selection failure and lose its journal entry.
+        with accounts.use(account, mode=profile.mode):
+            await self._process_turn(chat_id, turn, profile)
 
     async def _process_turn(
         self, chat_id: int, turn: Turn, profile: agent.AgentProfile

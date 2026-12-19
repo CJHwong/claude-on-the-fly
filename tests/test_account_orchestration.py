@@ -115,6 +115,27 @@ async def test_selection_error_reports_without_dispatch(
     assert frontend.complete_notifications == [1]
 
 
+async def test_turn_oserror_after_selection_is_not_an_account_error(
+    setup_accounts, tmp_path, monkeypatch
+):
+    # TimeoutError is an OSError. A reply that times out after the account was
+    # chosen must reach the queue's failure path, which parks the journal entry
+    # for recovery, instead of being reported as a failed account selection and
+    # forgotten.
+    frontend = StubFrontend()
+    instance = Orchestrator(frontend, "slack", event_log=EventLog(tmp_path / "events"))
+
+    async def delivery_times_out(chat_id, turn, profile):
+        raise TimeoutError("reply delivery timed out")
+
+    monkeypatch.setattr(instance, "_process_turn", delivery_times_out)
+    with pytest.raises(TimeoutError):
+        await instance._process(1, Turn("question"))
+    assert not any(
+        "Account selection failed" in response.body for _, response in frontend.sent
+    )
+
+
 def test_slack_subjects_use_channel_and_initiating_user():
     frontend = SlackFrontend("app", "token", "operator")
     frontend._sessions[1] = ("C1", "thread")
