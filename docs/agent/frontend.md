@@ -262,3 +262,28 @@ The agent can neither read nor write this file. Both sandbox profiles deny
 and `sandbox._probe_write` proves the write deny at startup. That is not merely
 privacy: a journal entry is replayed as a user message, so a writable journal is
 a prompt the agent could schedule for itself past any approval gate.
+
+### Operator recovery of a parked Slack turn
+
+A parked turn (stale, or replayed to its limit) is never run again on its own.
+`recover.py` lets the operator run one, through the live Slack daemon only:
+
+1. `cotf recover preview TURN_ID` writes a request into `state/slack-recovery/`.
+   The daemon (`recover.serve`) re-reads the source thread and refuses anything
+   it cannot match exactly: a changed or edited source, later activity other than
+   this daemon's own nudge notice, a silent or denied sender, a busy chat, a
+   changed session. An eligible turn gets a fingerprint.
+2. `cotf recover run TURN_ID --confirm FINGERPRINT` repeats every check, writes a
+   claim file for the source message (never recycled), records the turn as
+   `DISPATCHED` with `replays = MAX_REPLAYS`, and hands it to `_replay_chat`. A
+   second interruption parks it again.
+
+Only the Slack read is under a timeout. The claim, the journal write and the
+enqueue run to completion, so a recorded turn is always queued.
+
+The mailbox sits under `state/`, so a jailed agent can reach it no more than it
+can reach the journal. The fingerprint comes back through the same mailbox, so it
+proves nothing about who asked. With `sandbox.mode` `off` or `env`, nothing keeps
+an agent from driving the whole exchange, exactly as nothing keeps it from writing
+the journal. The note a replayed turn carries ("a replay is historical") is a
+prompt instruction to the agent; it gates no approval.

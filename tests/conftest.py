@@ -18,6 +18,9 @@ from pathlib import Path
 
 _ORIGINAL_HOME = Path.home()
 _TEST_HOME = tempfile.mkdtemp(prefix="cotf-test-home-")
+# A daemon and its children can inherit an explicit journal root.
+# HOME alone would still let a test replace live command shims.
+os.environ.pop("COTF_DATA_DIR", None)
 os.environ["HOME"] = _TEST_HOME
 # Windows: Path.home() consults USERPROFILE, not HOME.
 os.environ["USERPROFILE"] = _TEST_HOME

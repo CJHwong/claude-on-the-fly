@@ -2274,6 +2274,15 @@ class TestCatchup:
 
 
 class TestStop:
+    async def test_stop_cancels_recovery(self, frontend, tmp_path):
+        from claude_on_the_fly.recover import serve
+
+        task = asyncio.create_task(serve(frontend, tmp_path))
+        frontend._recovery_task = task
+        await asyncio.sleep(0)
+        await frontend.stop()
+        assert task.cancelled()
+
     async def test_closes_handler(self, frontend):
         mock_handler = AsyncMock()
         frontend._handler = mock_handler
