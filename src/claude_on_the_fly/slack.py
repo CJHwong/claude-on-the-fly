@@ -3395,9 +3395,17 @@ class SlackFrontend(Frontend):
 
         A copy, because `_ingest_event` is handed a dict the caller still holds
         and mutating the stored one would corrupt a later replay.
+
+        An event that names another channel is dropped: the press that
+        released this backlog authorized this channel only. An event with no
+        channel field is this channel's own backlog and replays.
         """
         for event in self._fresh_backlog(events):
             ts = str(event.get("ts") or "")
+            saved_channel = str(event.get("channel") or "")
+            if saved_channel and saved_channel != channel:
+                logger.warning("continue: saved event channel changed, dropping")
+                continue
             replay = dict(event)
             replay[_TYPED_TEXT_KEY] = event.get(
                 _TYPED_TEXT_KEY, event.get("text") or ""
