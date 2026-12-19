@@ -1844,6 +1844,10 @@ class SlackFrontend(Frontend):
         self._spent_menus: dict[tuple[str, str, str], None] = {}
         # `extensions.slack_suggestion`, loaded by `start`. Empty: presses run as before.
         self.suggestion_hooks = extensions.Hooks()
+        # `extensions.slack_route` and `extensions.slack_event`, also loaded by
+        # `start`. Empty: routes and events go as before.
+        self.route_hooks = extensions.Hooks()
+        self.event_hooks = extensions.Hooks()
         self._in_flight: dict[int, tuple[str, str]] = {}
         self._in_flight_reply_suppressed: dict[int, bool] = {}
         # session -> (channel, ts, body) of the running turn's progress messages,
@@ -2522,6 +2526,7 @@ class SlackFrontend(Frontend):
             flags = self._pending_reply_suppressed.get(chat_id)
             if flags and flags[-1]:
                 route["suppress_reply"] = True
+            self.route_hooks.annotate(chat_id, pending[-1][1], route)
         workspace = self._session_metadata(chat_id)
         if workspace is not None:
             route["workspace"] = workspace
@@ -2600,10 +2605,19 @@ class SlackFrontend(Frontend):
         self._restore_metadata(chat_id, route.get("workspace"))
         message_ts = route.get("message_ts")
         if isinstance(message_ts, str) and message_ts:
+            # Before the append: a hook that refuses the route leaves no
+            # half-restored pending entry behind.
+            hooked_silent = self.route_hooks.restore(
+                chat_id, channel, message_ts, route
+            )
             # Appended in replay order, because notify_start pops from the left.
             self._pending_msg.setdefault(chat_id, deque()).append((channel, message_ts))
-            silent = bool(route.get("suppress_reply")) or self._is_silent(
-                route.get("replay_user", ""), route.get("replay_bot", "")
+            silent = (
+                bool(route.get("suppress_reply"))
+                or hooked_silent
+                or self._is_silent(
+                    route.get("replay_user", ""), route.get("replay_bot", "")
+                )
             )
             self._pending_reply_suppressed.setdefault(chat_id, deque()).append(silent)
 
@@ -2628,6 +2642,7 @@ class SlackFrontend(Frontend):
         self._pending_reply_suppressed.pop(session_id, None)
         self._in_flight.pop(session_id, None)
         self._in_flight_reply_suppressed.pop(session_id, None)
+        self.route_hooks.forget(session_id)
 
     # --- Lifecycle ---
 
@@ -2635,6 +2650,10 @@ class SlackFrontend(Frontend):
         # First, so a configured hook that does not load stops the daemon before
         # it listens for a single press.
         self.suggestion_hooks = _load_suggestion_hooks(self)
+        self.route_hooks = _load_slack_hooks(self, extensions.SLACK_ROUTE)
+        self.event_hooks = _load_slack_hooks(self, extensions.SLACK_EVENT)
+        for hooks in self._slack_hooks():
+            await hooks.start()
         self._on_message = on_message
         self._open_press_ledger()
 
@@ -2686,8 +2705,51 @@ class SlackFrontend(Frontend):
         self._recovery_task = asyncio.create_task(
             serve(self, DATA_DIR / "state" / "slack-recovery")
         )
-        await self._handler.start_async()
+        try:
+            await self._handler.start_async()
+        finally:
+            # The listener ended: it failed, was cancelled, or returned. The
+            # daemon may not reach `stop`, so the hooks stop here too.
+            await self._stop_slack_hooks()
         logger.info("Slack connected via Socket Mode (user_id=%s)", self._user_id)
+
+    def _slack_hooks(self) -> tuple[extensions.Hooks, ...]:
+        return (self.suggestion_hooks, self.route_hooks, self.event_hooks)
+
+    async def _stop_slack_hooks(self) -> None:
+        for hooks in self._slack_hooks():
+            await hooks.stop()
+
+    async def _event_hooked(
+        self, stage: str, event: dict, *, bot_id: str, **facts: Any
+    ) -> bool:
+        """Offer one message event to `extensions.slack_event`; True if handled."""
+        if self.event_hooks.empty:
+            return False
+        channel = str(event.get("channel") or "")
+        ts = str(event.get("ts") or "")
+        channel_type = facts.pop("channel_type", "") or str(
+            event.get("channel_type") or ""
+        )
+        thread_ts = facts.pop("thread_ts", "") or ts
+
+        def mark_processed() -> None:
+            self._mark_processed(channel, ts)
+            self._record_watermark(channel, ts, channel_type, thread_ts)
+
+        return await self.event_hooks.pre_dispatch(
+            extensions.SlackEvent(
+                stage=stage,
+                event=event,
+                channel=channel,
+                ts=ts,
+                thread_ts=thread_ts,
+                channel_type=channel_type,
+                bot_id=bot_id,
+                mark_processed=mark_processed,
+                **facts,
+            )
+        )
 
     def _register_app_interactions(self) -> None:
         """Register the bot-token-only surface: picker, shortcut, and (when
@@ -4181,6 +4243,8 @@ class SlackFrontend(Frontend):
             profile_id = profile.get("id")
             if isinstance(profile_id, str) and profile_id.startswith("B"):
                 bot_id = profile_id
+        if await self._event_hooked("received", event, bot_id=bot_id):
+            return
         user_id: str = (
             cast(str, event.get("user")) if isinstance(event.get("user"), str) else ""
         )
@@ -4288,6 +4352,19 @@ class SlackFrontend(Frontend):
             len(forwards),
             fwd_refs,
         )
+        if await self._event_hooked(
+            "parsed",
+            event,
+            bot_id=bot_id,
+            sender_id=sender_id,
+            is_trusted_bot=is_trusted_bot,
+            text=text,
+            extra_content=extra_content,
+            channel_type=channel_type,
+            thread_ts=thread_ts,
+            has_forwards=bool(forwards),
+        ):
+            return
 
         bot_allow_commands = False
         if is_trusted_bot:
@@ -4435,6 +4512,19 @@ class SlackFrontend(Frontend):
             )
             self._processed_ts.add(ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
+            return
+        if await self._event_hooked(
+            "admitted",
+            event,
+            bot_id=bot_id,
+            sender_id=sender_id,
+            is_trusted_bot=is_trusted_bot,
+            text=text,
+            extra_content=extra_content,
+            channel_type=channel_type,
+            thread_ts=thread_ts,
+            has_forwards=bool(forwards),
+        ):
             return
 
         session_id = _session_key(channel, thread_ts)
@@ -4720,6 +4810,9 @@ class SlackFrontend(Frontend):
         self._record_watermark(channel, ts, channel_type, thread_ts)
 
         self._pending_msg.setdefault(session_id, deque()).append((channel, ts))
+        self.route_hooks.record(
+            session_id, source, has_forwards=bool(forwards), reply_suppressed=silent
+        )
         self._pending_reply_suppressed.setdefault(session_id, deque()).append(silent)
         preview = text[:80] if text else "(forward only)"
         fwd_marker = f" (+{len(forwards)} fwd)" if forwards else ""
@@ -4941,6 +5034,7 @@ class SlackFrontend(Frontend):
             hello_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await hello_task
+        await self._stop_slack_hooks()
         for session_id in list(self._gate_notices):
             self._cancel_gate_notice(session_id)
         for key in list(self._mention_notices):
@@ -6414,6 +6508,13 @@ def main() -> None:
         # traceback. The supervisor already treats exit 2 as a clean refusal.
         sys.stderr.write(f"claude-slack: {exc}\n")
         raise SystemExit(2) from None
+
+
+def _load_slack_hooks(frontend: object, kind: extensions.Kind) -> extensions.Hooks:
+    """One Slack hook kind, bound to this frontend."""
+    return extensions.load(
+        kind, extensions.ExtensionContext(platform="slack", frontend=frontend)
+    )
 
 
 def _load_suggestion_hooks(frontend: object) -> extensions.Hooks:

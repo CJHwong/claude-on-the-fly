@@ -812,3 +812,62 @@ def test_enqueue_with_a_bad_at_fails_without_queueing(
     assert rc == 2
     assert "cannot parse time" in capsys.readouterr().err
     assert list((tmp_path / "jobs" / "new").glob("*.json")) == []
+
+
+class TestJobsHookLifecycle:
+    def _wire(self, monkeypatch, tmp_path, order, *, start_error=None):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from claude_on_the_fly import extensions
+
+        class Life:
+            async def on_start(self):
+                order.append("start")
+                if start_error:
+                    raise start_error
+
+            def on_stop(self):
+                order.append("stop")
+
+        hooks = extensions.Hooks((Life(),))
+        monkeypatch.setattr(extensions, "load", lambda kind, context: hooks)
+        built = []
+
+        def build(*args):
+            built.append(args[3] if len(args) > 3 else None)
+            return (MagicMock(), MagicMock(), MagicMock(), MagicMock(), None)
+
+        monkeypatch.setattr(cli, "build_components", build)
+        ledger = MagicMock()
+        ledger.sweep.return_value = 0
+        monkeypatch.setattr(cli, "ProcessLedger", lambda _path: ledger)
+
+        async def fake_run_loop(*_args, **_kwargs):
+            order.append("run_loop")
+
+        monkeypatch.setattr(cli, "run_loop", fake_run_loop)
+        heartbeat = MagicMock()
+        heartbeat.run = AsyncMock()
+        heartbeat.path = tmp_path / "hb.json"
+        monkeypatch.setattr(cli, "HeartbeatWriter", lambda _role, **kwargs: heartbeat)
+        return hooks, built
+
+    async def test_the_hooks_start_before_work_and_stop_after(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        order: list[str] = []
+        hooks, built = self._wire(monkeypatch, tmp_path, order)
+        await cli._run("xoxb-token")
+        assert order == ["start", "run_loop", "stop"]
+        assert built == [hooks]  # the same hooks wrap the runner they started
+
+    async def test_a_hook_that_cannot_start_stops_the_worker(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        from claude_on_the_fly.extensions import ExtensionError
+
+        order: list[str] = []
+        self._wire(monkeypatch, tmp_path, order, start_error=RuntimeError("no db"))
+        with pytest.raises(ExtensionError, match="no db"):
+            await cli._run("xoxb-token")
+        assert "run_loop" not in order
