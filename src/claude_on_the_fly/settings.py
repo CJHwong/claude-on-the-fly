@@ -256,6 +256,8 @@ FIELDS: dict[str, Field] = {
     "extensions.recovery": Field("COTF_EXTENSIONS_RECOVERY", sep=","),
     "extensions.jobs": Field("COTF_EXTENSIONS_JOBS", sep=","),
     "extensions.slack_suggestion": Field("COTF_EXTENSIONS_SLACK_SUGGESTION", sep=","),
+    "extensions.slack_route": Field("COTF_EXTENSIONS_SLACK_ROUTE", sep=","),
+    "extensions.slack_event": Field("COTF_EXTENSIONS_SLACK_EVENT", sep=","),
     "upgrade.prepare_command": Field("COTF_UPGRADE_PREPARE_COMMAND"),
     "security.strict_config": Field("COTF_STRICT_CONFIG"),
     "security.taint": Field("COTF_TAINT"),

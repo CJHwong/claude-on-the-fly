@@ -1079,6 +1079,13 @@ class Orchestrator:
             source_event=turn.source_event,
         )
         self._journal.record(entry)
+        try:
+            self._intake.after_record(entry)
+        except BaseException:
+            # Refused before it was queued: leave no record for a restart to
+            # replay past the check that just refused it.
+            self._journal.forget(entry.turn_id)
+            raise
         return replace(turn, journal_id=entry.turn_id)
 
     async def _enqueue(self, chat_id: int, turn: Turn, *, replays: int = 0) -> bool:
@@ -1394,6 +1401,8 @@ class Orchestrator:
         # toward offering it back rather than repeating side effects, which is the
         # safe direction for the few milliseconds of difference.
         self._journal.mark_dispatched(turn.journal_id)
+        if turn.journal_id:
+            text += self._intake.prompt_suffix(turn.journal_id)
         interrupted = False
         # Any turn replaces the idle reading: a normal one records a fresh one
         # when it ends, and a compaction leaves nothing left to compact.
@@ -2576,6 +2585,28 @@ async def run(frontend: Frontend, platform: str) -> None:
     hook_context = extensions.ExtensionContext(platform=platform, frontend=frontend)
     intake_hooks = extensions.load(extensions.INTAKE, hook_context)
     recovery_hooks = extensions.load(extensions.RECOVERY, hook_context)
+    # Started before anything shared, so a hook that cannot start stops the
+    # daemon while there is nothing to undo; stopped last, in `finally`.
+    await intake_hooks.start()
+    try:
+        await recovery_hooks.start()
+    except BaseException:
+        await intake_hooks.stop()
+        raise
+    try:
+        await _run_with_hooks(frontend, platform, intake_hooks, recovery_hooks)
+    finally:
+        await intake_hooks.stop()
+        await recovery_hooks.stop()
+
+
+async def _run_with_hooks(
+    frontend: Frontend,
+    platform: str,
+    intake_hooks: extensions.Hooks,
+    recovery_hooks: extensions.Hooks,
+) -> None:
+    """The daemon body once the hooks are loaded and started."""
 
     # Heartbeat freshness is not an atomic startup guard: two daemons can both
     # pass it before either writes. Claim ownership before sweeping orphaned

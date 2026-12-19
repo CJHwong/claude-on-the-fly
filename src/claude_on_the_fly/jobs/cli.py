@@ -203,7 +203,10 @@ def _notifier_loop_warning(
 
 
 def build_components(
-    token: str, env: Mapping[str, str], brokers: JobBrokers | None = None
+    token: str,
+    env: Mapping[str, str],
+    brokers: JobBrokers | None = None,
+    hooks: extensions.Hooks | None = None,
 ) -> tuple[JobQueue, AgentRunner, Notifier, OutcomeRecorder, AlertSink | None]:
     """Wire the worker's adapters from config — the single construction
     point the daemon uses.
@@ -214,7 +217,9 @@ def build_components(
     the client. Returns the ports, not the concretes, so this stays the one
     place that names the runner and the notifier; the queue concrete is named
     in `registry.py`, behind `make_queue()`. `env` is the resolved settings
-    mapping the alert sink reads its targets from.
+    mapping the alert sink reads its targets from. `hooks` are the worker's
+    `extensions.jobs` hooks when the caller already loaded and started them;
+    None loads them here.
     """
     from slack_sdk.web.async_client import AsyncWebClient
 
@@ -234,9 +239,9 @@ def build_components(
     )
     # Deployment hooks (`extensions.jobs`) wrap both once, before the worker
     # sees them. None configured returns the two unchanged.
-    runner, notifier = extensions.load(
-        extensions.JOBS, extensions.ExtensionContext(platform="jobs")
-    ).wrap(runner, notifier)
+    if hooks is None:
+        hooks = _load_jobs_hooks()
+    runner, notifier = hooks.wrap(runner, notifier)
     # Closes the producer's feedback loop: cron records attempts when it
     # enqueues, this records how they turned out, and its backoff reads both.
     recorder = KeyStateOutcomeRecorder(KeyStateStore(agent.DATA_DIR / "jobs"))
@@ -245,6 +250,12 @@ def build_components(
     # as before.
     alert_sink = live_alert_sink(cron_only=True)
     return queue, runner, notifier, recorder, alert_sink
+
+
+def _load_jobs_hooks() -> extensions.Hooks:
+    return extensions.load(
+        extensions.JOBS, extensions.ExtensionContext(platform="jobs")
+    )
 
 
 def _running_jobs(runner: OrchestratorAgentRunner) -> dict:
@@ -359,7 +370,13 @@ async def _run(token: str) -> None:
     ledger: ProcessLedger | None = None
     brokers: JobBrokers | None = None
     listener_attached = False
+    # Loaded and started before the sandbox probes: a hook that cannot load or
+    # start stops the worker before it does anything else.
+    jobs_hooks = _load_jobs_hooks()
+    hooks_started = False
     try:
+        await jobs_hooks.start()
+        hooks_started = True
         # Before anything claims a job, and after the signal handlers so the probes
         # are interruptible. This worker spawns jailed agents through `agent.run`
         # exactly as a chat turn does, and until this call existed only the chat
@@ -385,7 +402,7 @@ async def _run(token: str) -> None:
         await brokers.start()
 
         queue, runner, notifier, recorder, alert_sink = build_components(
-            token, settings.environment(), brokers
+            token, settings.environment(), brokers, jobs_hooks
         )
 
         # The heartbeat comes first. The starter (`supervisor.spawn`) kills a
@@ -449,6 +466,8 @@ async def _run(token: str) -> None:
         if sweep_task is not None:
             sweep_task.cancel()
             await asyncio.gather(sweep_task, return_exceptions=True)
+        if hooks_started:
+            await jobs_hooks.stop()
         if brokers is not None:
             await brokers.stop()
         if listener_attached and ledger is not None:

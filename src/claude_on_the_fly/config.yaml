@@ -916,6 +916,10 @@ upgrade:
 #   recovery: []          # restart recovery; errors are logged and skipped
 #   jobs: []              # jobs worker runner/notifier; errors logged, skipped
 #   slack_suggestion: []  # suggestion-button presses; errors refuse the press
+#   slack_route: []       # per-turn Slack route data; errors fail the turn
+#   slack_event: []       # Slack events before normal ingest; errors fail it
+# Every hook may also define on_start/on_stop: a start error stops startup, a
+# stop error is logged.
 
 
 # Optional verified delivery for a Codex PTY profile. Leave this section absent
