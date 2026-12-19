@@ -813,8 +813,34 @@ def validated_tmpdir() -> Path:
     return tmpdir
 
 
+# The sandbox settings a chat turn or a job started with: (mode, egress). A turn
+# spawns more than once (a retry, a compaction), and each spawn decides its
+# boundary from these. Pinned, an edit mid-turn cannot give one spawn the jail
+# and the next none. Unset outside a turn: the file decides.
+_TURN_SETTINGS: ContextVar[tuple[str, str] | None] = ContextVar(
+    "cotf_sandbox_turn", default=None
+)
+
+
+class SandboxUnavailable(Exception):
+    """A turn's or a job's sandbox services could not be built or verified."""
+
+
+def pin_turn() -> Token[tuple[str, str] | None]:
+    """Hold the current sandbox mode and egress mode for this turn.
+
+    Raises `SandboxModeError` on a broken value, so the turn that would have
+    used it is refused rather than run on a guess. Reset with the token.
+    """
+    return _TURN_SETTINGS.set((_configured_mode(), _configured_egress()))
+
+
+def reset_turn(token: Token[tuple[str, str] | None]) -> None:
+    _TURN_SETTINGS.reset(token)
+
+
 def mode() -> str:
-    """The active dispatch's boundary, falling back to the startup setting."""
+    """The active dispatch's boundary, falling back to the configured mode."""
     return sandbox_routes.current() or default_mode()
 
 
@@ -835,9 +861,17 @@ def default_mode() -> str:
     deliberately is unaffected -- only a value that was meant to be something
     fails.
     """
-    # The broker, proxy, and command service are built once. Keep the spawn
-    # boundary on that same startup mode until the reported restart happens.
-    configured = settings.startup_value("sandbox.mode", "off")
+    pinned = _TURN_SETTINGS.get()
+    if pinned is not None:
+        return pinned[0]
+    return _configured_mode()
+
+
+def _configured_mode() -> str:
+    """`sandbox.mode` as the file says now. See `default_mode`."""
+    # Live: a turn builds the services its mode needs before it spawns
+    # (`orchestrator.SandboxServices`), so the file can change between turns.
+    configured = settings.value("sandbox.mode", "off")
     raw = "off" if configured is False else str(configured).strip()
     value = raw.lower()
     if value in _MODES:
@@ -894,10 +928,17 @@ def egress_mode() -> str:
     through the credential broker, and the agent has no internet. That is a
     deliberate lockdown posture rather than a broken one.
 
-    Read at startup, like `mode`: the proxy is constructed once, so the spawn
-    boundary must keep answering with the mode those services were built for.
+    Live, like `mode`, and held for a turn by `pin_turn`.
     """
-    raw = settings.startup_value("sandbox.egress", "gated")
+    pinned = _TURN_SETTINGS.get()
+    if pinned is not None:
+        return pinned[1]
+    return _configured_egress()
+
+
+def _configured_egress() -> str:
+    """`sandbox.egress` as the file says now. See `egress_mode`."""
+    raw = settings.value("sandbox.egress", "gated")
     # YAML 1.1 reads a bare `off` as the boolean False, and `on` as True, so an
     # operator who writes the documented value unquoted never reaches the string
     # branch at all. Both spellings are accepted rather than answering "'False'

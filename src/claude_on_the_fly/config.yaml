@@ -357,7 +357,9 @@ permissions:
 
 sandbox:
   # Whether the agent process ever holds a real credential.
-  # Restart the affected daemons after changing mode, chat or scheduler.
+  # A change applies from the next turn or job; one already running keeps the
+  # mode it started with. The first jail turn after a change runs the start-up
+  # checks first, and is refused if they fail.
   #   off (default) inherit the full environment
   #   env           drop every *_API_KEY / *_TOKEN, route models via the broker
   #   jail          as env, plus a seatbelt denying egress and keychain reads (macOS)

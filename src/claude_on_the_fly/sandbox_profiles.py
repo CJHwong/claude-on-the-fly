@@ -54,7 +54,7 @@ def profiles() -> dict[str, Profile]:
     from claude_on_the_fly import egress
     from claude_on_the_fly.sandbox import SandboxModeError
 
-    raw = settings.startup_value("sandbox.profiles", {})
+    raw = settings.value("sandbox.profiles", {})
     if not isinstance(raw, dict):
         raise SandboxModeError("sandbox.profiles must be a mapping")
     result = {}

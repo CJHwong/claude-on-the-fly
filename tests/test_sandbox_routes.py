@@ -51,9 +51,10 @@ def test_policy_and_reload(policy):
     assert p.scheduled("legacy") == "off"
     assert p.worker_mode() == "jail"
     assert p.chat_mode("telegram") == "env"
+    # Live: the next turn reads the edit, and no restart is asked for.
     policy.write_text("sandbox: {}\n")
-    assert routes.policy() == p
-    assert {"sandbox.chat", "sandbox.scheduler"} <= set(settings.check_reload())
+    assert routes.policy().chat("slack", "C1") is None
+    assert not {"sandbox.chat", "sandbox.scheduler"} & set(settings.check_reload())
 
 
 @pytest.mark.parametrize(
@@ -311,7 +312,9 @@ async def test_no_shell_broker_means_no_sandboxed_command(policy, tmp_path):
     policy.write_text("sandbox: {mode: jail}")
     settings.check_operator_settings()
     async with daemon.shell_services():
-        assert daemon._shell_brokers is None
+        # No scheduler rule: nothing starts until a later rule needs it.
+        assert daemon._shell_brokers is not None
+        assert daemon._shell_brokers.command_broker is None
 
 
 def test_cron_rejects_unknown_definition_names(policy, tmp_path):

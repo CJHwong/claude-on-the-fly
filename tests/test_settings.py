@@ -549,14 +549,15 @@ def test_check_reload_names_the_field_that_needs_a_restart(
     assert settings.check_reload() == expected
 
 
-def test_startup_value_keeps_security_mode_pinned_until_restart(operator_settings):
-    operator_settings.write_text('sandbox:\n  mode: "off"\n')
+def test_startup_value_keeps_a_restart_setting_pinned_until_restart(operator_settings):
+    operator_settings.write_text("broker:\n  privsep: enforce\n")
     settings.check_operator_settings()
 
-    operator_settings.write_text("sandbox:\n  mode: jail\n")
+    operator_settings.write_text("broker:\n  privsep: legacy\n")
 
-    assert settings.startup_value("sandbox.mode") == "off"
-    assert settings.check_reload() == ("sandbox.mode",)
+    assert settings.startup_value("broker.privsep") == "enforce"
+    assert settings.value("broker.privsep") == "legacy"
+    assert settings.check_reload() == ("broker.privsep",)
 
 
 @pytest.mark.parametrize(

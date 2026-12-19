@@ -475,14 +475,6 @@ RESTART_REQUIRED = (
     "accounts",
     # Hooks are imported and bound to the frontend once, at startup.
     "extensions",
-    # The spawn path must keep using the mode whose broker/proxy/jail services
-    # were constructed at startup.
-    "sandbox.mode",
-    "sandbox.profiles",
-    "sandbox.chat",
-    "sandbox.scheduler",
-    # Decides whether the per-session egress proxy is constructed at all.
-    "sandbox.egress",
     # Adds a route to the credential broker, which is built once.
     "agent.codex.chatgpt_via_broker",
     # PATH shims, written once into the agent's environment.
@@ -1376,6 +1368,16 @@ def _current_value(path: str) -> object:
     section, _, key = path.partition(".")
     merged = {**bundled(section), **operator(section)}
     return copy.deepcopy(merged.get(key) if key else merged)
+
+
+def value(path: str, default: object = None) -> object:
+    """One dotted value as the file and environment say now.
+
+    The typed counterpart of `get` for settings that are not flat strings (a
+    mapping, a YAML boolean). Read on every call, like every live setting.
+    """
+    current = _current_value(path)
+    return copy.deepcopy(default if current is None else current)
 
 
 def startup_value(path: str, default: object = None) -> object:

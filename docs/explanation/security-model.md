@@ -71,7 +71,8 @@ network restrictions: Seatbelt on macOS, bubblewrap plus a network namespace on 
 
 `jail` does not degrade. If the mechanism is missing or unusable the daemon refuses to
 start, and it proves at startup both that the jail runs and that a jailed process cannot
-reach the internet directly.
+reach the internet directly. A switch to `jail` while the daemon runs gets the same two
+checks before the first jail turn spawns; if they fail, that turn is refused.
 
 The two implementations hold the same contract but not the same behaviour, and the
 difference is worth knowing before reading a log:

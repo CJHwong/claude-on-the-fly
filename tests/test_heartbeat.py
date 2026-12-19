@@ -409,3 +409,37 @@ class TestResolvedRuntimeDir:
         assert payload["resolved_executable"] == heartbeat.resolved_runtime_dir(
             sys.executable
         )
+
+
+class TestLiveSandboxStatus:
+    """The sandbox routing is live, so `cotf sandbox status` and `plan` must see
+    the routing as it is now, not as it was when the daemon started."""
+
+    def test_a_status_function_is_called_on_each_write(self, tmp_path):
+        writer = HeartbeatWriter("slack", state_dir=tmp_path)
+        values = iter([{"id": "a"}, {"id": "b"}])
+        writer.sandbox = lambda: next(values)
+        writer.write_once()
+        first = json.loads((tmp_path / "slack.json").read_text())["sandbox"]
+        writer.write_once()
+        second = json.loads((tmp_path / "slack.json").read_text())["sandbox"]
+        assert (first, second) == ({"id": "a"}, {"id": "b"})
+
+    def test_a_failing_status_function_keeps_the_last_value(self, tmp_path, caplog):
+        """A broken sandbox block must not stop the heartbeat."""
+        writer = HeartbeatWriter("slack", state_dir=tmp_path)
+        calls = {"n": 0}
+
+        def status():
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise ValueError("sandbox.mode='jial'")
+            return {"id": "good"}
+
+        writer.sandbox = status
+        writer.write_once()
+        with caplog.at_level("WARNING", logger="claude_on_the_fly.heartbeat"):
+            writer.write_once()
+        data = json.loads((tmp_path / "slack.json").read_text())
+        assert data["sandbox"] == {"id": "good"}
+        assert "jial" in caplog.text

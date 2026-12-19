@@ -107,7 +107,7 @@ def test_the_yaml_boolean_spelling_is_accepted(monkeypatch, yaml_value, expected
     monkeypatch.setenv("COTF_SANDBOX", "env")
     monkeypatch.setattr(
         sandbox.settings,
-        "startup_value",
+        "value",
         lambda path, default=None: yaml_value if path == "sandbox.egress" else "env",
     )
     assert sandbox.egress_mode() == expected

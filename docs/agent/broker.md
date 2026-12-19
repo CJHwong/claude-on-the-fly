@@ -16,6 +16,14 @@ credential and command brokers when the startup sandbox mode is enabled. `Sessio
 and `SessionPermissions` allocate independent services and grant stores per chat session.
 Their endpoint variables travel through `sandbox.session_env`, an asyncio `ContextVar`.
 
+`sandbox.mode`, `sandbox.egress` and the routing blocks are live. Each turn or job pins
+its mode with `sandbox.pin_turn`, then asks its daemon's holder to make the services that
+mode needs exist: `orchestrator.SandboxServices.ensure` for chat, `JobBrokers.ensure` for
+jobs and cron shells. A holder builds what is missing under a lock, runs
+`sandbox.verify_boundary` before its first jail turn, and raises
+`sandbox.SandboxUnavailable` on any failure, which refuses the turn. Once built, the
+services stay up until the daemon stops; a later `off` turn does not use them.
+
 The credential broker is daemon-wide because provider routes are operator policy. Egress
 and tool grants are per session because a CONNECT or tool request otherwise carries no
 reliable chat identity.
@@ -412,7 +420,8 @@ relay bridges exists. A port mapper would fail open, which is why one is not use
 - Every failure path denies.
 - Approval request count is checked against tool usage after each turn.
 - Grants never cross sessions and die with their service.
-- Sandbox mode and permission mode remain at startup values until restart.
+- A turn or job keeps the sandbox mode, egress mode and permission mode it started
+  with. The services its mode needs exist, and a jail is verified, before it spawns.
 - Shim transport timeout exceeds the broker answer window.
 - `sandbox.verify_denials` probes credential paths because macOS exposes no useful
   Seatbelt denial audit stream.

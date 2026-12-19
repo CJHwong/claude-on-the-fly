@@ -1774,15 +1774,19 @@ class CronDaemon:
 
     @contextlib.asynccontextmanager
     async def shell_services(self) -> AsyncIterator[None]:
-        """Only explicit scheduler rules opt host shell commands into a jail."""
+        """Only explicit scheduler rules opt host shell commands into a jail.
+
+        The rules are live. The services start here when a rule exists at
+        start, and otherwise with the first shell command a later rule sends to
+        a sandbox (`_shell_process` calls `ensure`).
+        """
         mode = sandbox_routes.policy().shell_mode()
-        if mode in (None, "off"):
-            yield
-            return
-        with sandbox_routes.use(mode, shell=True):
-            await sandbox.verify_boundary()
         brokers = JobBrokers()
-        await brokers.start(scheduler=True)
+        if mode not in (None, "off"):
+            with sandbox_routes.use(mode, shell=True):
+                await sandbox.verify_boundary()
+                brokers = JobBrokers(jail_verified=sandbox.mode() == "jail")
+            await brokers.start(scheduler=True)
         self._shell_brokers = brokers
         try:
             yield
@@ -1815,6 +1819,7 @@ class CronDaemon:
         workspace = DATA_DIR / "workspaces" / "scheduler" / name
         workspace.mkdir(parents=True, exist_ok=True)
         with sandbox_routes.use(mode, shell=True, target=("job", name)):
+            await self._shell_brokers.ensure()
             async with self._shell_brokers.for_job(workspace, name) as env:
                 token = sandbox.session_env(env)
                 try:
@@ -2761,8 +2766,11 @@ def main() -> int:
         beat = asyncio.create_task(heartbeat.run())
         try:
             async with daemon.shell_services():
-                heartbeat.sandbox = sandbox_ops.started(
-                    "cron", daemon._shell_brokers, None
+                # Read on every heartbeat: the scheduler rules are live.
+                heartbeat.sandbox = lambda: sandbox_ops.started(
+                    "cron",
+                    daemon._shell_brokers and daemon._shell_brokers.command_broker,
+                    None,
                 )
                 await daemon.run()
         finally:

@@ -440,7 +440,7 @@ class SessionEgress:
         self,
         frontend: Frontend,
         *,
-        ask: bool = True,
+        ask: bool | None = None,
         global_budget: GlobalApprovalBudget | None = None,
     ) -> None:
         self._frontend = frontend
@@ -449,21 +449,31 @@ class SessionEgress:
         # operator. The composition root passes its single instance;
         # a directly-built manager gets its own rather than none.
         self._global_budget = global_budget or GlobalApprovalBudget()
-        # False under `sandbox.egress: open`. Held here rather than read per
-        # session because it is startup-fixed, like the decision to build this
-        # object at all.
+        # False under `sandbox.egress: open`. None reads the setting for each
+        # session's proxy, so an edit applies from the next turn; a fixed value
+        # is for callers that decide it themselves.
         self._ask = ask
         self._proxies: dict[int, tuple[str, egress.EgressProxy]] = {}
+        self._asks: dict[int, bool] = {}
+
+    def _current_ask(self) -> bool:
+        return sandbox.egress_asks() if self._ask is None else self._ask
 
     async def env_for(self, chat_id: int, session: str) -> dict[str, str]:
         """Proxy env for this session, starting a proxy the first time."""
         existing = self._proxies.get(chat_id)
-        if existing is not None and existing[0] == session:
+        ask = self._current_ask()
+        if (
+            existing is not None
+            and existing[0] == session
+            and self._asks.get(chat_id) == ask
+        ):
             return existing[1].proxy_env()
         if existing is not None:
-            # Session changed under this chat: the old grants died with it.
+            # Session changed under this chat, or sandbox.egress moved between
+            # gated and open: the old grants died with the old proxy.
             await existing[1].stop()
-            logger.info("egress: chat %s session changed, grants dropped", chat_id)
+            logger.info("egress: chat %s proxy replaced, grants dropped", chat_id)
         # Both the proxy and its grant store carry the chat label, so every gate
         # decision in the log names the conversation it belongs to. Without it two
         # concurrent chats reaching the same host are indistinguishable, and the
@@ -479,13 +489,14 @@ class SessionEgress:
         proxy = egress.EgressProxy(
             approvals,
             label=label,
-            ask=self._ask,
+            ask=ask,
             tunnel_ttl_seconds=tunnel_ttl,
             tunnel_max_bytes=tunnel_max_bytes,
             **egress.configured_session_limits(),
         )
         await proxy.start()
         self._proxies[chat_id] = (session, proxy)
+        self._asks[chat_id] = ask
         logger.info(
             "egress: chat %s -> 127.0.0.1:%d (own grant store, session %s)",
             chat_id,
@@ -516,6 +527,7 @@ class SessionEgress:
         for _session, proxy in list(self._proxies.values()):
             await proxy.stop()
         self._proxies.clear()
+        self._asks.clear()
 
 
 class SessionPermissions:
@@ -540,7 +552,7 @@ class SessionPermissions:
         # Shared with the egress and route brokers (see SessionEgress).
         self._global_budget = global_budget or GlobalApprovalBudget()
         # Privsep: approval判定/grant state in brokerd; cards stay here.
-        self._brokerd_client = brokerd_client
+        self.brokerd_client = brokerd_client
         self._services: dict[int, tuple[str, permissions.PermissionService]] = {}
         # chat_id -> the service's request total as of the end of the last turn.
         # The guard needs a per-turn delta, not a lifetime count: a session that
@@ -591,7 +603,7 @@ class SessionPermissions:
                 self._platform, chat_id, session
             ),
             notify=self._notifier(chat_id),
-            brokerd_client=self._brokerd_client,
+            brokerd_client=self.brokerd_client,
             session_id=session,
             sender_id=sender_id,
         )
@@ -687,6 +699,95 @@ class SessionPermissions:
         self._services.clear()
 
 
+class SandboxServices:
+    """The chat daemon's sandbox services, built when a turn first needs them.
+
+    `sandbox.mode` is live, so a daemon that started with every route `off` can
+    receive a `jail` turn later. That turn must not spawn without the credential
+    broker, the command broker and the egress manager, and a jail turn must not
+    spawn across a boundary nobody verified. `ensure` builds what is missing
+    under a lock and runs `sandbox.verify_boundary` before the first jail turn.
+    Any failure refuses the turn rather than running it unprotected.
+
+    Once built the services stay up until the daemon stops. A turn under `off`
+    does not use them, and stopping them would race a turn that is starting.
+    """
+
+    def __init__(
+        self,
+        frontend: Frontend,
+        global_budget: GlobalApprovalBudget,
+        urls: dict[str, str],
+        on_built: Callable[[SandboxServices], None] = lambda _services: None,
+    ) -> None:
+        self._frontend = frontend
+        self._global_budget = global_budget
+        self.urls = urls
+        self._on_built = on_built
+        self.broker: broker.Broker | None = None
+        self.egress: SessionEgress | None = None
+        self.commands: commands.CommandBroker | None = None
+        self._jail_verified = False
+        self._lock = asyncio.Lock()
+
+    async def start(self, route_mode: str | None) -> None:
+        """Build what the start-up routes need, as the daemon always did."""
+        with sandbox_routes.use(route_mode, self.urls):
+            built = await _start_sandbox(self._frontend, self._global_budget)
+            self.broker, self.egress, self.commands = built
+            self._jail_verified = sandbox.mode() == "jail"
+
+    async def ensure(self, route_mode: str | None) -> None:
+        """Make the services this turn's pinned mode needs exist.
+
+        Raises `sandbox.SandboxUnavailable` when they cannot be built or verified.
+        """
+        if not self._missing():
+            return
+        async with self._lock:
+            if not self._missing():
+                return
+            try:
+                await self._build(route_mode)
+            except Exception as exc:
+                logger.exception(
+                    "sandbox: services for a %s turn failed", sandbox.mode()
+                )
+                raise sandbox.SandboxUnavailable(str(exc)) from exc
+
+    def _missing(self) -> bool:
+        if not sandbox.enabled():
+            return False
+        if self.commands is None:
+            return True
+        return sandbox.mode() == "jail" and not self._jail_verified
+
+    async def _build(self, route_mode: str | None) -> None:
+        with sandbox_routes.use(route_mode, self.urls):
+            if self.commands is None:
+                # A broker started for the codex ChatGPT login alone is
+                # replaced by the full set, not run beside it.
+                login_only = self.broker
+                self.broker, self.egress, self.commands = await _start_sandbox(
+                    self._frontend, self._global_budget
+                )
+                if login_only is not None:
+                    await login_only.stop()
+                self._on_built(self)
+            else:
+                await sandbox.verify_boundary()
+            self._jail_verified = self._jail_verified or sandbox.mode() == "jail"
+
+    async def stop(self) -> None:
+        """Revoke every route out of the sandbox at once."""
+        if self.egress is not None:
+            await self.egress.close_all()
+        if self.commands is not None:
+            await self.commands.stop()
+        if self.broker is not None:
+            await self.broker.stop()
+
+
 class Orchestrator:
     # Class-level empties, so an instance built without __init__ (as some tests
     # do) still reads "no hooks" rather than failing on a missing attribute.
@@ -704,6 +805,7 @@ class Orchestrator:
         alert_sink: Any | None = None,
         intake: extensions.Hooks | None = None,
         recovery: extensions.Hooks | None = None,
+        sandbox_services: SandboxServices | None = None,
     ) -> None:
         # None when no alert target is configured: failures stay in the log.
         self._alert_sink = alert_sink
@@ -728,6 +830,12 @@ class Orchestrator:
         # workspace before the backend process is spawned.
         self._commands = command_broker
         self._sandbox_urls: dict[str, str] = {}
+        # The daemon's lazily built set. When present, a turn makes sure the
+        # services its mode needs exist before it spawns (see `_ensure_sandbox`).
+        self._services = sandbox_services
+        if sandbox_services is not None:
+            self._sandbox_urls = sandbox_services.urls
+            self._sync_services()
         self._frontend = frontend
         self._platform = platform
         self._running: dict[int, asyncio.Task] = {}
@@ -1334,16 +1442,73 @@ class Orchestrator:
                             ),
                         )
                     return
-                logger.info(
-                    "chat: platform=%s chat=%s sandbox=%s",
-                    self._platform,
-                    chat_id,
-                    sandbox.mode(),
-                )
-                await self._process_with_account(chat_id, turn)
+                await self._process_sandboxed(chat_id, turn, mode)
         finally:
             if not turn.background:
                 await self._frontend.notify_complete(chat_id)
+
+    async def _process_sandboxed(
+        self, chat_id: int, turn: Turn, route_mode: str | None
+    ) -> None:
+        """Pin this turn's sandbox settings, build what they need, then run it.
+
+        A broken mode or a sandbox that cannot be set up refuses the turn.
+        """
+        try:
+            sandbox_token = sandbox.pin_turn()
+        except sandbox.SandboxModeError as exc:
+            await self._refuse_unsandboxed(chat_id, turn, exc)
+            return
+        try:
+            await self._ensure_sandbox(route_mode)
+        except sandbox.SandboxUnavailable as exc:
+            sandbox.reset_turn(sandbox_token)
+            await self._refuse_unsandboxed(chat_id, turn, exc)
+            return
+        try:
+            logger.info(
+                "chat: platform=%s chat=%s sandbox=%s",
+                self._platform,
+                chat_id,
+                sandbox.mode(),
+            )
+            await self._process_with_account(chat_id, turn)
+        finally:
+            sandbox.reset_turn(sandbox_token)
+
+    async def _refuse_unsandboxed(
+        self, chat_id: int, turn: Turn, exc: Exception
+    ) -> None:
+        """Refuse a turn whose sandbox cannot be set up, rather than run it bare."""
+        logger.error("chat %s: turn refused, sandbox unavailable: %s", chat_id, exc)
+        self._journal.forget(turn.journal_id)
+        sandbox_ops.failure("unavailable", sandbox_routes.turn())
+        if turn.background:
+            return
+        await self._frontend.send(
+            chat_id,
+            Response(
+                body=(
+                    "The sandbox for this chat could not be set up, so this turn "
+                    "did not run. The operator can see why in the daemon log."
+                )
+            ),
+        )
+
+    def _sync_services(self) -> None:
+        services = self._services
+        if services is None:
+            return
+        # Only ever from None to built, so a concurrent turn never sees one go.
+        self._egress = services.egress or self._egress
+        self._commands = services.commands or self._commands
+
+    async def _ensure_sandbox(self, route_mode: str | None) -> None:
+        """Build what this turn's pinned sandbox mode needs, or raise."""
+        if self._services is None:
+            return
+        await self._services.ensure(route_mode)
+        self._sync_services()
 
     async def _process_with_account(self, chat_id: int, turn: Turn) -> None:
         from claude_on_the_fly import accounts
@@ -1534,7 +1699,11 @@ class Orchestrator:
             session_sender = getattr(sandbox, "session_sender", None)
             if callable(session_sender):
                 sender_token = session_sender(sender_id or None)
-            if self._egress is not None and sandbox_routes.current() != "off":
+            if (
+                self._egress is not None
+                and sandbox.enabled()
+                and sandbox.egress_proxy_enabled()
+            ):
                 self._egress.begin_turn(chat_id, session)
                 session_overrides.update(await self._egress.env_for(chat_id, session))
             # The mode this turn runs under, held for all of it. An edit to
@@ -1549,7 +1718,7 @@ class Orchestrator:
                         chat_id, session, workspace, sender_id=sender_id
                     )
                 )
-            if self._commands is not None and sandbox_routes.current() != "off":
+            if self._commands is not None and sandbox.enabled():
                 command_env = self._commands.agent_env(workspace)
                 command_token = command_env[commands.TOKEN_ENV]
                 session_overrides.update(command_env)
@@ -2092,6 +2261,14 @@ class Orchestrator:
         One session for every start, so restarts do not pile up a transcript
         and an account selection each. It grows by one exchange per start.
         """
+        sandbox_token = sandbox.pin_turn()
+        try:
+            await self._ensure_sandbox(sandbox_routes.current())
+            return await self._canary_agent_turn()
+        finally:
+            sandbox.reset_turn(sandbox_token)
+
+    async def _canary_agent_turn(self) -> str:
         profile = agent.resolve_profile()
         workspace = workspace_path(f"{self._platform}/canary", DATA_DIR)
         workspace.mkdir(parents=True, exist_ok=True)
@@ -2519,11 +2696,9 @@ async def _start_sandbox(
             await broker_instance.stop()
         raise
     # Built before the log line so the line reports what was actually started.
-    session_egress = (
-        SessionEgress(frontend, ask=sandbox.egress_asks(), global_budget=global_budget)
-        if sandbox.egress_proxy_enabled()
-        else None
-    )
+    # Built whenever the sandbox is: sandbox.egress is live, and a turn starts a
+    # proxy only when its pinned egress mode asks for one.
+    session_egress = SessionEgress(frontend, global_budget=global_budget)
     logger.info(
         "sandbox: mode=%s broker=%s egress=%s commands=%s content_log=%s",
         sandbox.mode(),
@@ -2645,35 +2820,35 @@ async def _run_with_hooks(
         # brokers: per-session rate limits bound a conversation, this
         # bounds the human being asked.
         global_budget = GlobalApprovalBudget()
-        with sandbox_routes.use(policy.chat_mode(platform)) as sandbox_urls:
-            broker_instance, session_egress, command_broker = await _start_sandbox(
-                frontend, global_budget
-            )
-
-        # Approvals are independent of COTF_SANDBOX, so this is built whenever the
-        # config asks for it rather than only inside the sandbox branch.
-        brokerd_client = getattr(broker_instance, "client", None) or getattr(
-            command_broker, "brokerd_client", None
-        )
         # Built whether or not approvals are on: permissions.mode is live. It
         # starts nothing itself; a chat's service starts on its first ask turn.
         session_permissions = SessionPermissions(
-            frontend,
-            platform,
-            brokerd_client=brokerd_client,
-            global_budget=global_budget,
+            frontend, platform, global_budget=global_budget
+        )
+
+        def services_built(built: SandboxServices) -> None:
+            # Approvals ride the same brokerd as the credentials, whenever the
+            # set is built: at start, or on the first turn that needs it.
+            session_permissions.brokerd_client = getattr(
+                built.broker, "client", None
+            ) or getattr(built.commands, "brokerd_client", None)
+
+        services = SandboxServices(frontend, global_budget, {}, services_built)
+        await services.start(policy.chat_mode(platform))
+        services_built(services)
+        # Read on every heartbeat: the routing and the services are live.
+        heartbeat.sandbox = lambda: sandbox_ops.started(
+            platform, services.commands, services.broker
         )
         orch = Orchestrator(
             frontend,
             platform,
-            egress_manager=session_egress,
             permissions_manager=session_permissions,
-            command_broker=command_broker,
             alert_sink=live_alert_sink(cron_only=False),
             intake=intake_hooks,
             recovery=recovery_hooks,
+            sandbox_services=services,
         )
-        orch._sandbox_urls = sandbox_urls
         frontend.set_orchestrator(orch)
 
         stop = asyncio.Event()
@@ -2681,9 +2856,6 @@ async def _run_with_hooks(
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop.set)
 
-        heartbeat.sandbox = sandbox_ops.started(
-            platform, command_broker, broker_instance
-        )
         heartbeat.set_extra_provider(orch.heartbeat_extra)
         heartbeat_task = asyncio.create_task(heartbeat.run())
         idle_task = asyncio.create_task(orch.idle_compact_loop())
@@ -2698,7 +2870,7 @@ async def _run_with_hooks(
         frontend_task = asyncio.create_task(frontend.start(orch.on_message))
         # Beside the listener, not before it: a slow agent must not hold back
         # the messages that are already arriving.
-        with sandbox_routes.use(policy.chat_default, sandbox_urls):
+        with sandbox_routes.use(policy.chat_default, services.urls):
             canary_task = asyncio.create_task(orch.run_canary())
         logger.info("Running (%s). Ctrl+C to stop.", platform)
 
@@ -2724,14 +2896,8 @@ async def _run_with_hooks(
         await orch.shutdown()
         await frontend.stop()
         # Stopping these revokes every route out of the sandbox at once.
-        if session_egress is not None:
-            await session_egress.close_all()
-        if session_permissions is not None:
-            await session_permissions.close_all()
-        if command_broker is not None:
-            await command_broker.stop()
-        if broker_instance is not None:
-            await broker_instance.stop()
+        await session_permissions.close_all()
+        await services.stop()
     finally:
         # Startup or frontend failures can happen before the normal shutdown
         # sequence. Never leave a durable process listener attached to the module.
