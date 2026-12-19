@@ -24,6 +24,18 @@ jobs and cron shells. A holder builds what is missing under a lock, runs
 `sandbox.SandboxUnavailable` on any failure, which refuses the turn. Once built, the
 services stay up until the daemon stops; a later `off` turn does not use them.
 
+`commands`, `accounts`, `agent.codex.chatgpt_via_broker` and `policy.mode` are also live,
+but brokerd takes all four at spawn (`tools.json`, `routes.json`, `--codex`, the env
+passthrough) and the command broker writes the shims once. So a holder never updates a
+running set. It compares `sandbox_ops.services_fingerprint` with the fingerprint the set
+was built from, and on a difference builds a fresh set. A chat turn holds its set from
+`SandboxServices.acquire` to `release`, and takes its command token from that set; a job
+holds its command broker for the life of `JobBrokers.for_job`. A replaced set stops when
+its last holder ends. A failed build raises, refuses that turn, and restores the old set's
+routes and published endpoints (`sandbox_ops.restore_published_on_failure`). Egress
+sessions survive a swap. brokerd's approval grants do not; `SessionPermissions.begin_turn`
+points an existing approval service at the new brokerd.
+
 The credential broker is daemon-wide because provider routes are operator policy. Egress
 and tool grants are per session because a CONNECT or tool request otherwise carries no
 reliable chat identity.

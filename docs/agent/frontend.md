@@ -54,7 +54,7 @@ Recovery must retain the original routing context, selected account, and fallbac
 Save a successful replacement account for later replies and resume.
 Only confirmed exhausted credits or quota permit fallback within the saved list.
 
-Routing edits affect new conversations. Account definitions require a restart because broker routes are constructed at startup.
+Routing edits affect new conversations. Account definitions apply from the next turn: an edit changes `sandbox_ops.services_fingerprint`, and the next turn builds a fresh broker set with the new routes.
 Jobs use backend defaults and have no per-job account override.
 See [the schema](../reference/config-yaml.md#accounts) for the operator contract.
 

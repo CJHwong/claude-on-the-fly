@@ -99,19 +99,18 @@ def test_configuration_read_error_is_explicit(account_config, monkeypatch):
         accounts.validate()
 
 
-def test_account_definitions_freeze_while_routing_reloads(account_config, monkeypatch):
-    original = {"work": {"backend": "claude"}}
-    account_config({"accounts": original})
-    monkeypatch.setattr(settings, "_STARTUP_VALUES", {"accounts": original})
+def test_account_definitions_follow_an_edit(account_config):
+    """Live since the brokers are rebuilt when accounts change."""
+    account_config({"accounts": {"work": {"backend": "claude"}}})
     account_config(
         {
             "accounts": {"new": {"backend": "claude"}},
-            "routing": {"defaults": {"claude": "work"}},
+            "routing": {"defaults": {"claude": "new"}},
         }
     )
-    assert set(accounts.all_accounts()) == {"work"}
+    assert set(accounts.all_accounts()) == {"new"}
     selected = accounts.default_for("claude")
-    assert selected is not None and selected.name == "work"
+    assert selected is not None and selected.name == "new"
 
 
 @pytest.mark.parametrize("block", [[], {"unexpected": {}}])

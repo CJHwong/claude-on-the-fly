@@ -105,7 +105,7 @@ shared memory, transcript and same-user trust rules still apply. See the
 | `codex.mode` | string / `native` | `native`, `pty`, or `ollama`; `pty` runs codex's interactive UI in a hosted pane, and degrades to `codex exec` with a log line when there is no pane | Next turn |
 | `codex.model` | string / unset | Passed to Codex native mode | Next turn |
 | `codex.effort` | string / unset | `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`; applies in native **and** pty mode, and unset lets codex read its own `model_reasoning_effort`; an unaccepted level is ignored with a warning | Next turn |
-| `codex.chatgpt_via_broker` | boolean / `false` | Codex signed in with ChatGPT only. The credential broker holds `auth.json`, adds the token to each model call, and refreshes it; the jail hides the file from the turn. Starts the broker even with the sandbox off. Startup fails if `auth.json` holds no ChatGPT login. Not for `ollama` mode or an API key | Restart |
+| `codex.chatgpt_via_broker` | boolean / `false` | Codex signed in with ChatGPT only. The credential broker holds `auth.json`, adds the token to each model call, and refreshes it; the jail hides the file from the turn. Starts the broker even with the sandbox off. Startup fails if `auth.json` holds no ChatGPT login. Not for `ollama` mode or an API key | Next turn |
 | `ollama.model` | string / unset | Required when either backend mode is `ollama` | Next turn |
 | `ollama.effort` | string / unset | Effort for the ollama-served model, whichever backend runs under it; wins over the backend's own `effort` key | Next turn |
 | `ollama.context_window` | integer / unset | Window that `ctx N%` and `auto_compact_pct` measure against in ollama mode; unset reports the token count but no window, so both stay off | Next turn |
@@ -280,14 +280,14 @@ agent:
 
 Optional mapping from an account alias to a CLI profile. Aliases contain no credentials.
 If `accounts` and `routing` are absent, existing account behavior stays unchanged.
-Restart the affected chat and jobs daemons after changing account definitions.
+An edit to account definitions applies from the next turn or job. The brokers are rebuilt with the new routes; see [Restart-required settings](settings.md#restart-required-settings).
 
 | Key | Type / default | Values and effect | Lifecycle |
 |---|---|---|---|
-| `<alias>.backend` | required string | `claude` or `codex` | Restart required |
-| `<alias>.home` | path or null / null | Existing CLI profile directory; `~` expands to the operator home | Restart required |
-| `<alias>.mode` | optional string | `native`, `ollama`, or `pty`; overrides the backend mode | Restart required |
-| `<alias>.model` | optional string | Overrides the model; specify the served model for `ollama` mode | Restart required |
+| `<alias>.backend` | required string | `claude` or `codex` | Next turn |
+| `<alias>.home` | path or null / null | Existing CLI profile directory; `~` expands to the operator home | Next turn |
+| `<alias>.mode` | optional string | `native`, `ollama`, or `pty`; overrides the backend mode | Next turn |
+| `<alias>.model` | optional string | Overrides the model; specify the served model for `ollama` mode | Next turn |
 
 For Claude, `home: null` leaves `CLAUDE_CONFIG_DIR` unset.
 An explicit `~/.claude` sets that variable and can select different login state.
@@ -430,7 +430,7 @@ covert channel: TLS payloads are not inspected.
 
 ## `commands`
 
-`tools` is a list merged over packaged tools by `name`.
+`tools` is a list merged over packaged tools by `name`. An edit applies from the next turn: the next turn builds fresh shims and brokers from the file.
 
 | Tool field | Type / default | Meaning |
 |---|---|---|
@@ -736,7 +736,7 @@ stricter verdict wins and policy can only narrow legacy behaviour.
 
 | Key | Type / default | Effect | Lifecycle |
 |---|---|---|---|
-| `mode` | string / `observe` (new installs seed `enforce`) | `off` ignores the block; `observe` logs what enforcement would change; `enforce` applies deny/ask verdicts and hides denied tools from shim generation | Restart required |
+| `mode` | string / `observe` (new installs seed `enforce`) | `off` ignores the block; `observe` logs what enforcement would change; `enforce` applies deny/ask verdicts and hides denied tools from shim generation | Next turn |
 | `default` / `defaults` | `ask` or `deny` | Verdict for subjects no entry matches (per kind: command, host, credential, tool) | Next turn |
 | `entries` | list / empty | `{name, kind, decision, scope, quota?}` rows; malformed entries raise. A `quota` on an `allow` entry is counted by the caller (one tunnel/request/execution) and refuses past the limit | Next turn |
 

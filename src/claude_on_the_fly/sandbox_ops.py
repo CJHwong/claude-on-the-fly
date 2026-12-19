@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 from claude_on_the_fly import sandbox_routes as routes
@@ -34,6 +36,58 @@ def digest(value: object) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, default=str).encode()
     ).hexdigest()
+
+
+def services_fingerprint() -> str:
+    """What the brokers bake in when they start, as one digest.
+
+    The tool list and its policy shims, the account routes and the codex login
+    route all reach the brokers at spawn. A daemon builds a fresh set when this
+    changes; see `orchestrator.SandboxServices` and `jobs.brokers.JobBrokers`.
+    """
+    from claude_on_the_fly import accounts, policy
+
+    return digest(
+        [
+            settings.bundled("commands"),
+            settings.value("commands"),
+            accounts.configuration("accounts"),
+            settings.value("agent.codex.chatgpt_via_broker"),
+            policy.policy_mode(),
+            settings.operator("policy"),
+        ]
+    )
+
+
+def _published_env() -> dict[str, str]:
+    from claude_on_the_fly import commands
+
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key.endswith("_BASE_URL") or key == commands.ENDPOINT_ENV
+    }
+
+
+@contextlib.contextmanager
+def restore_published_on_failure(urls: dict[str, str]) -> Iterator[None]:
+    """Put the old set's endpoints back if building a new set fails.
+
+    A build publishes into the same route table and daemon environment the
+    running set uses, before it can fail. Turns still on the old set would
+    otherwise be left pointing at a broker that never came up.
+    """
+    saved_urls = dict(urls)
+    saved_env = _published_env()
+    try:
+        yield
+    except BaseException:
+        urls.clear()
+        urls.update(saved_urls)
+        for key in _published_env().keys() - saved_env.keys():
+            os.environ.pop(key, None)
+        os.environ.update(saved_env)
+        raise
 
 
 def directory() -> Path:
@@ -102,8 +156,8 @@ def stamp(target: Target, *, shell: bool = False) -> dict:
                 profile.raw if profile else None,
                 sandbox.egress_mode(),
                 settings.bundled("commands"),
-                settings.startup_value("commands"),
-                settings.startup_value("agent.codex.chatgpt_via_broker"),
+                settings.value("commands"),
+                settings.value("agent.codex.chatgpt_via_broker"),
             ]
         )
     return value
