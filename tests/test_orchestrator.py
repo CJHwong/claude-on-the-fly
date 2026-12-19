@@ -2153,6 +2153,7 @@ class TestOnMessageAutoCompacts:
             await orch.on_message(1, "and another thing")
             await orch._running[1]
 
+        assert [t.unmarked for t in seen] == [True, False]
         assert [(t.compact, t.text) for t in seen] == [
             (True, ""),
             (False, "and another thing"),

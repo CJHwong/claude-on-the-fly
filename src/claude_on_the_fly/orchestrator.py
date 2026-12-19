@@ -374,6 +374,7 @@ class Turn:
     background: bool = False
     source_event: SourceEvent | None = None
     replayed: bool = False
+    unmarked: bool = False
 
 
 @dataclass(frozen=True)
@@ -758,7 +759,12 @@ class Orchestrator:
         return True
 
     async def on_message(
-        self, chat_id: int, text: str, *, source_event: SourceEvent | None = None
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        source_event: SourceEvent | None = None,
+        unmarked: bool = False,
     ) -> None:
         logger.debug("on_message: chat_id=%s text=%s", chat_id, logs.redact(text))
         if self._due_for_compaction(chat_id):
@@ -769,8 +775,10 @@ class Orchestrator:
             # turn after it. `idle_compact_loop` is the exception, and only inside
             # the cache lifetime, where the same pass reads the context cached.
             logger.info("on_message: chat_id=%s auto-compacting first", chat_id)
-            await self.on_compact(chat_id)
-        await self._enqueue(chat_id, Turn(text, source_event=source_event))
+            await self._enqueue(chat_id, Turn("", compact=True, unmarked=True))
+        await self._enqueue(
+            chat_id, Turn(text, source_event=source_event, unmarked=unmarked)
+        )
 
     async def on_compact(self, chat_id: int) -> None:
         """Queue a compaction for this chat. Runs in FIFO order like any turn."""
@@ -914,10 +922,15 @@ class Orchestrator:
         """
         if turn.compact or turn.journal_id:
             return turn
+        route = self._frontend.route_for(chat_id)
+        if turn.unmarked:
+            route = dict(route, unmarked=True)
+            route.pop("message_ts", None)
+            route.pop("suppress_reply", None)
         entry = PendingTurn(
             chat_id=chat_id,
             text=turn.text,
-            route=self._frontend.route_for(chat_id),
+            route=route,
             session=_session_tag(self._session_counters.get(chat_id)),
             compact=turn.compact,
             turn_id=new_turn_id(),
@@ -936,7 +949,8 @@ class Orchestrator:
         if self.is_busy(chat_id):
             queued = self._queues[chat_id].qsize()
             logger.debug("enqueue: chat_id=%s busy, queued=%s", chat_id, queued)
-            await self._frontend.notify_queued(chat_id, queued)
+            if not turn.unmarked:
+                await self._frontend.notify_queued(chat_id, queued)
         else:
             logger.debug("enqueue: chat_id=%s starting drain", chat_id)
             self._running[chat_id] = asyncio.create_task(self._drain(chat_id))
@@ -1072,7 +1086,10 @@ class Orchestrator:
         # waits on Slack, so the start sits inside the `try` as well.
         try:
             if not turn.background:
-                await self._frontend.notify_start(chat_id)
+                if turn.unmarked:
+                    await self._frontend.notify_unmarked_start(chat_id)
+                else:
+                    await self._frontend.notify_start(chat_id)
             policy = sandbox_routes.policy()
             channel, _ = self._frontend.account_subjects(chat_id)
             mode = policy.chat(self._platform, channel)
@@ -1858,7 +1875,14 @@ class Orchestrator:
         the *message* that asked as well as the thread it lives in, and each turn
         has its own.
         """
-        self._frontend.restore_route(entry.chat_id, entry.route)
+        route = entry.route
+        if entry.source_event and route.get("message_ts"):
+            route = dict(
+                route,
+                replay_user=entry.source_event.user,
+                replay_bot=entry.source_event.bot_id,
+            )
+        self._frontend.restore_route(entry.chat_id, route)
         if entry.session:
             self._session_counters[entry.chat_id] = entry.session
 
@@ -1901,6 +1925,7 @@ class Orchestrator:
                     journal_id=entry.turn_id,
                     source_event=entry.source_event,
                     replayed=True,
+                    unmarked=bool(entry.route.get("unmarked")),
                 ),
                 replays=entry.replays,
             )
