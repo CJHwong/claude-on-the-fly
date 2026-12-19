@@ -23,7 +23,7 @@ Messaging-platform adapters (Slack, Telegram) implement the `Frontend` ABC at `s
 - `notify_queued` / `notify_start` / `notify_complete` (default no-op) — for frontends that want cheaper signals than text replies (e.g. emoji reactions).
 - `route_for(chat_id)` / `restore_route(chat_id, route)` — the routing context a pending turn is journaled with, and how it comes back. Default is an empty dict and a no-op, which is right for a frontend whose chat id is already an address (Telegram). Slack must override both: `_session_key` is `sha256(channel:thread_ts)`, so the chat id cannot address the thread again and a replayed turn would run with nowhere to post. Telegram overrides them for its `/new` token, because `_load_sessions` runs inside `start()` — after pending turns are replayed — so without it a replay resumes the journaled session in the base session's workspace. Whatever `route_for` returns must be JSON-serializable and must not hold a credential: it goes to disk.
 - `notify_resumed(chat_id, count)` — no-op by default, and meant to stay that way. A resumed turn is announced by the same things that announce a fresh one: the reaction it gets while it runs and the reply it posts. Only a frontend with no such affordance at all should say anything here.
-- `notify_nudge(chat_id, text)` — offers a turn back, reached only for one that hit the replay limit. Default posts the prompt with `agent.strip_sender_markers` applied, because the markers are prompt grammar and quoting them back shows the person scaffolding they never wrote. Override if the platform has a tappable affordance.
+- `notify_nudge(chat_id, source)` — sends a fixed notice for a parked turn. Never quote the stored prompt, source text or metadata. `source` is None for a suggestion tap, a gated or untagged replay, and a journal entry from before source events; Slack still posts the notice in the restored thread, without a link. It links to the original message only when `source` names that same thread.
 - `notify_interrupted(chat_id, running=, queued=)` — called once per affected chat while the daemon shuts down, *before* `Orchestrator.shutdown` cancels anything. Slack overrides it to mark the affected messages `:arrows_counterclockwise:` and post nothing: every pending turn resumes, so prose here is the daemon narrating its own lifecycle, once per stop, and `r` in the dashboard is a stop plus a start. A frontend with no state to show falls back to `protocol.interrupted_notice(...)`. The whole pass is bounded by `orchestrator.SHUTDOWN_NOTICE_BUDGET_S` and sits inside `supervisor.SAFE_GRACE_S`, so a platform whose API has gone away costs the exit a few seconds rather than the SIGKILL window.
 - `send_progress(chat_id, text)` (default no-op) — the turn's mid-turn progress text while a turn runs, gated on `interim.progress`; each call carries only the chunk narrated since the last one, led by its own elapsed-time header, so Slack appends it to the turn's message and starts a new one when the grown body no longer fits a progress block (2,900 characters) or the message text field (3,800 bytes); only Slack implements it, and the implementation contract is on `Frontend.send_progress` in `protocol.py`. The coalescing and rate limiting live in `src/claude_on_the_fly/interim.py`, not in the adapter and not in `orchestrator.py` — how often a person wants to be interrupted is the same question on every platform.
 - `end_progress(chat_id, *, succeeded)` (default no-op) — called at the end of every turn that started a progress relay, after the turn's own message. Slack keeps the progress message whatever the outcome — it is a timeline of how the turn reached its reply, which the reply itself does not carry — and forgets it so the next turn posts a new one.
@@ -262,3 +262,28 @@ The agent can neither read nor write this file. Both sandbox profiles deny
 and `sandbox._probe_write` proves the write deny at startup. That is not merely
 privacy: a journal entry is replayed as a user message, so a writable journal is
 a prompt the agent could schedule for itself past any approval gate.
+
+### Operator recovery of a parked Slack turn
+
+A parked turn (stale, or replayed to its limit) is never run again on its own.
+`recover.py` lets the operator run one, through the live Slack daemon only:
+
+1. `cotf recover preview TURN_ID` writes a request into `state/slack-recovery/`.
+   The daemon (`recover.serve`) re-reads the source thread and refuses anything
+   it cannot match exactly: a changed or edited source, later activity other than
+   this daemon's own nudge notice, a silent or denied sender, a busy chat, a
+   changed session. An eligible turn gets a fingerprint.
+2. `cotf recover run TURN_ID --confirm FINGERPRINT` repeats every check, writes a
+   claim file for the source message (never recycled), records the turn as
+   `DISPATCHED` with `replays = MAX_REPLAYS`, and hands it to `_replay_chat`. A
+   second interruption parks it again.
+
+Only the Slack read is under a timeout. The claim, the journal write and the
+enqueue run to completion, so a recorded turn is always queued.
+
+The mailbox sits under `state/`, so a jailed agent can reach it no more than it
+can reach the journal. The fingerprint comes back through the same mailbox, so it
+proves nothing about who asked. With `sandbox.mode` `off` or `env`, nothing keeps
+an agent from driving the whole exchange, exactly as nothing keeps it from writing
+the journal. The note a replayed turn carries ("a replay is historical") is a
+prompt instruction to the agent; it gates no approval.

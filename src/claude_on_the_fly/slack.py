@@ -60,7 +60,12 @@ from claude_on_the_fly.heartbeat import live_pid
 from claude_on_the_fly.jobs.core import Job, JobQueue, QueueRow
 from claude_on_the_fly.jobs.registry import make_queue
 from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
-from claude_on_the_fly.protocol import Frontend, IncomingMessageHandler, LegacyWorkspace
+from claude_on_the_fly.protocol import (
+    Frontend,
+    IncomingMessageHandler,
+    LegacyWorkspace,
+    nudge_notice,
+)
 from claude_on_the_fly.slack_failed_events import FailedSlackEvents
 from claude_on_the_fly.slack_mrkdwn import (
     MAX_REPLY_MESSAGES,
@@ -528,13 +533,17 @@ DOWNLOAD_MAX_REDIRECTS = 5
 # the subtype filter and never reached the relay. Everything downstream treats it
 # as the plain reply it is: same sender gates, same @mention gate, same thread.
 _ALLOWED_SUBTYPES = {"file_share", "thread_broadcast"}
+# A private key on a Continue replay's event dict: the text the sender typed,
+# before `_replay_gated` put `$continue` in front of it. Slack never sends it.
+_TYPED_TEXT_KEY = "_cotf_typed_text"
 _FALLBACK_ERRORS = frozenset({"not_in_channel", "is_archived", "channel_not_found"})
 
 
 # Trusted bots normally bypass the channel @mention gate. A per-bot policy can
 # narrow that trust before any session or agent process is created, which is
-# materially different from `silent_senders`: silence suppresses the final Slack
-# reply, while this gate prevents the agent run itself.
+# materially different from `silent_senders`: silence suppresses the reply to a
+# plain message (and drops commands and taps), while this gate prevents the agent
+# run itself.
 _BOT_POLICY_MODES = frozenset({"all", "selective", "drop"})
 
 # The one condition that is not a text match, so the one condition an operator
@@ -1776,6 +1785,7 @@ class SlackFrontend(Frontend):
         )
         self._handler: AsyncSocketModeHandler | None = None
         self._on_message: IncomingMessageHandler | None = None
+        self._recovery_task: asyncio.Task | None = None
         self._orchestrator: Orchestrator | None = None
         self._warm_task: asyncio.Task | None = None
         # The catch-up a Socket Mode `hello` starts. Held so it is not
@@ -2258,6 +2268,46 @@ class SlackFrontend(Frontend):
     def _silent_sender_ids(self) -> set[str]:
         return self._senders("SLACK_SILENT_SENDER_IDS", self._pinned_silent_sender_ids)
 
+    def _is_silent(self, sender_id: str, bot_id: str = "") -> bool:
+        """Whether this sender is listed in `silent_senders`.
+
+        A silent sender is heard and never answered: a plain message runs a turn
+        whose reply is not posted, and everything else they can send (a `$`
+        command, a slash command, a shortcut, a button tap) is dropped where it
+        enters, before it posts or reaches the orchestrator. A bot post is listed
+        by its bot id, a person by their user id.
+        """
+        silent = self._silent_sender_ids
+        return bool(bot_id and bot_id in silent) or sender_id in silent
+
+    def _control_command(self, text: str) -> str | None:
+        """Name the `$` command `text` is, or None for a plain message.
+
+        The one parser: `_process_event`'s command branches dispatch on it, and
+        the silent-sender drop asks it, so a command cannot be answered in one
+        place and missed in the other. `$stop` and `$compact` match exactly;
+        `$model`, the job trigger and `$continue` take arguments. The trigger is
+        a command only while the job queue is on; otherwise it is plain text.
+        Checked in the order the branches used to test them.
+        """
+        stripped = text.strip()
+
+        def takes_args(command: str) -> bool:
+            return stripped == command or stripped.startswith(command + " ")
+
+        if stripped == STOP_COMMAND:
+            return "stop"
+        if stripped == COMPACT_COMMAND:
+            return "compact"
+        if takes_args(MODEL_COMMAND):
+            return "model"
+        job_command = self._job_command
+        if job_command and self._job_queue is not None and takes_args(job_command):
+            return "job"
+        if takes_args(CONTINUE_COMMAND):
+            return "continue"
+        return None
+
     def _bot_policy(self, bot_id: str) -> _BotPolicy | None:
         """Return the bot's optional policy, re-reading operator config live.
 
@@ -2466,6 +2516,9 @@ class SlackFrontend(Frontend):
             # The newest entry is this turn's: the frontend appends it before
             # dispatching, so `route_for` runs after that append.
             route["message_ts"] = pending[-1][1]
+            flags = self._pending_reply_suppressed.get(chat_id)
+            if flags and flags[-1]:
+                route["suppress_reply"] = True
         workspace = self._session_metadata(chat_id)
         if workspace is not None:
             route["workspace"] = workspace
@@ -2546,6 +2599,10 @@ class SlackFrontend(Frontend):
         if isinstance(message_ts, str) and message_ts:
             # Appended in replay order, because notify_start pops from the left.
             self._pending_msg.setdefault(chat_id, deque()).append((channel, message_ts))
+            silent = bool(route.get("suppress_reply")) or self._is_silent(
+                route.get("replay_user", ""), route.get("replay_bot", "")
+            )
+            self._pending_reply_suppressed.setdefault(chat_id, deque()).append(silent)
 
     def _forget_session(self, session_id: int) -> None:
         """Drop every per-session dict entry for one thread. All of this state
@@ -2610,6 +2667,11 @@ class SlackFrontend(Frontend):
 
         self._handler = AsyncSocketModeHandler(self._app, self._app_token)
         self._handler.client.message_listeners.append(self._on_socket_message)
+        from .recover import serve
+
+        self._recovery_task = asyncio.create_task(
+            serve(self, DATA_DIR / "state" / "slack-recovery")
+        )
         await self._handler.start_async()
         logger.info("Slack connected via Socket Mode (user_id=%s)", self._user_id)
 
@@ -2885,6 +2947,9 @@ class SlackFrontend(Frontend):
                 sender_id,
             )
             return
+        if self._is_silent(sender_id):
+            logger.info("slack: dropping approval click from silent %s", sender_id)
+            return
         action = actions[0]
         nonce = action.get("value", "")
         future = self._pending_approvals.get(nonce)
@@ -2937,6 +3002,11 @@ class SlackFrontend(Frontend):
         sender_id = (body.get("user") or {}).get("id", "")
         if not self._is_allowed(sender_id):
             logger.warning("slack: ignoring suggestion click from %s", sender_id)
+            return
+        # Dropped before the menu is retired: that edit is visible in the thread,
+        # and a silent sender's tap must leave no trace there.
+        if self._is_silent(sender_id):
+            logger.info("slack: dropping suggestion click from silent %s", sender_id)
             return
         if self._on_message is None:
             logger.warning("slack: suggestion click with no message handler wired")
@@ -3208,6 +3278,9 @@ class SlackFrontend(Frontend):
         if not self._is_allowed(sender_id):
             logger.warning("slack: ignoring continue click from %s", sender_id)
             return
+        if self._is_silent(sender_id):
+            logger.info("slack: dropping continue click from silent %s", sender_id)
+            return
         routing = _parse_continue_value(actions[0].get("value", ""))
         if routing is None:
             logger.info("slack: continue click with unusable routing, dropping")
@@ -3249,6 +3322,9 @@ class SlackFrontend(Frontend):
         sender_id = (body.get("user") or {}).get("id", "")
         if not self._is_allowed(sender_id):
             logger.warning("slack: ignoring replay click from %s", sender_id)
+            return
+        if self._is_silent(sender_id):
+            logger.info("slack: dropping replay click from silent %s", sender_id)
             return
         routing = _parse_continue_value(actions[0].get("value", ""))
         if routing is None:
@@ -3320,6 +3396,9 @@ class SlackFrontend(Frontend):
         for event in self._fresh_backlog(events):
             ts = str(event.get("ts") or "")
             replay = dict(event)
+            replay[_TYPED_TEXT_KEY] = event.get(
+                _TYPED_TEXT_KEY, event.get("text") or ""
+            )
             if event.get("bot_id") or event.get("bot_profile"):
                 thread_ts = event.get("thread_ts") or ts
                 self._reply_counts[_session_key(channel, thread_ts)] = 0
@@ -3662,6 +3741,12 @@ class SlackFrontend(Frontend):
             await ack()
             await respond("Not authorized.")
             return
+        if self._is_silent(user_id):
+            # Acknowledged so Slack does not show the user an error, and nothing
+            # else: no response, no anchor, no picker, no turn.
+            logger.info("slack: slash command from silent %s dropped", user_id)
+            await ack()
+            return
         # A bare command opens the picker; anything else is forwarded verbatim as a
         # `/skill args` prompt. Turn control (stop/continue) is the $stop/$continue
         # text prefix instead, since it must work inside threads where slash
@@ -3694,7 +3779,7 @@ class SlackFrontend(Frontend):
         session_id = await self._enter_command_session(channel, user_id, thread_ts)
         if self._on_message:
             self._charge_turn(session_id, user_id)
-            await self._on_message(session_id, prompt)
+            await self._on_message(session_id, prompt, unmarked=True)
 
     async def _handle_run_skill_shortcut(self, ack, shortcut) -> None:
         await ack()
@@ -3706,6 +3791,9 @@ class SlackFrontend(Frontend):
             logger.info(
                 "slack: run-skill shortcut from %s denied (not allowed)", user_id
             )
+            return
+        if self._is_silent(user_id):
+            logger.info("slack: run-skill shortcut from silent %s dropped", user_id)
             return
         message = shortcut.get("message") or {}
         # A message shortcut carries the message it fired on; use its thread so
@@ -3813,6 +3901,9 @@ class SlackFrontend(Frontend):
         if not self._is_allowed(user_id):
             logger.info("slack: picker submit from %s denied (not allowed)", user_id)
             return
+        if self._is_silent(user_id):
+            logger.info("slack: picker submit from silent %s dropped", user_id)
+            return
         # Skill whitelist: the value must be one this picker offered, when
         # the offer is on record, and must look like a skill name either
         # way -- it becomes the head of a `/skill args` prompt, so spaces,
@@ -3852,7 +3943,7 @@ class SlackFrontend(Frontend):
         session_id = await self._enter_command_session(channel, user_id, thread_ts)
         if self._on_message:
             self._charge_turn(session_id, user_id)
-            await self._on_message(session_id, prompt)
+            await self._on_message(session_id, prompt, unmarked=True)
 
     async def _enter_command_session(
         self, channel: str, user_id: str, thread_ts: str | None = None
@@ -4110,6 +4201,13 @@ class SlackFrontend(Frontend):
         # workspace is named after. A human post's sender is its user id,
         # and an empty one is nobody -- never admitted, `*` included.
         sender_id: str = (user_id or bot_id) if is_bot_post else user_id
+        # Decided once, here, ahead of every gate below that can answer.
+        silent = self._is_silent(sender_id, bot_id)
+        # What the sender typed. A Continue replay carries it under a private key,
+        # because the bridge puts `$continue` in front of the replay's text, and
+        # that key survives the failed-event store with the rest of the dict.
+        typed = str(event.get(_TYPED_TEXT_KEY, event.get("text", "")))
+        untagged = False
         if ts and ts in self._our_sent_timestamps:
             self._skip(False, "our own message ts=%s", ts)
             return
@@ -4203,6 +4301,7 @@ class SlackFrontend(Frontend):
                 # it. A bot accepted by `explicit_mention` used to hand the
                 # agent a prompt still carrying the raw `<@U...>`.
                 text = re.sub(f"<@{self._user_id}>\\s*", "", text).strip()
+                untagged = True
                 logger.info(
                     "trusted bot_message accepted: bot_id=%s policy_reason=%s",
                     bot_id,
@@ -4258,9 +4357,10 @@ class SlackFrontend(Frontend):
                 mention = f"<@{self._user_id}>"
                 if mention not in text:
                     self._skip(False, "no mention of %s in text", self._user_id)
-                    await self._hint_mention_required(
-                        channel, thread_ts, sender_id, event
-                    )
+                    if not silent:
+                        await self._hint_mention_required(
+                            channel, thread_ts, sender_id, event
+                        )
                     return
                 # Remember who tagged, so a later untagged message can be matched
                 # against them rather than nudging whoever happened to speak next.
@@ -4271,6 +4371,7 @@ class SlackFrontend(Frontend):
                     _session_key(channel, thread_ts), set()
                 ).add(sender_id)
                 text = re.sub(f"<@{self._user_id}>\\s*", "", text).strip()
+                untagged = True
 
             # Under a bot token the app also receives the authorizing user's own
             # DMs with third parties (via the user-token grant); those aren't
@@ -4282,6 +4383,25 @@ class SlackFrontend(Frontend):
             ):
                 self._skip(False, "%s is not a DM the bot is in", channel)
                 return
+
+        # A silent sender's control command is dropped here, before it can post an
+        # acknowledgement or reach the orchestrator: no abort, compaction, model
+        # pin, job or turn. `$continue <text>` goes whole, trailing text included.
+        # Marked processed so a reconnect does not read it again. Judged on what
+        # the sender typed, with the bot's tag taken off only where the gates
+        # above took it off, so a replay or a retry is judged as the live message
+        # was.
+        said = re.sub(f"<@{self._user_id}>\\s*", "", typed) if untagged else typed
+        if silent and self._control_command(said) is not None:
+            logger.info(
+                "slack %s/%s: dropped a command from silent %s",
+                channel,
+                thread_ts,
+                sender_id,
+            )
+            self._processed_ts.add(ts)
+            self._record_watermark(channel, ts, channel_type, thread_ts)
+            return
 
         session_id = _session_key(channel, thread_ts)
         is_new_session = session_id not in self._sessions
@@ -4311,7 +4431,8 @@ class SlackFrontend(Frontend):
         # $stop aborts this thread's in-flight turn. Checked before the soft-limit
         # gate so a stop lands even when the thread is over budget. Works in
         # threads (it's a message, not a slash command).
-        if can_command and text.strip() == STOP_COMMAND:
+        command = self._control_command(text) if can_command else None
+        if command == "stop":
             logger.info("slack %s/%s: %s", channel, thread_ts, STOP_COMMAND)
             # Before the abort, like $compact: unmarked, every reconnect re-read
             # this stop and aborted whatever turn ran next.
@@ -4333,7 +4454,7 @@ class SlackFrontend(Frontend):
         # large thread, and silence is indistinguishable from a hung daemon.
         # Ahead of the soft-limit gate for the same reason as $stop: a thread
         # over budget is the one that most needs this to still work.
-        if can_command and text.strip() == COMPACT_COMMAND:
+        if command == "compact":
             logger.info("slack %s/%s: %s", channel, thread_ts, COMPACT_COMMAND)
             # This branch returns before the normal path's catch-up bookkeeping,
             # so mirror it here or a reconnect re-ingests the trigger and
@@ -4373,10 +4494,8 @@ class SlackFrontend(Frontend):
         # thread over budget is exactly one somebody may want to move to a
         # cheaper model. `checks._job_command_error` refuses a job trigger that
         # would collide with this prefix, so the two cannot both claim it.
-        model_text = text.strip()
-        if can_command and (
-            model_text == MODEL_COMMAND or model_text.startswith(MODEL_COMMAND + " ")
-        ):
+        if command == "model":
+            model_text = text.strip()
             logger.info("slack %s/%s: %s", channel, thread_ts, MODEL_COMMAND)
             # This branch returns before the normal path's catch-up bookkeeping,
             # so mirror it here or a reconnect re-ingests the command.
@@ -4411,14 +4530,8 @@ class SlackFrontend(Frontend):
         # isn't assigned yet — and the notifier reads neither, so origin carries
         # sender_id.
         job_command = self._job_command
-        job_text = text.strip()
-        if (
-            can_command
-            and job_command
-            and self._job_queue is not None
-            and (job_text == job_command or job_text.startswith(job_command + " "))
-        ):
-            task = job_text[len(job_command) :].strip()
+        if command == "job" and job_command and self._job_queue is not None:
+            task = text.strip()[len(job_command) :].strip()
             # Unlike $stop, $job is not idempotent — a catchup re-ingest on
             # reconnect would enqueue a second job. Mirror the normal path's
             # catch-up bookkeeping (which this branch returns before reaching):
@@ -4483,9 +4596,7 @@ class SlackFrontend(Frontend):
         # trailing text is processed as the next turn; otherwise, once the
         # thread is over budget we post the warning and stop here (no agent run).
         stripped = text.strip()
-        if can_command and (
-            stripped == CONTINUE_COMMAND or stripped.startswith(CONTINUE_COMMAND + " ")
-        ):
+        if command == "continue":
             self._reply_counts[session_id] = 0
             # A notice still waiting out its delay would land after the thread
             # has already resumed, telling the user to send what they just sent.
@@ -4509,9 +4620,12 @@ class SlackFrontend(Frontend):
             # stays unprocessed: the Continue button replays it from the backlog.
             self._record_watermark(channel, ts, channel_type, thread_ts)
             await self._mark_gated(session_id, event)
-            self._schedule_reply_limit_warning(
-                session_id, channel, thread_ts, sender_id
-            )
+            # A silent sender is gated with no notice, and must not replace one
+            # already pending for somebody else in the thread.
+            if not silent:
+                self._schedule_reply_limit_warning(
+                    session_id, channel, thread_ts, sender_id
+                )
             return
 
         thread_context = ""
@@ -4572,9 +4686,6 @@ class SlackFrontend(Frontend):
         self._record_watermark(channel, ts, channel_type, thread_ts)
 
         self._pending_msg.setdefault(session_id, deque()).append((channel, ts))
-        silent = bool(bot_id and bot_id in self._silent_sender_ids) or (
-            sender_id in self._silent_sender_ids
-        )
         self._pending_reply_suppressed.setdefault(session_id, deque()).append(silent)
         preview = text[:80] if text else "(forward only)"
         fwd_marker = f" (+{len(forwards)} fwd)" if forwards else ""
@@ -4787,6 +4898,10 @@ class SlackFrontend(Frontend):
             self._failed_events.discard(channel, ts)
 
     async def stop(self) -> None:
+        if self._recovery_task is not None:
+            self._recovery_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._recovery_task
         hello_task = self._hello_task
         if hello_task is not None and not hello_task.done():
             hello_task.cancel()
@@ -5587,6 +5702,88 @@ class SlackFrontend(Frontend):
         await self._unreact(channel, message_ts, QUEUED_EMOJI)
         await self._unreact(channel, message_ts, INTERRUPTED_EMOJI)
 
+    async def notify_nudge(self, chat_id: int, source: SourceEvent | None) -> None:
+        """Post a fixed notice in the parked turn's own thread, never its text.
+
+        A turn with no source event (a suggestion tap, a gated or untagged
+        replay, a journal entry from before source events) still gets the
+        notice, in the thread the journal restored, but without a link.
+        """
+        target = self._nudge_target(chat_id, source)
+        if target is None:
+            return
+        channel, thread = target
+        body = nudge_notice()
+        link = await self._original_link(source) if source is not None else None
+        if link:
+            body += f" <{link}|Original request>"
+        # Do not fall back to another conversation if the thread is unavailable.
+        receipt = await self._app.client.chat_postMessage(
+            channel=channel,
+            thread_ts=thread,
+            text=body,
+            unfurl_links=False,
+            unfurl_media=False,
+        )
+        self._remember_sent_timestamp(receipt["ts"])
+
+    def _nudge_target(
+        self, chat_id: int, source: SourceEvent | None
+    ) -> tuple[str, str] | None:
+        """The (channel, thread) a parked-turn notice may go to, or None.
+
+        The restored session must hash back to this chat, so a corrupt or
+        swapped journal route cannot aim the notice at another conversation.
+        A source event must name that same thread. Silent and blocked senders
+        get nothing, because a notice is a reply they did not ask for.
+        """
+        route = self._sessions.get(chat_id)
+        if route is None:
+            return None
+        channel, thread = route
+        if (
+            not isinstance(thread, str)
+            or not re.fullmatch(r"[CDG][A-Z0-9]+", channel)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+", thread)
+            or _session_key(channel, thread) != chat_id
+        ):
+            return None
+        if source is None:
+            senders = {self._session_sender_ids.get(chat_id, "")}
+        elif (
+            source.platform != "slack"
+            or not (source.user or source.bot_id)
+            or (source.channel_id, source.thread_ts) != route
+            or not re.fullmatch(r"[0-9]+\.[0-9]+", source.ts)
+        ):
+            return None
+        else:
+            senders = {source.user, source.bot_id}
+        if (senders - {""}) & (self._silent_sender_ids | self._blocked_senders):
+            return None
+        return channel, thread
+
+    async def _original_link(self, source: SourceEvent) -> str | None:
+        """A permalink to the message that asked, only if it is exactly that."""
+        try:
+            result = await self._app.client.chat_getPermalink(
+                channel=source.channel_id, message_ts=source.ts
+            )
+            link = result.get("permalink")
+        except Exception:
+            # A failed lookup must never put the exception or prompt in Slack.
+            logger.warning("slack: no permalink for a parked turn's source message")
+            return None
+        channel, thread = source.channel_id, source.thread_ts
+        stamp = source.ts.replace(".", "")
+        if isinstance(link, str) and re.fullmatch(
+            rf"https://[a-z0-9-]+\.slack\.com/archives/{channel}/p{stamp}"
+            rf"(?:\?thread_ts={re.escape(thread)}&cid={channel})?",
+            link,
+        ):
+            return link
+        return None
+
     async def notify_interrupted(
         self, chat_id: int, *, running: bool, queued: int
     ) -> None:
@@ -5617,7 +5814,7 @@ class SlackFrontend(Frontend):
             await self._unreact(channel, ts, RUNNING_EMOJI)
             await self._react(channel, ts, INTERRUPTED_EMOJI)
 
-    async def notify_start(self, chat_id: int) -> None:
+    async def notify_unmarked_start(self, chat_id: int) -> None:
         """Start the live status, then (for message-driven turns) flip the
         hourglass reaction to eyes.
 
@@ -5630,6 +5827,9 @@ class SlackFrontend(Frontend):
         seq = [v.lower() for v in random.sample(SPINNER_VERBS, len(SPINNER_VERBS))]
         self._status_verbs[chat_id] = seq
         await self._set_status(chat_id, f"is {seq[0]}…")
+
+    async def notify_start(self, chat_id: int) -> None:
+        await self.notify_unmarked_start(chat_id)
         pending = self._pending_msg.get(chat_id)
         if not pending:
             # Warning, not debug: a slash command and the skill picker reach here

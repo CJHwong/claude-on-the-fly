@@ -31,6 +31,7 @@ cotf-watchdog = "claude_on_the_fly.watchdog:main"
 cotf-brokerd = "claude_on_the_fly.brokerd:main"
 cotf-claims = "claude_on_the_fly.claims:main"
 cotf-taint = "claude_on_the_fly.taint:main"
+cotf = "claude_on_the_fly.recover:main"
 # Legacy claude-* aliases, kept so existing scripts and checkouts keep working.
 claude-slack = "claude_on_the_fly.slack:main"
 claude-telegram = "claude_on_the_fly.telegram:main"

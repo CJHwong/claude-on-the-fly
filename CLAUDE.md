@@ -56,6 +56,7 @@ src/claude_on_the_fly/
   heartbeat.py         # Daemon heartbeat/instance lock; watchdog.py: stale restart
   event_dedupe.py      # Processed-event ledger; source_event.py: Slack provenance
   slack_*.py           # manifest, mrkdwn, decisions, watermarks, failed events
+  recover.py           # `cotf recover`: operator replays a parked Slack turn via the live daemon
   upgrade.py           # Resolves how this install updates, and runs it
   protocol.py          # Frontend protocol (add new interfaces here)
   cron.py              # Cron producer daemon — runs shell, enqueues Jobs

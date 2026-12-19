@@ -2156,6 +2156,7 @@ class TestOnMessageAutoCompacts:
             await orch.on_message(1, "and another thing")
             await orch._running[1]
 
+        assert [t.unmarked for t in seen] == [True, False]
         assert [(t.compact, t.text) for t in seen] == [
             (True, ""),
             (False, "and another thing"),
@@ -3625,27 +3626,16 @@ class TestFrontendApprovalDefault:
 
         assert frontend.sent == []
 
-    async def test_the_default_nudge_carries_the_prompt_back(self) -> None:
-        """Reached only for a turn the daemon stopped retrying, so the person has
-        to be able to send it again themselves."""
+    async def test_the_default_nudge_is_generic(self) -> None:
         frontend = StubFrontend()
-        await Frontend.notify_nudge(frontend, 3, "audit the release posts")
+        await Frontend.notify_nudge(frontend, 3, None)
+        from claude_on_the_fly.protocol import nudge_notice
 
-        _chat_id, response = frontend.sent[0]
-        assert "audit the release posts" in response.body
-        assert "Send it again" in response.body
-        assert "keep failing" in response.body
-
-    async def test_the_nudge_shows_what_the_person_typed(self) -> None:
-        """Not the prompt scaffolding wrapped around it."""
-        marked = f"{agent_mod.sender_marker('U1', 'hoss')} Wait ten seconds."
-        frontend = StubFrontend()
-
-        await Frontend.notify_nudge(frontend, 3, marked)
-
-        body = frontend.sent[0][1].body
-        assert "Wait ten seconds." in body
-        assert "from-id" not in body
+        assert "stopped retrying" in frontend.sent[0][1].body
+        assert (
+            nudge_notice("<thread_context>private</thread_context>")
+            == frontend.sent[0][1].body
+        )
 
     def test_the_default_route_hooks_are_inert(self) -> None:
         """A frontend whose chat id is already an address needs neither."""
@@ -4093,7 +4083,7 @@ class RoutingFrontend(StubFrontend):
         self.routes: dict[int, dict] = {}
         self.restored: list[tuple[int, dict]] = []
         self.resumed: list[tuple[int, int]] = []
-        self.nudged: list[tuple[int, str]] = []
+        self.nudged: list[tuple[int, object]] = []
 
     def route_for(self, chat_id: int) -> dict:
         return self.routes.get(chat_id, {})
@@ -4104,8 +4094,8 @@ class RoutingFrontend(StubFrontend):
     async def notify_resumed(self, chat_id: int, count: int) -> None:
         self.resumed.append((chat_id, count))
 
-    async def notify_nudge(self, chat_id: int, text: str) -> None:
-        self.nudged.append((chat_id, text))
+    async def notify_nudge(self, chat_id: int, source: object) -> None:
+        self.nudged.append((chat_id, source))
 
 
 @pytest.fixture
@@ -4446,7 +4436,7 @@ class TestResumingPendingTurns:
 
         assert (replayed, nudged) == (0, 1)
         enqueue.assert_not_called()
-        assert routing_frontend.nudged == [(4, "the one that keeps breaking")]
+        assert routing_frontend.nudged == [(4, None)]
 
     async def test_several_chats_are_resumed_independently(
         self, journaled, routing_frontend
@@ -4906,3 +4896,71 @@ async def test_run_alerts_daemon_failures_and_starts_the_canary(
 
     assert built == [{"cron_only": False}]
     canary.assert_awaited_once()
+
+
+class TestUnmarkedTurns:
+    """A turn no message asked for (a compaction, a slash command, a picker run)
+    starts without consuming a pending message, and keeps that across a restart."""
+
+    async def test_a_manual_compaction_is_unmarked(self, orch: Orchestrator) -> None:
+        seen: list[Turn] = []
+
+        async def capture(chat_id: int, turn: Turn) -> None:
+            seen.append(turn)
+
+        with patch.object(orch, "_process", side_effect=capture):
+            await orch.on_compact(1)
+            await orch._running[1]
+
+        assert [(t.compact, t.unmarked) for t in seen] == [(True, True)]
+
+    async def test_an_unmarked_turn_is_journaled_without_a_source_message(
+        self, orch: Orchestrator, frontend: StubFrontend
+    ) -> None:
+        frontend.route_for = lambda chat_id: {  # type: ignore[method-assign]
+            "channel": "D1",
+            "thread_ts": "1.0",
+            "message_ts": "2.0",
+            "suppress_reply": True,
+        }
+        release = asyncio.Event()
+
+        async def hold(chat_id: int, turn: Turn) -> None:
+            await release.wait()
+
+        with patch.object(orch, "_process", side_effect=hold):
+            await orch.on_message(1, "/simplify", unmarked=True)
+            (entry,) = orch._journal.pending()
+            release.set()
+            await orch._running[1]
+
+        # The newest pending message is somebody else's: neither its reaction
+        # target nor its suppression flag belongs to this run.
+        assert entry.route == {"channel": "D1", "thread_ts": "1.0", "unmarked": True}
+
+    async def test_an_unmarked_turn_starts_without_taking_a_message(
+        self, orch: Orchestrator, frontend: StubFrontend
+    ) -> None:
+        # The base class's default, which a frontend without reactions keeps.
+        with patch.object(orch, "_process_with_account", AsyncMock()):
+            await orch.on_message(1, "/simplify", unmarked=True)
+            await orch._running[1]
+            await orch.on_message(1, "hello")
+            await orch._running[1]
+        assert frontend.start_notifications == [1, 1]
+
+    async def test_an_unmarked_turn_resumes_unmarked(self, journaled) -> None:
+        journaled._journal.record(
+            PendingTurn(
+                chat_id=4,
+                text="/simplify",
+                route={"channel": "D1", "thread_ts": "1.0", "unmarked": True},
+                turn_id="t-1",
+                recorded_at=time.time(),
+            )
+        )
+        with patch.object(journaled, "_enqueue", AsyncMock()) as enqueue:
+            await journaled.resume_pending()
+
+        (_chat, turn), _ = enqueue.await_args
+        assert (turn.text, turn.unmarked) == ("/simplify", True)

@@ -23,6 +23,10 @@ _TEST_HOME = tempfile.mkdtemp(prefix="cotf-test-home-")
 # contains HOME; on macOS the real per-user TMPDIR is the parent of the fake
 # home, so leaving TMPDIR alone would refuse every jail build in the suite.
 _TEST_TMPDIR = tempfile.mkdtemp(prefix="cotf-test-tmp-")
+
+# A daemon and its children can inherit an explicit journal root.
+# HOME alone would still let a test replace live command shims.
+os.environ.pop("COTF_DATA_DIR", None)
 os.environ["HOME"] = _TEST_HOME
 os.environ["TMPDIR"] = _TEST_TMPDIR
 # Windows: Path.home() consults USERPROFILE, not HOME.
