@@ -689,10 +689,18 @@ The section is absent by default, which means no hooks.
 
 | Key | Protocol (version) | Called | When a hook raises | Lifecycle |
 |---|---|---|---|---|
-| `intake` | `IntakeHook` (1) | `claim` on each chat message; `dispatch` before each agent turn; `cancel` on `$stop`; `on_failure` when a queued turn raises | The turn fails (closed) | Restart required |
-| `recovery` | `RecoveryHook` (1) | `owned` and `resume` at startup recovery; `tick` on the idle loop | Logged, that hook skipped (open) | Restart required |
-| `jobs` | `JobsHook` (1) | `wrap(runner, notifier)` once, when the jobs worker starts | Logged, that hook skipped (open) | Restart required |
-| `slack_suggestion` | `SuggestionHook` (1) | `before_record(press)` after the thread is registered, before the press ledger records it | The press is refused (closed) | Restart required |
+| `intake` | `IntakeHook` (2) | `claim` on each chat message; `after_record` right after its journal entry is written; `dispatch` before each agent turn; `prompt_suffix` appended to the prompt of a turn the agent runs; `cancel` on `$stop`; `on_failure` when a queued turn raises | The turn fails (closed) | Restart required |
+| `recovery` | `RecoveryHook` (2) | `owned` and `resume` at startup recovery; `tick` on the idle loop | Logged, that hook skipped (open) | Restart required |
+| `jobs` | `JobsHook` (2) | `wrap(runner, notifier)` once, when the jobs worker starts | Logged, that hook skipped (open) | Restart required |
+| `slack_suggestion` | `SuggestionHook` (2) | `before_record(press)` after the thread is registered, before the press ledger records it | The press is refused (closed) | Restart required |
+| `slack_route` | `SlackRouteHook` (1) | `record` when a message becomes a pending turn; `annotate` when its journal route is built; `restore` when a journaled route is re-registered after a restart (True suppresses the reply); `forget` when the session is dropped | The turn fails (closed) | Restart required |
+| `slack_event` | `SlackEventHook` (1) | `pre_dispatch(event)` at three stages of each Slack message: `received` (before any sender gate), `parsed` (sender and text read, before the allowlist and mention gates), `admitted` (every gate passed). True stops normal ingest | The event fails and is kept for retry (closed) | Restart required |
+
+Every kind also takes `on_start()` and `on_stop()`, sync or async. The chat daemon
+starts intake and recovery hooks right after loading them and stops them at
+shutdown; the Slack frontend does the same for its three kinds, the jobs worker for
+its own. A start that raises stops startup. A stop that raises is logged and the
+other hooks still stop. `on_stop` can run more than once and must be idempotent.
 
 Intake and suggestion hooks fail closed because a skipped hook could let out a reply
 the hook exists to stop. Recovery and jobs hooks fail open so that one broken hook
@@ -700,8 +708,10 @@ cannot stop the daemon.
 
 A callable attribute (usually a class) is called once with an `ExtensionContext`
 carrying the platform and the frontend; anything else is used as it is. Every method
-is optional. A hook that sets `api_version` must match its subsystem's version. A path
-that does not import, or a version mismatch, stops startup. The protocols are in
+is optional. A hook that sets `api_version` must name a version its subsystem still
+accepts: the version in the table, or an older one (each version only adds optional
+methods). A path that does not import, or a version this build does not accept,
+stops startup. The protocols are in
 `src/claude_on_the_fly/extensions.py`.
 
 ## `security`
