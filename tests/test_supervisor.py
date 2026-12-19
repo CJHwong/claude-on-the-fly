@@ -50,6 +50,18 @@ def _write_heartbeat(state_dir: Path, frontend: str, pid: int) -> None:
     (state_dir / f"{frontend}.json").write_text(json.dumps(payload))
 
 
+def _verified_daemon(monkeypatch) -> None:
+    """Stand in for the pid-identity check passing.
+
+    These cases use fake pids (1234, 4242, ...) with `os.kill` mocked, so
+    there is no live cmdline for `_pid_is_daemon` to verify and it now
+    rightly refuses to signal. The refusal itself is pinned in
+    test_review_fixes_b; here the subject is what stop/spawn do *after*
+    identity is established.
+    """
+    monkeypatch.setattr(supervisor, "_pid_is_daemon", lambda _pid: True)
+
+
 # ---------------------------------------------------------------------------
 # frontend registry
 # ---------------------------------------------------------------------------
@@ -183,6 +195,7 @@ class TestStop:
 
     def test_clean_exit_on_sigterm(self, isolated_state, monkeypatch):
         _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=1234)
+        _verified_daemon(monkeypatch)
         (supervisor.STATE_DIR / "telegram.pid").write_text("1234")
 
         # Simulate: process exists, signal kills it instantly.
@@ -208,6 +221,7 @@ class TestStop:
 
     def test_escalates_to_sigkill_on_timeout(self, isolated_state, monkeypatch):
         _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=1234)
+        _verified_daemon(monkeypatch)
         # Always alive — never dies.
         monkeypatch.setattr(supervisor, "_process_exists", lambda p: True)
 
@@ -228,6 +242,7 @@ class TestStop:
         after it's been stopped."""
         _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=1234)
         # Process never dies on its own (drains past grace) → SIGKILL path.
+        _verified_daemon(monkeypatch)
         monkeypatch.setattr(supervisor, "_process_exists", lambda p: True)
         monkeypatch.setattr(os, "kill", lambda pid, sig: None)
         monkeypatch.setattr(supervisor, "KILL_POLL_INTERVAL_S", 0.01)
@@ -504,6 +519,10 @@ class TestReaping:
         )
         real_kill = os.kill
         try:
+            # As `spawn` would have registered it: our own daemon, so the
+            # identity check trusts the handle rather than the cmdline
+            # (this stand-in's cmdline names no daemon entry point).
+            supervisor._spawned[child.pid] = child
             _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=child.pid)
             (supervisor.STATE_DIR / "telegram.pid").write_text(str(child.pid))
 
@@ -679,9 +698,11 @@ class TestRestart:
         assert (supervisor.STATE_DIR / "slack.json").is_file()
 
     def test_a_restart_preflights_exactly_once(self, isolated_state, monkeypatch):
+        _verified_daemon(monkeypatch)
         """The probes write to disk, so a second run is a side effect, not just
         wasted work. restart() validates while the old daemon is still healthy;
         spawn() is told that has already happened."""
+        _verified_daemon(monkeypatch)
         _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=1111)
         calls: list[str] = []
         monkeypatch.setattr(
@@ -724,6 +745,8 @@ class TestRestart:
         assert calls == ["telegram"]
 
     def test_restart_stops_then_spawns(self, isolated_state, monkeypatch):
+        _verified_daemon(monkeypatch)
+        _verified_daemon(monkeypatch)
         _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=1111)
 
         # First _process_exists call (spawn check) is True (still running);
@@ -800,6 +823,7 @@ class TestStopAll:
         assert supervisor.stop_all() == []
 
     def test_stops_each_running(self, isolated_state, monkeypatch):
+        _verified_daemon(monkeypatch)
         _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=11)
         _write_heartbeat(supervisor.STATE_DIR, "slack", pid=22)
         monkeypatch.setattr(supervisor, "_process_exists", lambda p: True)
@@ -851,6 +875,7 @@ class TestStopAll:
         assert {n for n, _ in stopped} == {"telegram", "slack", "cron"}
 
     def test_writes_last_running_file(self, isolated_state, monkeypatch):
+        _verified_daemon(monkeypatch)
         _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=11)
         liveness = {11: True}
         monkeypatch.setattr(
@@ -1274,6 +1299,7 @@ class TestStopSignalFailures:
         """The pid may have exited between the liveness check and the signal, and
         SIGKILL on an already-dead pid is harmless."""
         _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=4242)
+        _verified_daemon(monkeypatch)
         monkeypatch.setattr(supervisor, "_process_exists", lambda _p: True)
         monkeypatch.setattr(supervisor.time, "sleep", lambda _s: None)
         sent: list[int] = []
@@ -1291,6 +1317,7 @@ class TestStopSignalFailures:
         self, isolated_state, monkeypatch, caplog
     ):
         _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=4242)
+        _verified_daemon(monkeypatch)
         monkeypatch.setattr(supervisor, "_process_exists", lambda _p: True)
         monkeypatch.setattr(supervisor.time, "sleep", lambda _s: None)
         monkeypatch.setattr(
@@ -1307,6 +1334,7 @@ class TestStopSignalFailures:
         self, isolated_state, monkeypatch
     ):
         _write_heartbeat(supervisor.STATE_DIR, "telegram", pid=4242)
+        _verified_daemon(monkeypatch)
         monkeypatch.setattr(supervisor.time, "sleep", lambda _s: None)
         killed = {"sigkill": False}
 
@@ -1354,6 +1382,7 @@ class TestSignallingRespectsGroupOwnership:
         (state / "slack.json").write_text(
             json.dumps({"frontend": "slack", "pid": 4321, "process_group": 4321})
         )
+        _verified_daemon(monkeypatch)
         killed: list[tuple] = []
         monkeypatch.setattr(
             supervisor.os, "killpg", lambda pid, sig: killed.append(("group", pid, sig))
@@ -1371,6 +1400,7 @@ class TestSignallingRespectsGroupOwnership:
     ):
         state = isolated_state / "state"
         _write_heartbeat(state, "slack", 4321)  # no process_group key
+        _verified_daemon(monkeypatch)
         killed: list[tuple] = []
         monkeypatch.setattr(
             supervisor.os, "killpg", lambda pid, sig: killed.append(("group", pid, sig))
@@ -1382,6 +1412,15 @@ class TestSignallingRespectsGroupOwnership:
         supervisor._signal_daemon("slack", 4321, signal.SIGTERM)
 
         assert killed == [("single", 4321, signal.SIGTERM)]
+
+    def test_our_own_spawned_daemon_needs_no_cmdline(self, isolated_state):
+        """A pid `spawn` registered is verified by provenance: it cannot
+        have been recycled while we hold the handle, and the spawn-timeout
+        kill may land before the child's cmdline names the module. An
+        unregistered pid with no live cmdline still refuses."""
+        supervisor._spawned[4242] = MagicMock(pid=4242)
+        assert supervisor._pid_is_daemon(4242) is True
+        assert supervisor._pid_is_daemon(2**30) is False
 
 
 class TestSweepingDetachedAgentGroups:

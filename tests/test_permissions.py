@@ -132,10 +132,16 @@ def test_permission_mode_stays_at_startup_value(operator_settings):
     assert permissions.configured().mode == "off"
 
 
-def test_a_broken_block_falls_back_to_off_and_says_so(operator_settings, caplog):
-    """Failing closed here would gate every tool call in a deployment that never
-    asked for it, so a typo has to mean "behave as before"."""
+def test_a_broken_block_falls_back_to_off_and_says_so(
+    operator_settings, caplog, monkeypatch
+):
+    """A typo used to mean "behave as before" -- approvals silently OFF while
+    the file still said ask. Strict config (the default) now refuses to
+    load; only `security.strict_config: warn` keeps the old fallback."""
     operator_settings.write_text("permissions:\n  mode: ask\n  claude_mode: nonsense\n")
+    with pytest.raises(settings.SettingsError, match="refusing to degrade"):
+        permissions.configured()
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")
     with caplog.at_level("ERROR", logger="claude_on_the_fly.permissions"):
         assert not permissions.configured().enabled
     assert "are OFF and tool calls are not gated" in caplog.text
@@ -237,7 +243,7 @@ def test_a_write_inside_the_workspace_is_scoped_to_its_relative_path(tmp_path):
     target.parent.mkdir(parents=True)
     target.touch()
     subject = permissions.subject_for(_call("Write", file_path=str(target)), tmp_path)
-    assert subject == "write:src/app.py"
+    assert subject.startswith("write:src/app.py#")
 
 
 def test_each_escape_from_the_workspace_is_its_own_subject(tmp_path):
@@ -250,7 +256,9 @@ def test_each_escape_from_the_workspace_is_its_own_subject(tmp_path):
 
 
 def test_a_write_with_no_path_still_produces_a_subject(tmp_path):
-    assert permissions.subject_for(_call("Write"), tmp_path) == "write:<no path>"
+    assert permissions.subject_for(_call("Write"), tmp_path).startswith(
+        "write:<no path>#"
+    )
 
 
 def test_a_patch_is_scoped_to_its_own_body(tmp_path):
@@ -267,16 +275,18 @@ def test_a_patch_is_scoped_to_its_own_body(tmp_path):
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
-        ("https://api.github.com/repos", "fetch:api.github.com"),
-        ("not a url", "fetch:<no host>"),
+        ("https://api.github.com/repos", "fetch:api.github.com#"),
+        ("not a url", "fetch:<no host>#"),
     ],
 )
-def test_a_fetch_is_scoped_to_its_host(url, expected):
-    assert permissions.subject_for(_call("WebFetch", url=url), WS) == expected
+def test_a_fetch_subject_names_its_host_and_binds_the_url(url, expected):
+    assert permissions.subject_for(_call("WebFetch", url=url), WS).startswith(expected)
 
 
-def test_an_unrecognised_tool_gets_one_subject_per_tool():
-    assert permissions.subject_for(_call("SomeNewTool", x=1), WS) == "tool:SomeNewTool"
+def test_an_unrecognised_tool_subject_names_the_tool_and_binds_its_input():
+    assert permissions.subject_for(_call("SomeNewTool", x=1), WS).startswith(
+        "tool:SomeNewTool#"
+    )
 
 
 # --- the operator-facing detail ---
@@ -366,7 +376,7 @@ def test_detail_announces_the_cap_rather_than_truncating_silently():
     shown."""
     call = _call("Bash", command="echo " + "A" * 5000)
     detail = permissions.detail_for(call, asked_by="cotf")
-    assert "chars total]" in detail
+    assert "chars total," in detail and "sha256:" in detail
     assert len(detail) < 600
 
 
@@ -473,6 +483,14 @@ def _service(gate=None, **kwargs) -> permissions.PermissionService:
     )
 
 
+def _auth(service: permissions.PermissionService) -> dict[str, str]:
+    """The session-token header the shim sends; the URL carries no token."""
+    from claude_on_the_fly import cotf_approve
+
+    env = service.agent_env()
+    return {cotf_approve.TOKEN_HEADER: env[cotf_approve.TOKEN_ENV]}
+
+
 async def test_a_cotf_sourced_read_is_allowed_without_asking_anyone():
     """codex has no filter of its own, so without this a turn of `ls` and
     `git status` would cost the operator a tap each."""
@@ -538,6 +556,7 @@ async def test_the_service_answers_over_loopback():
             aiohttp.ClientSession() as session,
             session.post(
                 service.base_url + permissions.DECIDE_PATH,
+                headers=_auth(service),
                 json={
                     "source": "claude",
                     "tool_name": "Bash",
@@ -572,7 +591,7 @@ async def test_a_malformed_request_is_rejected_not_allowed(body, expected_status
             session.post(
                 service.base_url + permissions.DECIDE_PATH,
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **_auth(service)},
             ) as response,
         ):
             assert response.status == expected_status
@@ -591,7 +610,9 @@ async def test_a_request_with_no_tool_name_is_denied():
         async with (
             aiohttp.ClientSession() as session,
             session.post(
-                service.base_url + permissions.DECIDE_PATH, json={"input": {}}
+                service.base_url + permissions.DECIDE_PATH,
+                json={"input": {}},
+                headers=_auth(service),
             ) as response,
         ):
             assert (await response.json())["behavior"] == "deny"
@@ -616,6 +637,7 @@ async def test_a_missing_source_is_treated_as_cotf_not_as_claude():
             session.post(
                 service.base_url + permissions.DECIDE_PATH,
                 json={"tool_name": "Bash", "input": {"command": "ls"}},
+                headers=_auth(service),
             ) as response,
         ):
             assert (await response.json())["behavior"] == "allow"
@@ -770,6 +792,48 @@ def test_the_guard_stays_quiet_when_there_is_nothing_wrong(
             permissions.warn_if_ungated(tool_calls, requests_seen, backend="x") is False
         )
     assert caplog.text == ""
+
+
+@pytest.mark.parametrize(
+    ("tool_counts", "claude_mode", "expected"),
+    [
+        # Read-only tools and read-only shell commands never reach claude's gate,
+        # so a turn made of them proves nothing about the wiring (maoao, 2026-12-17:
+        # an `echo` turn logged UNSUPERVISED while the gate worked).
+        ({"Read": 4, "Grep": 2, "Bash": 1}, "default", 0),
+        ({"Edit": 1, "Write": 2, "Read": 3}, "default", 3),
+        ({"MultiEdit": 1, "NotebookEdit": 1}, "manual", 2),
+        # acceptEdits lets claude apply edits without asking.
+        ({"Edit": 1, "Write": 1}, "acceptEdits", 0),
+        ({"Edit": 1, "mcp__github__create_issue": 1}, "acceptEdits", 1),
+        # auto hands the decision to claude's own classifier.
+        ({"Edit": 5}, "auto", 0),
+        # Third-party MCP tools prompt unless allowed; cotf's own never run as tools.
+        ({"mcp__github__create_issue": 2, "mcp__cotf__approve": 1}, "default", 2),
+        # claude ships a list of documentation domains WebFetch reads unasked.
+        ({"WebFetch": 1}, "default", 0),
+    ],
+)
+def test_claude_counts_only_calls_it_always_asks_about(
+    tool_counts, claude_mode, expected
+):
+    assert (
+        permissions.gated_tool_calls(
+            tool_counts, backend="claude", claude_mode=claude_mode
+        )
+        == expected
+    )
+
+
+def test_codex_counts_every_call_because_its_hook_sees_every_call():
+    """codex sends every PreToolUse through cotf, reads included, so any call that
+    reached no gate is a broken gate."""
+    assert (
+        permissions.gated_tool_calls(
+            {"Bash": 2, "Read": 1}, backend="codex", claude_mode="default"
+        )
+        == 3
+    )
 
 
 async def test_the_service_counts_every_decision_it_is_asked_for():
@@ -1076,7 +1140,7 @@ def test_the_body_is_capped_like_every_other_agent_authored_string():
     )
     dialog = permissions.parse_dialog(huge)
     assert dialog is not None
-    assert "chars total]" in dialog.body
+    assert "chars total," in dialog.body and "sha256:" in dialog.body
 
 
 # --- the pty relay ---
@@ -1370,7 +1434,9 @@ async def test_notify_returns_at_once_and_relays_in_the_background():
         async with (
             aiohttp.ClientSession() as session,
             session.post(
-                service.base_url + permissions.NOTIFY_PATH, json={}
+                service.base_url + permissions.NOTIFY_PATH,
+                json={},
+                headers=_auth(service),
             ) as response,
         ):
             assert response.status == 202
@@ -1393,7 +1459,7 @@ async def test_a_malformed_notify_is_rejected(body):
             session.post(
                 service.base_url + permissions.NOTIFY_PATH,
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **_auth(service)},
             ) as response,
         ):
             assert response.status == 400
@@ -1454,7 +1520,11 @@ async def test_a_relay_task_is_held_until_it_finishes(monkeypatch):
 
         async with (
             aiohttp.ClientSession() as http,
-            http.post(service.base_url + permissions.NOTIFY_PATH, json={}),
+            http.post(
+                service.base_url + permissions.NOTIFY_PATH,
+                json={},
+                headers=_auth(service),
+            ),
         ):
             pass
         await asyncio.wait_for(started.wait(), timeout=2)

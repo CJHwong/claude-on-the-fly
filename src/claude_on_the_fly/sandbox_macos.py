@@ -19,8 +19,10 @@ not the sandbox contract, and a mount namespace has no equivalent limit.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+from collections.abc import Iterable
 from pathlib import Path
 
 from claude_on_the_fly import sandbox_routes, settings
@@ -87,15 +89,52 @@ _CODEX_LINK_SLOTS = 8
 # write grant. One slot each, so this never overflows.
 _PROTECT_SLOTS = 2
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+_FS_MODES = ("", "allow-reads", "deny-most")
+
+
+def fs_mode() -> str:
+    """Resolved `sandbox.fs`, refusing a typo instead of widening reads.
+
+    `fs: deny-mots` used to fall through to the read-permissive base: the
+    operator believed $HOME was opaque and it was readable. An unrecognised
+    value raises, like `sandbox.mode`.
+    """
+    value = settings.get("COTF_SANDBOX_FS").strip().lower()
+    if value not in _FS_MODES:
+        from claude_on_the_fly.sandbox import SandboxModeError
+
+        raise SandboxModeError(
+            f"sandbox.fs={value!r} is not one of 'deny-most' or "
+            "'allow-reads'. Fix the value in "
+            f"{settings.operator_settings()}, or drop the key to keep the "
+            "allow-reads base deliberately."
+        )
+    return value
+
+
+def broker_only_loopback() -> bool:
+    """`sandbox.broker_only_loopback`; a typo narrows rather than opens."""
+    raw = settings.lookup("COTF_SANDBOX_BROKER_ONLY_LOOPBACK")
+    if raw is None or not raw.strip():
+        return False
+    value = raw.strip().lower()
+    if value in _TRUTHY:
+        return True
+    if value in _FALSY:
+        return False
+    logger.error(
+        "sandbox: COTF_SANDBOX_BROKER_ONLY_LOOPBACK=%r is not a boolean; "
+        "narrowing loopback to broker ports anyway. Set it to true or false.",
+        raw,
+    )
+    return True
 
 
 def _fs_base_profile() -> Path:
     """Filesystem base that jail.sb imports. `sandbox.fs: deny-most` selects
-    fs-deny-most.sb; anything else keeps fs-allow-reads.sb (the default)."""
-    if (
-        sandbox_routes.profile()
-        or settings.get("COTF_SANDBOX_FS").lower() == "deny-most"
-    ):
+    fs-deny-most.sb; `allow-reads`/unset keeps fs-allow-reads.sb."""
+    if sandbox_routes.profile() or fs_mode() == "deny-most":
         return _DENY_MOST_PROFILE
     return _BASE_PROFILE
 
@@ -114,10 +153,7 @@ def _loopback_specs(ports: list[str]) -> tuple[str, str, str, str, str]:
     user-specified ports. Preserve the existing warning for internal services.
     """
     profile = sandbox_routes.profile()
-    if (
-        not profile
-        and settings.get("COTF_SANDBOX_BROKER_ONLY_LOOPBACK").lower() not in _TRUTHY
-    ):
+    if not profile and not broker_only_loopback():
         return (_DEFAULT_LOOPBACK,) * _LOOPBACK_SLOTS  # ty: ignore[invalid-return-type]
     extra = settings.get("COTF_SANDBOX_MACOS_LOOPBACK_PORTS")
     if extra:
@@ -368,6 +404,52 @@ def jail_argv(
     return [sandbox_exec, "-f", str(profile), *params, *argv]
 
 
+def taint_exec_deny_rules(paths: Iterable[Path | str]) -> str:
+    """Seatbelt rules denying process-exec on tainted paths.
+
+    Appended after the imported jail profile by the caller, where SBPL
+    last-match-wins makes the deny override the bases' blanket
+    `(allow process-exec)`. This is the macOS counterpart of the Linux
+    noexec remount: reading (and, where granted, writing) tainted
+    content keeps working, execve of it is refused. Copying tainted
+    bytes to an untainted path is outside what a path rule can see on
+    either platform; the broker's digest check catches that layer.
+
+    A directory (or a path that does not exist yet, so content created
+    there later is covered too) gets a `subpath` deny; an existing
+    regular file gets `literal`, so a tainted file does not also deny
+    executing its siblings by prefix. Paths are resolved by the taint
+    registry at mark time, which matters because seatbelt matches the
+    path the kernel resolves.
+
+    Escaping is `json.dumps`, the same spelling the account and panes
+    rules use: it quotes the string and escapes quotes and backslashes.
+    A path containing a control character is refused with ValueError
+    instead of emitted: JSON's \\uXXXX spelling is not SBPL, and a rule
+    sandbox-exec rejects -- or worse, parses as something else -- must
+    fail the spawn loudly rather than drop the deny. The caller turns
+    that into a jail refusal.
+
+    NOT live-tested: there is no Mac in the development environment.
+    scripts/verify-macos.sh exercises these rules under sandbox-exec
+    on the operator's machine.
+    """
+    rules: list[str] = []
+    for path in paths:
+        text = str(path)
+        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in text):
+            raise ValueError(
+                f"tainted path {text!r} contains a control character and "
+                "cannot be expressed in a seatbelt profile"
+            )
+        target = Path(path)
+        kind = "literal" if target.is_file() and not target.is_symlink() else "subpath"
+        rules.append(
+            f"(deny process-exec ({kind} {json.dumps(text, ensure_ascii=False)}))"
+        )
+    return "\n".join(rules)
+
+
 def home_ancestors(project: str, home: str) -> list[str]:
     """The directories from `home` down to the parent of `project`, both resolved.
 
@@ -385,10 +467,29 @@ def home_ancestors(project: str, home: str) -> list[str]:
 
 
 def realpaths(workspace: Path, data_dir: Path) -> dict[str, str]:
-    """The four resolved directory parameters every profile is written against."""
+    """The four resolved directory parameters every profile is written against.
+
+    An explicit TMPDIR that is `/`, $HOME, or an ancestor of $HOME is
+    refused: the profiles grant writes to _TMPDIR wholesale, so such a value
+    turns the scratch grant into a home grant. The default /tmp
+    (/private/tmp) is not an ancestor of a real home and stays allowed.
+    """
+    home = Path(os.path.realpath(Path.home()))
+    raw_tmpdir = os.environ.get("TMPDIR")
+    tmpdir = Path(os.path.realpath(raw_tmpdir or "/tmp"))
+    if raw_tmpdir and (
+        tmpdir == Path("/") or tmpdir == home or home.is_relative_to(tmpdir)
+    ):
+        from claude_on_the_fly.sandbox import SandboxModeError
+
+        raise SandboxModeError(
+            f"TMPDIR={raw_tmpdir!r} resolves to {tmpdir}, which is / or "
+            f"contains the home directory {home}; the jail grants writes to "
+            "TMPDIR wholesale. Point TMPDIR at a dedicated temp directory."
+        )
     return {
-        "home": os.path.realpath(Path.home()),
+        "home": str(home),
         "data_dir": os.path.realpath(data_dir),
         "project": os.path.realpath(workspace),
-        "tmpdir": os.path.realpath(os.environ.get("TMPDIR", "/tmp")),
+        "tmpdir": str(tmpdir),
     }

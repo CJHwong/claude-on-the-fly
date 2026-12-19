@@ -99,6 +99,12 @@ def profiles() -> dict[str, Profile]:
         for tool, gate in rules.get("tools", {}).items():
             if (
                 not isinstance(tool, str)
+                # A tool name is matched against shim names and written
+                # into diagnostics; a name carrying a path separator,
+                # whitespace or a dot component is not a tool name and
+                # must not reach either place.
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tool)
+                or ".." in tool
                 or not isinstance(gate, dict)
                 or gate.keys() - {"allow", "allow_read_only", "exact"}
             ):

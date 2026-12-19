@@ -53,7 +53,7 @@ dashboard's cron tab shows the highlighted entry's command and prompt, with a
 
 For entries a real deployment runs, see [Cron recipes](cron-recipes.md).
 
-Set top-level `workspace_retention_days: 30` to enable the built-in daily workspace sweep. The cron engine inserts the job automatically. Zero disables it.
+The built-in daily workspace sweep runs by default, removing workspace output older than 30 days (memory, inbox/outbox, personas and git trees are protected). The cron engine inserts the job automatically. Set top-level `workspace_retention_days: N` to change the age; zero disables it.
 
 ## Entry types
 
@@ -212,12 +212,14 @@ waits for the entry to fire.
 
 ## Concurrency
 
-Two independent numbers:
+Three stacked caps, smallest wins:
 
 - `max_concurrent` on an entry — how much of *that entry's* work may be
   outstanding at once. Default 1.
-- `jobs.concurrency` on the worker — how many agents *this machine* runs at once.
+- `jobs.concurrency` on the worker — how many agents the worker runs at once.
   Default 1.
+- `limits.max_concurrent_turns` — the cross-process pool chat daemons and the
+  worker share on one data dir. Default 4 (bundled); excess turns queue.
 
 ## Coming from `schedule.yaml`
 

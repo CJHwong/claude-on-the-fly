@@ -5,15 +5,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from claude_on_the_fly import settings
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from claude_on_the_fly.agent import Response
@@ -90,6 +95,76 @@ def _options(argv: tuple[str, ...]) -> dict[str, str]:
     return options
 
 
+def _reproduce(script: bytes, args: tuple[str, ...]) -> str:
+    """Re-run the pinned formatter bytes, in the parse sandbox when possible.
+
+    The digest pin already proves these are the approved bytes; the sandbox
+    is defense in depth so a formatter that is not as pure as claimed cannot
+    read the host or reach the network during reproduction. Sync wrapper:
+    compose() is synchronous (and may be called from a thread with a running
+    loop), so the async sandbox runs in its own thread.
+
+    When no sandbox mechanism exists on this host, fall back to the previous
+    host shape -- empty env, cwd=/, `python -I -S` -- with a warning, rather
+    than withholding every verified reply on such a host. The pin, empty env
+    and isolated interpreter still bound that path; the warning names the
+    missing layer.
+    """
+    from claude_on_the_fly.parse_sandbox import (
+        ParseSandboxUnavailable,
+        run_parse_sandbox,
+    )
+
+    argv = [sys.executable, "-I", "-S", "-", *args]
+    outcome: dict[str, object] = {}
+
+    def run_in_thread() -> None:
+        async def run() -> str:
+            with tempfile.TemporaryDirectory(prefix="cotf-formatter-") as scratch:
+                result = await run_parse_sandbox(
+                    argv,
+                    output_dir=Path(scratch) / "out",
+                    timeout=5,
+                    max_output_bytes=65536,
+                    stdin_bytes=script,
+                )
+            if result.timed_out or result.returncode != 0:
+                raise DeliveryError("formatter reproduction failed")
+            return result.stdout.decode()
+
+        try:
+            outcome["value"] = asyncio.run(run())
+        except BaseException as exc:  # re-raised in the caller thread
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run_in_thread, daemon=True)
+    thread.start()
+    thread.join(timeout=15)
+    if thread.is_alive():
+        raise DeliveryError("formatter reproduction timed out")
+    error = outcome.get("error")
+    if error is None:
+        return str(outcome["value"])
+    if not isinstance(error, ParseSandboxUnavailable):
+        cause = error if isinstance(error, BaseException) else None
+        raise DeliveryError("formatter reproduction failed") from cause
+    logger.warning(
+        "verified_reply: parse sandbox unavailable (%s); reproducing the "
+        "pinned formatter on the host with an empty environment",
+        error,
+    )
+    result = subprocess.run(
+        argv,
+        input=script,
+        capture_output=True,
+        env={},
+        cwd="/",
+        timeout=5,
+        check=True,
+    )
+    return result.stdout.decode()
+
+
 def _verified_block(call: Execution, pin: FormatterPin) -> tuple[str, str]:
     argv = call.argv
     if argv[:3] != ("uv", "run", "--script") or argv[3:4] != (str(pin.path),):
@@ -136,16 +211,7 @@ def _verified_block(call: Execution, pin: FormatterPin) -> tuple[str, str]:
             if "--delivery-marker" in options
             else (*argv[4:], "--delivery-marker")
         )
-        result = subprocess.run(
-            [sys.executable, "-I", "-S", "-", *args],
-            input=script,
-            capture_output=True,
-            env={},
-            cwd="/",
-            timeout=5,
-            check=True,
-        )
-        expected = result.stdout.decode()
+        expected = _reproduce(script, args)
     except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
         raise DeliveryError("formatter reproduction failed") from exc
     block, separator, marker = expected.rstrip("\n").rpartition("\n\n")

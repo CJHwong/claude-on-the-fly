@@ -390,6 +390,93 @@ def check_telegram(env: Mapping[str, str]) -> list[CheckResult]:
     return results
 
 
+def _slack_id_shape_ok(sid: str) -> bool:
+    """Whether `sid` looks like a Slack sender id (`U...`/`W...`/`B...`).
+
+    Real ids are an uppercase prefix letter followed by uppercase
+    alphanumerics. Anything else -- a display name, an email, a channel
+    id, a lowercase or punctuated typo -- will simply never match a
+    sender, which is exactly the silent failure a warning exists for.
+    """
+    return (
+        len(sid) >= 2
+        and sid[0] in "UWB"
+        and all(
+            char.isascii() and (char.isupper() or char.isdigit()) for char in sid[1:]
+        )
+    )
+
+
+def _check_slack_id_shapes(env: Mapping[str, str]) -> list[CheckResult]:
+    """Warn on sender-list entries that cannot be Slack sender ids.
+
+    Advisory (`warn`, never blocking): the daemon runs, the entry just
+    never matches anybody, and the operator who typed a name instead of
+    an id learns that at startup instead of from silence. Approvers get
+    the same check plus one of their own: a `B...` bot id there is
+    refused by the frontend (approving is a human act), so naming one is
+    a configuration that cannot do what its author believes.
+    """
+    results: list[CheckResult] = []
+    for name in (
+        "SLACK_ALLOWED_SENDER_IDS",
+        "SLACK_BLOCKED_SENDER_IDS",
+        "SLACK_SILENT_SENDER_IDS",
+    ):
+        malformed = sorted(
+            sid
+            for sid in resolve_slack_ids(env, name)
+            if sid != "*" and not _slack_id_shape_ok(sid)
+        )
+        if malformed:
+            results.append(
+                CheckResult(
+                    name=name,
+                    status="warn",
+                    detail=(
+                        f"{', '.join(malformed)} do(es) not look like Slack "
+                        "sender ids (U.../W... for people, B... for bots) "
+                        "and will never match a sender"
+                    ),
+                    fix_hint="Use the member/bot id from Slack, not a name",
+                )
+            )
+    approvers = resolve_slack_ids(env, "SLACK_APPROVERS")
+    bot_approvers = sorted(sid for sid in approvers if sid.startswith("B"))
+    if bot_approvers:
+        results.append(
+            CheckResult(
+                name="SLACK_APPROVERS",
+                status="warn",
+                detail=(
+                    f"{', '.join(bot_approvers)} is/are bot id(s); approvers "
+                    "must be people, and a list naming a bot approves "
+                    "nobody"
+                ),
+                fix_hint="Name the operator's U... id in slack.approvers",
+            )
+        )
+    malformed_approvers = sorted(
+        sid
+        for sid in approvers
+        if sid != "*" and not sid.startswith("B") and not _slack_id_shape_ok(sid)
+    )
+    if malformed_approvers:
+        results.append(
+            CheckResult(
+                name="SLACK_APPROVERS",
+                status="warn",
+                detail=(
+                    f"{', '.join(malformed_approvers)} do(es) not look like "
+                    "Slack user ids (U.../W...) and will never match an "
+                    "approver"
+                ),
+                fix_hint="Use the member id from Slack, not a name",
+            )
+        )
+    return results
+
+
 def check_slack(env: Mapping[str, str]) -> list[CheckResult]:
     results: list[CheckResult] = []
 
@@ -406,6 +493,7 @@ def check_slack(env: Mapping[str, str]) -> list[CheckResult]:
     results.append(app_check)
 
     results.append(_check_slack_bearer(env))
+    results.extend(_check_slack_id_shapes(env))
 
     command = env.get("SLACK_SLASH_COMMAND", "")
     if command:
@@ -788,7 +876,7 @@ def _slack_job_producer_note(env: Mapping[str, str]) -> CheckResult:
 # Backend (CLI selection) env checks
 # ---------------------------------------------------------------------------
 
-_VALID_BACKENDS = ("claude", "codex")
+_VALID_BACKENDS = ("claude", "codex", "stub")
 # One list for both backends. They reach pty by different routes -- claude wraps
 # itself in claude-pty, while codex's own backend hosts the interactive binary
 # (see `docs/agent/panes.md`) -- but an operator picks from the same three names
@@ -817,13 +905,14 @@ def check_backend(env: Mapping[str, str]) -> list[CheckResult]:
 
     mode_var = f"{backend.upper()}_MODE"
     mode = env.get(mode_var, "native").lower()
-    if mode not in _VALID_MODES:
+    valid_modes = ("native",) if backend == "stub" else _VALID_MODES
+    if mode not in valid_modes:
         results.append(
             CheckResult(
                 name=mode_var,
                 status="invalid",
-                detail=f"{mode!r} (supported: {', '.join(_VALID_MODES)})",
-                fix_hint=f"Set {mode_var}={' or '.join(_VALID_MODES)}",
+                detail=f"{mode!r} (supported: {', '.join(valid_modes)})",
+                fix_hint=f"Set {mode_var}={' or '.join(valid_modes)}",
             )
         )
         return results
@@ -1355,6 +1444,1030 @@ def _has_pty_postcompact_hook(config: dict) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Security posture
+# ---------------------------------------------------------------------------
+
+# The spellings that mean "off" once a YAML boolean has been flattened into the
+# env mapping doctor reads (`off: false` arrives as "0"). The runtime readers
+# accept the boolean forms for the same reason; see `sandbox.egress_mode`.
+_POSTURE_OFF = frozenset({"", "0", "false", "no", "off"})
+_POSTURE_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def _posture_value(env: Mapping[str, str], name: str, default: str) -> str:
+    return env.get(name, default).strip().lower()
+
+
+def _posture_document() -> tuple[dict, dict, str | None]:
+    """(operator sections, bundled sections, error) for posture rows that
+    have no env spelling (egress allowlist, per-route modes, claude_mode).
+
+    Guarded: doctor must render a broken config as a red row, never crash
+    on the very file it exists to diagnose (J11).
+    """
+    from claude_on_the_fly import settings
+
+    operator_doc: dict = {}
+    bundled_doc: dict = {}
+    error: str | None = None
+    for name in ("sandbox", "egress", "permissions", "slack", "security"):
+        try:
+            operator_doc[name] = settings.operator(name)
+        except Exception as exc:  # doctor renders, never crashes (J11)
+            error = f"{type(exc).__name__}: {exc}"
+            operator_doc[name] = {}
+        try:
+            bundled_doc[name] = settings.bundled(name)
+        except Exception as exc:
+            error = error or f"{type(exc).__name__}: {exc}"
+            bundled_doc[name] = {}
+    return operator_doc, bundled_doc, error
+
+
+def _mode_rank(mode: str) -> int:
+    return {"off": 0, "env": 1, "jail": 2}.get(mode, -1)
+
+
+def _route_modes(document: dict) -> list[tuple[str, str]]:
+    """Every per-route sandbox mode override, as (where, mode) (J2).
+
+    The global `sandbox.mode` row alone hid the weakest route: a jailed
+    deployment with one channel or cron job routed `off` is off for that
+    route, and doctor must say so by name.
+    """
+    routes: list[tuple[str, str]] = []
+    sandbox = document.get("sandbox") or {}
+    if not isinstance(sandbox, dict):
+        return routes
+    for block_name, tables in (
+        ("chat", ("slack", "telegram")),
+        ("scheduler", ("jobs",)),
+    ):
+        block = sandbox.get(block_name)
+        if not isinstance(block, dict):
+            continue
+        if block.get("mode") is not None:
+            raw = block["mode"]
+            routes.append(
+                (
+                    f"sandbox.{block_name}.mode",
+                    "off" if raw is False else str(raw).lower(),
+                )
+            )
+        for table in tables:
+            entries = block.get(table)
+            if not isinstance(entries, dict):
+                continue
+            for ident, value in entries.items():
+                mode = value.get("mode") if isinstance(value, dict) else value
+                if mode is not None:
+                    routes.append(
+                        (
+                            f"sandbox.{block_name}.{table}.{ident}",
+                            "off" if mode is False else str(mode).lower(),
+                        )
+                    )
+    return routes
+
+
+def check_posture(
+    env: Mapping[str, str], permissions_mode: str | None = None
+) -> list[CheckResult]:
+    """The deployment's security posture, as one doctor group.
+
+    Every other group answers "will it start"; this one answers "how exposed
+    is it while it runs". The defaults are the exposed ones -- sandbox off,
+    approvals off, session stores shared -- and each is a deliberate, working
+    configuration, so nothing here blocks a daemon: `check_all` is the doctor
+    view's alone, and preflight never calls this. The statuses are the
+    doctor's colours: `invalid` renders red for a boundary that is simply
+    absent, `warn` yellow for one that is partial, `ok` green for the
+    contained setting. An operator who chose the red row on purpose still
+    gets told, in one place, that they chose it -- the failure this exists to
+    prevent is running unsandboxed by default and never seeing it stated.
+
+    `permissions_mode` is a parameter because `permissions.mode` has no env
+    spelling in `settings.FIELDS`, so it never reaches the mapping the other
+    checkers consume; None reads it the way `permissions.configured` does.
+    Approvers are read from `slack.approvers` / SLACK_APPROVERS when set
+    (the explicit list runtime re-checks clicks against), falling back to
+    the named allowed senders; a `*` trigger allowlist with no approvers
+    means nobody can approve, and doctor says so.
+    """
+    from claude_on_the_fly import settings
+
+    results: list[CheckResult] = []
+
+    sandbox_mode = _posture_value(env, "COTF_SANDBOX", "off")
+    if sandbox_mode in _POSTURE_OFF:
+        sandbox_mode = "off"
+    if sandbox_mode == "jail":
+        results.append(
+            CheckResult(
+                name="sandbox.mode",
+                status="ok",
+                detail="jail — curated env, filesystem and egress boundaries",
+            )
+        )
+    elif sandbox_mode == "env":
+        results.append(
+            CheckResult(
+                name="sandbox.mode",
+                status="warn",
+                detail=(
+                    "env — secrets are withheld from the agent's environment, "
+                    "but there is no filesystem or network boundary"
+                ),
+                fix_hint=f"set `sandbox.mode: jail` — {fix_hint('COTF_SANDBOX')}",
+            )
+        )
+    elif sandbox_mode == "off":
+        results.append(
+            CheckResult(
+                name="sandbox.mode",
+                status="invalid",
+                detail=(
+                    "off — the agent inherits the daemon's full environment "
+                    "(API keys, platform tokens) and the host filesystem"
+                ),
+                fix_hint=(
+                    "set `sandbox.mode: jail` (or `env` as a first step) — "
+                    f"{fix_hint('COTF_SANDBOX')}"
+                ),
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                name="sandbox.mode",
+                status="invalid",
+                detail=f"{sandbox_mode!r} is not off, env or jail; the daemon refuses to start",
+                fix_hint=f"fix the value — {fix_hint('COTF_SANDBOX')}",
+            )
+        )
+    jailed = sandbox_mode == "jail"
+
+    # Root-in-jail and the broker-only-loopback posture, judged by the
+    # sandbox module that owns the facts (doctor only renders). The env
+    # mapping's mode/value are passed in: doctor may be modelling a
+    # daemon child's env, not this process's live settings. An absent
+    # broker-only key reads as on -- the bundled template ships it true
+    # and merges under the operator file -- so only an explicit false
+    # (or a typo, which the runtime also reads strict/on) is judged.
+    from claude_on_the_fly import sandbox as _sandbox
+
+    root_error = _sandbox.root_jail_error(sandbox_mode)
+    if root_error is not None:
+        results.append(
+            CheckResult(
+                name="sandbox.root_jail",
+                status="invalid",
+                detail=root_error,
+                fix_hint="run the daemon as the operator's own user, not root",
+            )
+        )
+    broker_only_raw = _posture_value(env, "COTF_SANDBOX_BROKER_ONLY_LOOPBACK", "")
+    broker_only = broker_only_raw not in ("0", "false", "no", "off")
+    for warning in _sandbox.doctor_warnings(sandbox_mode, broker_only=broker_only):
+        results.append(
+            CheckResult(
+                name="sandbox.broker_only_loopback",
+                status="warn",
+                detail=warning,
+                fix_hint=(
+                    "set `sandbox.broker_only_loopback: true` — "
+                    f"{fix_hint('COTF_SANDBOX_BROKER_ONLY_LOOPBACK')}"
+                ),
+            )
+        )
+
+    if permissions_mode is None:
+        raw_mode = settings.startup_value("permissions.mode", "off")
+        permissions_mode = "off" if raw_mode is False else str(raw_mode)
+    permissions_mode = permissions_mode.strip().lower()
+    if permissions_mode in _POSTURE_OFF:
+        permissions_mode = "off"
+    if permissions_mode == "ask":
+        results.append(
+            CheckResult(
+                name="permissions.mode",
+                status="ok",
+                detail="ask — gated tool calls wait for an operator decision",
+            )
+        )
+    elif permissions_mode == "off":
+        results.append(
+            CheckResult(
+                name="permissions.mode",
+                status="invalid",
+                detail="off — no tool call is gated; the agent acts unasked",
+                fix_hint=(
+                    "set `permissions.mode: ask` in "
+                    f"{settings.operator_settings()} (restart to apply)"
+                ),
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                name="permissions.mode",
+                status="invalid",
+                detail=f"{permissions_mode!r} is not off or ask; approvals fall back to off",
+                fix_hint=(
+                    "set `permissions.mode: ask` in "
+                    f"{settings.operator_settings()} (restart to apply)"
+                ),
+            )
+        )
+
+    egress = _posture_value(env, "COTF_SANDBOX_EGRESS", "gated")
+    if egress in _POSTURE_OFF:
+        egress = "off"
+    elif egress in _POSTURE_TRUTHY:
+        egress = "gated"
+    if not jailed:
+        results.append(
+            CheckResult(
+                name="sandbox.egress",
+                status="warn",
+                detail=(
+                    f"{egress}, but inert without sandbox.mode: jail — "
+                    "outbound traffic is not proxied at all"
+                ),
+                fix_hint=f"set `sandbox.mode: jail` — {fix_hint('COTF_SANDBOX')}",
+            )
+        )
+    elif egress == "gated":
+        results.append(
+            CheckResult(
+                name="sandbox.egress",
+                status="ok",
+                detail="gated — unknown hosts pause for approval",
+            )
+        )
+    elif egress == "open":
+        results.append(
+            CheckResult(
+                name="sandbox.egress",
+                status="warn",
+                detail=(
+                    "open — any public host is tunnelled without asking; "
+                    "private and metadata addresses are still refused"
+                ),
+                fix_hint=(
+                    f"set `sandbox.egress: gated` — {fix_hint('COTF_SANDBOX_EGRESS')}"
+                ),
+            )
+        )
+    elif egress == "off":
+        results.append(
+            CheckResult(
+                name="sandbox.egress",
+                status="ok",
+                detail="off — no internet; only brokered services are reachable",
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                name="sandbox.egress",
+                status="invalid",
+                detail=f"{egress!r} is not gated, open or off; the daemon refuses to start",
+                fix_hint=f"fix the value — {fix_hint('COTF_SANDBOX_EGRESS')}",
+            )
+        )
+
+    # Absent reads as ON (J18): the runtime's strict default scopes
+    # sessions unless explicitly disabled, so doctor must not report the
+    # shipped posture as off. A typo also reads strict/on at runtime.
+    scoped_raw = _posture_value(env, "COTF_SANDBOX_SCOPE_SESSIONS", "")
+    scoped = scoped_raw not in ("0", "false", "no", "off")
+    if scoped_raw and scoped_raw not in _POSTURE_TRUTHY and scoped:
+        results.append(
+            CheckResult(
+                name="sandbox.scope_sessions",
+                status="invalid",
+                detail=(
+                    f"{scoped_raw!r} is not a boolean; the runtime takes "
+                    "the strict reading (on)"
+                ),
+                fix_hint=f"set `sandbox.scope_sessions: true` — {fix_hint('COTF_SANDBOX_SCOPE_SESSIONS')}",
+            )
+        )
+    elif scoped and jailed:
+        results.append(
+            CheckResult(
+                name="sandbox.scope_sessions",
+                status="ok",
+                detail="on — each thread reads only its own session store"
+                + (" (the default; unset)" if not scoped_raw else ""),
+            )
+        )
+    elif scoped:
+        results.append(
+            CheckResult(
+                name="sandbox.scope_sessions",
+                status="warn",
+                detail="on, but inert without sandbox.mode: jail"
+                + (" (the default; unset)" if not scoped_raw else ""),
+                fix_hint=f"set `sandbox.mode: jail` — {fix_hint('COTF_SANDBOX')}",
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                name="sandbox.scope_sessions",
+                status="warn",
+                detail=(
+                    "off — every thread shares one session store, so a jailed "
+                    "turn can read other conversations' transcripts"
+                ),
+                fix_hint=(
+                    "set `sandbox.scope_sessions: true` — "
+                    f"{fix_hint('COTF_SANDBOX_SCOPE_SESSIONS')}"
+                ),
+            )
+        )
+
+    slack_allowed = resolve_slack_ids(env, "SLACK_ALLOWED_SENDER_IDS")
+    # The explicit approver list (`slack.approvers` / SLACK_APPROVERS),
+    # distinct from who may trigger the agent. Present-but-empty is a
+    # deliberate "nobody approves" on Slack; a `*` entry is malformed and
+    # also approves nobody at runtime.
+    slack_approvers_set = "SLACK_APPROVERS" in env
+    slack_approvers = resolve_slack_ids(env, "SLACK_APPROVERS")
+    telegram_approver = env.get("TELEGRAM_ALLOWED_USER_ID", "").strip()
+    slack_can_approve = bool(slack_approvers) and "*" not in slack_approvers
+    if slack_can_approve or telegram_approver:
+        who = []
+        if slack_can_approve:
+            who.append(f"{len(slack_approvers)} named Slack approver(s)")
+        elif slack_allowed and "*" not in slack_allowed and not slack_approvers_set:
+            who.append(f"{len(slack_allowed)} Slack sender(s)")
+        if telegram_approver:
+            who.append("1 Telegram user")
+        results.append(
+            CheckResult(
+                name="approvers",
+                status="ok",
+                detail=f"approval clicks are re-checked against {' and '.join(who)}",
+            )
+        )
+    elif slack_approvers_set:
+        # Explicit list present but empty or malformed (`*`): nobody on
+        # Slack can approve, whatever the trigger allowlist says.
+        results.append(
+            CheckResult(
+                name="approvers",
+                status="warn",
+                detail=(
+                    "slack.approvers / SLACK_APPROVERS is set but names nobody "
+                    "valid, so no Slack approval can ever be answered"
+                ),
+                fix_hint=(
+                    "list the operator ids in `slack.approvers` — "
+                    f"{fix_hint('SLACK_APPROVERS')}"
+                ),
+            )
+        )
+    elif "*" in slack_allowed:
+        # `*` may trigger but names nobody who may approve: runtime denies
+        # every approval until approvers are written out. That is safe but
+        # surprising, hence warn rather than the old red "anyone can
+        # approve" -- that is no longer what `*` means.
+        results.append(
+            CheckResult(
+                name="approvers",
+                status="warn",
+                detail=(
+                    "slack.allowed_senders is `*` and slack.approvers is not "
+                    "set, so nobody can approve gated tool calls or egress "
+                    "until approvers are named"
+                ),
+                fix_hint=(
+                    "list the operator ids in `slack.approvers` — "
+                    f"{fix_hint('SLACK_APPROVERS')}"
+                ),
+            )
+        )
+    elif slack_allowed:
+        results.append(
+            CheckResult(
+                name="approvers",
+                status="ok",
+                detail=(
+                    "approval clicks are re-checked against "
+                    f"{len(slack_allowed)} Slack sender(s)"
+                ),
+            )
+        )
+    elif permissions_mode == "ask":
+        results.append(
+            CheckResult(
+                name="approvers",
+                status="invalid",
+                detail=(
+                    "permissions.mode is ask but no approver is "
+                    "configured, so no approval can ever be answered"
+                ),
+                fix_hint=(
+                    f"{fix_hint('SLACK_APPROVERS')}, or "
+                    f"{fix_hint('TELEGRAM_ALLOWED_USER_ID')}"
+                ),
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                name="approvers",
+                status="warn",
+                detail="no approver configured on either frontend",
+                fix_hint=(
+                    f"{fix_hint('SLACK_APPROVERS')}, or "
+                    f"{fix_hint('TELEGRAM_ALLOWED_USER_ID')}"
+                ),
+            )
+        )
+
+    # Broker route sub-scope posture. Enforce is the shipped posture:
+    # unset reads as enforce (every default route enforces; `warn` is
+    # an explicit migration opt-in that logs scope misses and lets them
+    # through with the injected credential). Doctor must say which one
+    # is in force, not leave it to a log line.
+    scope_mode = _posture_value(env, "COTF_BROKER_ROUTE_SCOPE", "")
+    if scope_mode in ("enforce", ""):
+        results.append(
+            CheckResult(
+                name="broker.scope_enforce",
+                status="ok",
+                detail=(
+                    "enforce — broker route method/path scope misses are "
+                    "denied or asked"
+                    + (" (the default; unset)" if scope_mode == "" else "")
+                ),
+            )
+        )
+    elif scope_mode == "warn":
+        results.append(
+            CheckResult(
+                name="broker.scope_enforce",
+                status="warn",
+                detail=(
+                    "warn — broker route scope misses are logged and let "
+                    "through with the injected credential"
+                ),
+                fix_hint=(
+                    "set `broker.scope_enforce: enforce` — "
+                    f"{fix_hint('COTF_BROKER_ROUTE_SCOPE')}"
+                ),
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                name="broker.scope_enforce",
+                status="invalid",
+                detail=f"{scope_mode!r} is not warn or enforce; the broker enforces",
+                fix_hint=f"fix the value — {fix_hint('COTF_BROKER_ROUTE_SCOPE')}",
+            )
+        )
+    # --- J2: the rest of the posture, one row per boundary -------------
+    # Every setting that can remove or widen a boundary gets a row, judged
+    # by the runtime's own defaults (absent strict/taint/policy/privsep/
+    # require_signed/strict_namespaces are enforce/warn/observe/enforce/
+    # on/on respectively), so a green doctor cannot hide a weak default.
+    operator_doc, bundled_doc, document_error = _posture_document()
+    if document_error is not None:
+        results.append(
+            CheckResult(
+                name="config.document",
+                status="invalid",
+                detail=f"operator config could not be read: {document_error}",
+                fix_hint=f"fix {settings.operator_settings()}",
+            )
+        )
+
+    def _choice_row(name, env_name, default, verdicts, fix):
+        raw = _posture_value(env, env_name, "")
+        value = raw or default
+        status, detail = verdicts.get(
+            value,
+            ("invalid", f"{value!r} is not one of {sorted(verdicts)}"),
+        )
+        results.append(
+            CheckResult(
+                name=name,
+                status=status,
+                detail=detail + (" (the default; unset)" if not raw else ""),
+                fix_hint=fix if status != "ok" else None,
+            )
+        )
+        return value
+
+    _choice_row(
+        "security.strict_config",
+        "COTF_STRICT_CONFIG",
+        "enforce",
+        {
+            "enforce": ("ok", "enforce — broken security config refuses to load"),
+            "warn": (
+                "warn",
+                "warn — broken security config degrades to bundled defaults",
+            ),
+        },
+        f"set `security.strict_config: enforce` — {fix_hint('COTF_STRICT_CONFIG')}",
+    )
+    _choice_row(
+        "security.taint",
+        "COTF_TAINT",
+        "warn",
+        {
+            "enforce": ("ok", "enforce — tainted content cannot execute unapproved"),
+            "warn": ("warn", "warn — tainted execution is logged, not refused"),
+            "off": ("invalid", "off — downloaded/cloned content may execute freely"),
+        },
+        f"set `security.taint: enforce` — {fix_hint('COTF_TAINT')}",
+    )
+    _choice_row(
+        "security.output_sanitize",
+        "COTF_OUTPUT_SANITIZE",
+        "on",
+        {
+            "on": ("ok", "on — untrusted output is sanitized before prompts/logs"),
+            "1": ("ok", "on — untrusted output is sanitized before prompts/logs"),
+            "true": ("ok", "on — untrusted output is sanitized before prompts/logs"),
+            "off": ("warn", "off — untrusted output reaches prompts/logs raw"),
+            "0": ("warn", "off — untrusted output reaches prompts/logs raw"),
+            "false": ("warn", "off — untrusted output reaches prompts/logs raw"),
+        },
+        f"set `security.output_sanitize: on` — {fix_hint('COTF_OUTPUT_SANITIZE')}",
+    )
+    _choice_row(
+        "policy.mode",
+        "COTF_POLICY_MODE",
+        "observe",
+        {
+            "enforce": (
+                "ok",
+                "enforce — the unified policy gate narrows legacy verdicts",
+            ),
+            "observe": ("warn", "observe — policy verdicts are logged, not applied"),
+            "off": ("invalid", "off — the unified policy gate is disabled"),
+        },
+        f"set `policy.mode: enforce` — {fix_hint('COTF_POLICY_MODE')}",
+    )
+    _choice_row(
+        "broker.privsep",
+        "COTF_BROKER_PRIVSEP",
+        "enforce",
+        {
+            "enforce": ("ok", "enforce — broker credentials live in brokerd"),
+            "legacy": (
+                "warn",
+                "legacy — broker credentials live in the frontend process",
+            ),
+        },
+        f"remove `broker.privsep: legacy` — {fix_hint('COTF_BROKER_PRIVSEP')}",
+    )
+
+    def _bool_row(name, env_name, *, default_on, on_detail, off_detail, fix):
+        raw = _posture_value(env, env_name, "")
+        if not raw:
+            on = default_on
+            status = "ok" if on else "warn"
+            detail = (on_detail if on else off_detail) + " (the default; unset)"
+        elif raw in _POSTURE_TRUTHY:
+            on, status, detail = True, "ok", on_detail
+        elif raw in ("0", "false", "no", "off"):
+            on, status, detail = False, "warn", off_detail
+        else:
+            # Runtime readers fail closed on a typo; doctor says invalid
+            # rather than guessing the operator meant the strict value.
+            on, status = True, "invalid"
+            detail = f"{raw!r} is not a boolean; the runtime fails closed (on)"
+        results.append(
+            CheckResult(
+                name=name,
+                status=status,
+                detail=detail,
+                fix_hint=fix if status != "ok" else None,
+            )
+        )
+        return on
+
+    _bool_row(
+        "jobs.require_signed",
+        "COTF_JOBS_REQUIRE_SIGNED",
+        default_on=True,
+        on_detail="on — unsigned job files are quarantined",
+        off_detail="off — unsigned legacy job files will run (migration mode)",
+        fix=f"set `jobs.require_signed: true` — {fix_hint('COTF_JOBS_REQUIRE_SIGNED')}",
+    )
+    _bool_row(
+        "sandbox.strict_namespaces",
+        "COTF_SANDBOX_STRICT_NAMESPACES",
+        default_on=True,
+        on_detail="on — Linux jail unshares pid/ipc/uts namespaces",
+        off_detail="off — Linux jail shares pid/ipc/uts namespaces with the host",
+        fix=(
+            "set `sandbox.strict_namespaces: true` — "
+            f"{fix_hint('COTF_SANDBOX_STRICT_NAMESPACES')}"
+        ),
+    )
+
+    # Per-route weakest mode: the deployment is only as jailed as its
+    # weakest routed conversation/job.
+    routes = _route_modes(operator_doc)
+    if routes:
+        weakest_where, weakest_mode = min(routes, key=lambda r: _mode_rank(r[1]))
+        if _mode_rank(weakest_mode) < 0:
+            results.append(
+                CheckResult(
+                    name="sandbox.routes_weakest",
+                    status="invalid",
+                    detail=f"{weakest_where} is {weakest_mode!r}, not off/env/jail",
+                    fix_hint=f"fix the route mode in {settings.operator_settings()}",
+                )
+            )
+        elif _mode_rank(weakest_mode) < _mode_rank(sandbox_mode):
+            results.append(
+                CheckResult(
+                    name="sandbox.routes_weakest",
+                    status="warn" if weakest_mode == "env" else "invalid",
+                    detail=(
+                        f"weakest route is {weakest_where}: {weakest_mode}, "
+                        f"below the global sandbox.mode {sandbox_mode} "
+                        f"({len(routes)} route override(s))"
+                    ),
+                    fix_hint=f"raise the route mode in {settings.operator_settings()}",
+                )
+            )
+        else:
+            results.append(
+                CheckResult(
+                    name="sandbox.routes_weakest",
+                    status="ok",
+                    detail=(
+                        f"weakest of {len(routes)} route override(s) is "
+                        f"{weakest_mode} ({weakest_where})"
+                    ),
+                )
+            )
+    else:
+        results.append(
+            CheckResult(
+                name="sandbox.routes_weakest",
+                status="ok",
+                detail=f"no per-route overrides; every route uses {sandbox_mode}",
+            )
+        )
+
+    # Filesystem profile + operator write grants.
+    fs_mode = _posture_value(env, "COTF_SANDBOX_FS", "")
+    if fs_mode == "deny-most":
+        results.append(
+            CheckResult(
+                name="sandbox.fs",
+                status="ok",
+                detail="deny-most — $HOME is opaque to the jail",
+            )
+        )
+    elif fs_mode in ("", "allow-reads"):
+        results.append(
+            CheckResult(
+                name="sandbox.fs",
+                status="warn" if jailed else "ok",
+                detail=(
+                    "allow-reads — the jail may read most of $HOME"
+                    + (" (the default; unset)" if not fs_mode else "")
+                    + ("" if jailed else "; inert without sandbox.mode: jail")
+                ),
+                fix_hint=(
+                    f"set `sandbox.fs: deny-most` — {fix_hint('COTF_SANDBOX_FS')}"
+                    if jailed
+                    else None
+                ),
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                name="sandbox.fs",
+                status="invalid",
+                detail=f"{fs_mode!r} is not deny-most or allow-reads; the daemon refuses to start",
+                fix_hint=f"fix the value — {fix_hint('COTF_SANDBOX_FS')}",
+            )
+        )
+    write_paths = [
+        part
+        for part in env.get("COTF_SANDBOX_WRITE_PATHS", "").split(":")
+        if part.strip()
+    ]
+    extra_paths = [
+        part
+        for part in env.get("COTF_SANDBOX_EXTRA_PATHS", "").split(":")
+        if part.strip()
+    ]
+    if write_paths:
+        results.append(
+            CheckResult(
+                name="sandbox.write_paths",
+                status="warn",
+                detail=(
+                    f"{len(write_paths)} operator write grant(s) beyond the "
+                    f"workspace: {', '.join(write_paths)}"
+                ),
+                fix_hint="grant the narrowest tree that works, or remove the grant",
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                name="sandbox.write_paths",
+                status="ok",
+                detail="no operator write grants beyond the workspace"
+                + (
+                    f" ({len(extra_paths)} read-only extra path(s))"
+                    if extra_paths
+                    else ""
+                ),
+            )
+        )
+
+    # Egress widening beyond the bundled allowlist.
+    egress_op = operator_doc.get("egress") or {}
+    egress_bundled = bundled_doc.get("egress") or {}
+    widened: list[str] = []
+    if isinstance(egress_op, dict):
+        bundled_allow = (
+            {str(h) for h in egress_bundled.get("allow") or []}
+            if isinstance(egress_bundled, dict)
+            else set()
+        )
+        extra_hosts = sorted(
+            {str(h) for h in egress_op.get("allow") or []} - bundled_allow
+        )
+        if extra_hosts:
+            widened.append(f"{len(extra_hosts)} allow host(s) beyond the bundled list")
+        private_allow = egress_op.get("private_allow") or []
+        if private_allow:
+            widened.append(
+                f"{len(private_allow)} private_allow entr(ies) may resolve "
+                "to private/loopback addresses"
+            )
+        if "never_ask" in egress_op and not egress_op.get("never_ask"):
+            widened.append("never_ask is emptied (metadata hosts may be asked about)")
+    allowed_ports = _posture_value(env, "COTF_EGRESS_ALLOWED_PORTS", "")
+    if allowed_ports and allowed_ports not in ("443",):
+        widened.append(f"egress allowed_ports is {allowed_ports}, not just 443")
+    results.append(
+        CheckResult(
+            name="egress.allowlist",
+            status="warn" if widened else "ok",
+            detail=(
+                "; ".join(widened)
+                if widened
+                else "egress allowlist matches the bundled list; no private_allow"
+            ),
+            fix_hint=(
+                "review each widening in `egress:` — every entry is a covert "
+                "channel you accepted"
+                if widened
+                else None
+            ),
+        )
+    )
+
+    # permissions.claude_mode: how much `ask` actually asks.
+    perm_op = operator_doc.get("permissions") or {}
+    perm_bundled = bundled_doc.get("permissions") or {}
+    claude_mode_raw = None
+    if isinstance(perm_op, dict):
+        claude_mode_raw = perm_op.get("claude_mode")
+    if claude_mode_raw is None and isinstance(perm_bundled, dict):
+        claude_mode_raw = perm_bundled.get("claude_mode")
+    claude_mode = str(claude_mode_raw or "default").strip()
+    if claude_mode in ("bypassPermissions", "dontAsk"):
+        results.append(
+            CheckResult(
+                name="permissions.claude_mode",
+                status="invalid",
+                detail=f"{claude_mode} asks nothing; it is refused with permissions.mode: ask",
+                fix_hint="set `permissions.claude_mode: default`",
+            )
+        )
+    elif claude_mode == "auto":
+        results.append(
+            CheckResult(
+                name="permissions.claude_mode",
+                status="warn",
+                detail="auto — a model, not the operator, decides approvals",
+                fix_hint="set `permissions.claude_mode: default` to be asked yourself",
+            )
+        )
+    elif claude_mode in ("default", "manual", "acceptEdits"):
+        results.append(
+            CheckResult(
+                name="permissions.claude_mode",
+                status="warn" if claude_mode == "acceptEdits" else "ok",
+                detail=(
+                    f"{claude_mode} — "
+                    + (
+                        "file edits are not asked about"
+                        if claude_mode == "acceptEdits"
+                        else "gated calls wait for the operator"
+                    )
+                ),
+                fix_hint=(
+                    "set `permissions.claude_mode: default`"
+                    if claude_mode == "acceptEdits"
+                    else None
+                ),
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                name="permissions.claude_mode",
+                status="invalid",
+                detail=f"{claude_mode!r} is not a known claude_mode",
+                fix_hint="set `permissions.claude_mode: default`",
+            )
+        )
+
+    # Slack trigger allowlist shape (`*` is its own row, distinct from
+    # who may approve).
+    if "*" in slack_allowed:
+        results.append(
+            CheckResult(
+                name="slack.allowed_senders",
+                status="warn",
+                detail="`*` — anyone in the workspace may trigger the agent",
+                fix_hint=f"list operator ids — {fix_hint('SLACK_ALLOWED_SENDER_IDS')}",
+            )
+        )
+    elif slack_allowed:
+        results.append(
+            CheckResult(
+                name="slack.allowed_senders",
+                status="ok",
+                detail=f"{len(slack_allowed)} named Slack sender(s) may trigger the agent",
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                name="slack.allowed_senders",
+                status="warn",
+                detail="no Slack sender is allowlisted (Slack trigger is inert or unconfigured)",
+                fix_hint=fix_hint("SLACK_ALLOWED_SENDER_IDS"),
+            )
+        )
+
+    # Limits: an absent cap in this mapping is stated, not assumed.
+    limit_raw = _posture_value(env, "COTF_MAX_CONCURRENT_TURNS", "")
+    timeout_raw = _posture_value(env, "COTF_TURN_TIMEOUT_SECONDS", "")
+    limit_problems: list[str] = []
+    if not limit_raw:
+        limit_problems.append("max_concurrent_turns is not in the resolved mapping")
+    else:
+        try:
+            if int(limit_raw) <= 0:
+                limit_problems.append(
+                    f"max_concurrent_turns={limit_raw} is not positive"
+                )
+        except ValueError:
+            limit_problems.append(
+                f"max_concurrent_turns={limit_raw!r} is not an integer"
+            )
+    if timeout_raw:
+        try:
+            if float(timeout_raw) <= 0:
+                limit_problems.append(
+                    f"turn_timeout_seconds={timeout_raw} disables the turn timeout"
+                )
+        except ValueError:
+            limit_problems.append(
+                f"turn_timeout_seconds={timeout_raw!r} is not a number"
+            )
+    results.append(
+        CheckResult(
+            name="limits",
+            status="warn" if limit_problems else "ok",
+            detail=(
+                "; ".join(limit_problems)
+                if limit_problems
+                else f"max_concurrent_turns={limit_raw}"
+                + (
+                    f", turn_timeout_seconds={timeout_raw}"
+                    if timeout_raw
+                    else ", default turn timeout"
+                )
+            ),
+            fix_hint=(
+                f"set `limits.max_concurrent_turns` — {fix_hint('COTF_MAX_CONCURRENT_TURNS')}"
+                if limit_problems
+                else None
+            ),
+        )
+    )
+
+    # File permissions + symlinks (J8/J9): the policy files themselves.
+    try:
+        perm_problems = settings.permission_problems()
+    except Exception as exc:  # doctor renders, never crashes (J11)
+        perm_problems = [f"permission check failed: {type(exc).__name__}: {exc}"]
+    results.append(
+        CheckResult(
+            name="config.permissions",
+            status="warn" if perm_problems else "ok",
+            detail=(
+                "; ".join(perm_problems)
+                if perm_problems
+                else "config.yaml/.env/cron.yaml and the data directory are not group/world-writable"
+            ),
+            fix_hint="chmod 600 the files, 700 the data directory"
+            if perm_problems
+            else None,
+        )
+    )
+    from claude_on_the_fly.agent import DATA_DIR
+
+    symlink_rows: list[str] = []
+    for label in (settings.FILENAME, ".env", "cron.yaml", "schedule.yaml"):
+        candidate = DATA_DIR / label
+        try:
+            if candidate.is_symlink():
+                target = os.readlink(candidate)
+                dangling = not candidate.exists()
+                symlink_rows.append(
+                    f"{label} -> {target}" + (" (dangling)" if dangling else "")
+                )
+        except OSError:
+            continue
+    results.append(
+        CheckResult(
+            name="config.symlinks",
+            status="warn" if symlink_rows else "ok",
+            detail=(
+                "; ".join(symlink_rows)
+                + " — a write grant over a link target would let a jailed "
+                "turn edit the policy file; targets are write-denied"
+                if symlink_rows
+                else "config.yaml/.env/cron.yaml are regular files, not symlinks"
+            ),
+            fix_hint=(
+                "keep the link only if the target tree is never write-granted"
+                if symlink_rows
+                else None
+            ),
+        )
+    )
+
+    # Env precedence + sources + duplicate .env keys (J4).
+    legacy_present = sorted(
+        field.env
+        for field in settings.FIELDS.values()
+        if field.env in env and env[field.env].strip()
+    )
+    results.append(
+        CheckResult(
+            name="env.precedence",
+            status="ok",
+            detail=(
+                "precedence: legacy environment (.env over shell for a "
+                "supervised daemon; shell over .env in-process) > "
+                "config.yaml > bundled defaults > code defaults"
+                + (
+                    f"; legacy variable(s) present in the resolved mapping: "
+                    f"{', '.join(legacy_present)}"
+                    if legacy_present
+                    else "; no legacy variables in the resolved mapping"
+                )
+            ),
+        )
+    )
+    try:
+        duplicates = envfile.duplicate_keys(envfile.default_env_file())
+    except Exception:  # doctor renders, never crashes (J11)
+        duplicates = []
+    if duplicates:
+        results.append(
+            CheckResult(
+                name="env.duplicate_keys",
+                status="warn",
+                detail=(
+                    f"{envfile.default_env_file()} defines "
+                    f"{', '.join(duplicates)} more than once; the last "
+                    "definition wins and the earlier one is dead text"
+                ),
+                fix_hint="remove the stale duplicate line(s) from .env",
+            )
+        )
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Top-level aggregator
 # ---------------------------------------------------------------------------
 
@@ -1380,15 +2493,43 @@ def check_frontend(frontend: str, env: Mapping[str, str]) -> list[CheckResult]:
     return env_checks + check_config_file(frontend)
 
 
+def _guarded(group: str, run: Callable[[], list[CheckResult]]) -> list[CheckResult]:
+    """One doctor group, crash-captured as an invalid row (J11).
+
+    Doctor is the tool an operator opens when the config is broken; a
+    checker raising on that config took the whole screen down and hid
+    every other group's verdict. The failure is rendered by name with
+    its type, and the remaining groups still run.
+    """
+    try:
+        return run()
+    except Exception as exc:  # doctor renders, never crashes (J11)
+        return [
+            CheckResult(
+                name=f"doctor.{group}",
+                status="invalid",
+                detail=f"{group} checks crashed: {type(exc).__name__}: {exc}",
+                fix_hint="fix the configuration named above, then re-run doctor",
+            )
+        ]
+
+
 def check_all(env: Mapping[str, str] | None = None) -> dict[str, list[CheckResult]]:
     """Run every check group. Used by the doctor view."""
     e = os.environ if env is None else env
-    return {
-        **{name: check_frontend(name, e) for name in SUPERVISABLE_FRONTENDS},
-        "backend": check_backend(e) + check_backend_runtime_access(e),
-        "binaries": check_binaries(e),
-        "commands": check_commands(),
+    groups: dict[str, Callable[[], list[CheckResult]]] = {
+        # First: whether the deployment is contained at all outranks whether
+        # each frontend is wired up.
+        "posture": lambda: check_posture(e),
+        **{
+            name: (lambda name=name: check_frontend(name, e))
+            for name in SUPERVISABLE_FRONTENDS
+        },
+        "backend": lambda: check_backend(e) + check_backend_runtime_access(e),
+        "binaries": lambda: check_binaries(e),
+        "commands": check_commands,
     }
+    return {name: _guarded(name, run) for name, run in groups.items()}
 
 
 # Statuses that do not stop a daemon from starting. `warn` reports a setting

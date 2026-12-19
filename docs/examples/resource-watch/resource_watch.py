@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["psutil>=5.9"]
+# dependencies = ["psutil==7.2.2"]
 # ///
 """Exit 1 when CPU or memory stays high, so the cron daemon's failure alert fires.
 

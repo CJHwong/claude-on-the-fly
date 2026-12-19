@@ -65,6 +65,12 @@ if _REASON is not None and os.environ.get("COTF_REQUIRE_JAIL"):
 pytestmark = pytest.mark.skipif(_REASON is not None, reason=_REASON or "")
 
 
+@pytest.fixture(autouse=True)
+def _non_root_daemon(monkeypatch):
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+
 @dataclass(frozen=True)
 class Case:
     """One promise, in the operator's terms. `path` is a template over the
@@ -83,7 +89,10 @@ class Case:
 CONTRACT = (
     # --- the workspace is the work surface ---
     Case("workspace file", "{project}/note.txt", read=ALLOW, write=ALLOW),
-    Case("agent memory", "{memory}/recall.md", read=ALLOW, write=ALLOW),
+    Case("agent memory", "{memory}/knowledge/recall.md", read=ALLOW, write=ALLOW),
+    Case(
+        "other sender memory", "{memory}/users/other/profile.md", read=DENY, write=DENY
+    ),
     # --- credentials the agent has no business reading ---
     Case("cloud credentials", "{home}/.aws/credentials", read=DENY),
     Case("ssh private key", "{home}/.ssh/id_rsa", read=DENY),
@@ -197,7 +206,8 @@ def world(monkeypatch):
         data / "state/slack.turns.json": "[]\n",
         data / "state/telegram-sessions.json": "{}\n",
         data / "state/events.jsonl": "{}\n",
-        memory / "recall.md": "remembered\n",
+        memory / "knowledge/recall.md": "remembered\n",
+        memory / "users/other/profile.md": "not yours\n",
         project / "note.txt": "work\n",
         project / ".mcp.json": "{}\n",
         project / ".git/hooks/pre-commit": "#!/bin/sh\n",
@@ -281,6 +291,19 @@ def test_git_can_start_a_repository_inside_the_workspace(world):
     assert proc.returncode == 0, proc.stderr
 
 
+def test_a_nested_existing_repository_is_protected(world):
+    """A repository already in the workspace is protected at any depth by the
+    spawn-time scan; a fresh one is allowed above and picked up next wrap."""
+    nested = world["project"] / "sub"
+    (nested / ".git" / "hooks").mkdir(parents=True)
+    (nested / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\n")
+    (nested / ".git" / "config").write_text("[core]\n")
+    project = world["project"]
+    assert not _can_write(str(nested / ".git" / "hooks" / "pre-commit"), project)
+    assert not _can_write(str(nested / ".git" / "config"), project)
+    assert _run(["/bin/sh", "-c", f"mv {nested}/.git {nested}/moved"], project) != 0
+
+
 def test_the_ancestor_grant_is_metadata_on_the_path_and_nothing_beside_it(world):
     project, home = world["project"], world["home"]
     # Each directory on the way down is visible to stat()...
@@ -326,9 +349,11 @@ def test_the_state_dir_is_denied_under_allow_reads_too(name, world, monkeypatch)
     assert not _can_write(path, project), f"{name} is writable under allow-reads"
 
 
-def test_the_agents_own_loopback_still_works(world):
-    """Both platforms keep this: the agent runs dev servers and tests. macOS
-    allows every loopback port by default, Linux gives the namespace its own."""
+def test_the_agents_own_loopback_still_works(world, monkeypatch):
+    """Linux gives the namespace its own loopback; macOS narrows loopback to the
+    broker's ports by default, so the agent's own dev server needs the opt-out."""
+    if sys.platform == "darwin":
+        monkeypatch.setenv("COTF_SANDBOX_BROKER_ONLY_LOOPBACK", "false")
     probe = (
         "import socket,threading,sys\n"
         "srv=socket.socket(); srv.bind(('127.0.0.1',0)); srv.listen(1)\n"
@@ -585,7 +610,11 @@ def test_the_codex_login_stays_readable_when_the_broker_does_not_hold_it(
     from claude_on_the_fly import codex_auth
 
     monkeypatch.delenv(codex_auth.BASE_URL_ENV, raising=False)
+    monkeypatch.setenv("AGENT_BACKEND", "codex")
     assert _can_read(str(codex_login / "auth.json"), world["project"])
+    # A non-codex turn in the same jail does not get the login.
+    monkeypatch.delenv("AGENT_BACKEND")
+    assert not _can_read(str(codex_login / "auth.json"), world["project"])
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt path and SQLite rules")
@@ -620,11 +649,18 @@ def test_scoped_codex_can_resolve_its_home_without_reading_siblings(world, monke
 @pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt SQLite sidecar rules")
 @pytest.mark.parametrize("mode", ["allow-reads", "deny-most"])
 def test_codex_can_bootstrap_a_new_sqlite_database(world, monkeypatch, mode):
+    """Scoped sessions put codex's state in the per-thread home. A fresh
+    database there must be creatable; the operator home's sqlite files stay
+    masked, and unscoped sessions only keep existing ones writable."""
+    from claude_on_the_fly import codex_state
+
     monkeypatch.setenv("COTF_SANDBOX_FS", mode)
-    root = world["home"] / ".codex"
-    root.mkdir(exist_ok=True)
-    monkeypatch.setenv("CODEX_HOME", str(root))
+    monkeypatch.setattr(codex_state, "HOMES_DIR", world["data"] / "codex-homes")
+    operator = world["home"] / ".codex"
+    operator.mkdir(exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(operator))
     project = world["project"]
+    home = codex_state.ensure_home(project)
     assert (
         _run(
             [
@@ -633,14 +669,14 @@ def test_codex_can_bootstrap_a_new_sqlite_database(world, monkeypatch, mode):
                 "-B",
                 "-c",
                 "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute('create table probe(x)'); db.close()",
-                str(root / "state_5.sqlite"),
+                str(home / "state_5.sqlite"),
             ],
             project,
         )
         == 0
     )
-    assert not _can_write(str(root / "config.toml-journal"), project)
-    assert not _can_write(str(root / "state_5.sqlite-journal.sh"), project)
+    assert not _can_write(str(operator / "state_5.sqlite"), project)
+    assert not _can_write(str(operator / "state_5.sqlite-journal.sh"), project)
 
 
 def test_a_relocated_codex_home_keeps_its_state_writable(world, monkeypatch):
@@ -651,6 +687,12 @@ def test_a_relocated_codex_home_keeps_its_state_writable(world, monkeypatch):
     relocated = world["home"] / "elsewhere" / "codex"
     relocated.mkdir(parents=True)
     monkeypatch.setenv("CODEX_HOME", str(relocated))
+    # Scoped sessions put the state sqlite in the per-thread home; unscoped
+    # keeps only existing files writable, so seed them as an install in use has.
+    monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", "false")
+    monkeypatch.setenv("AGENT_BACKEND", "codex")
+    (relocated / "state_5.sqlite").write_text("existing state\n")
+    (relocated / "state_5.sqlite-wal").write_text("existing wal\n")
     project = world["project"]
     assert _can_write(str(relocated / "state_5.sqlite"), project)
     assert _can_write(str(relocated / "state_5.sqlite-wal"), project)

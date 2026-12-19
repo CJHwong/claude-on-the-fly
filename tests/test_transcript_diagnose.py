@@ -814,12 +814,18 @@ class TestRollutRemovedMidDiagnosis:
                 _done(1, 10),
             )
         )
-        real_read_bytes = Path.read_bytes
+        # The reader streams via Path.open now; let the lookup's open
+        # succeed and fail the diagnose read that follows it.
+        real_open = Path.open
+        opens = 0
 
-        def _vanished(self):
+        def _vanished(self, *args, **kwargs):
+            nonlocal opens
             if self.name.endswith("thread-doomed.jsonl"):
-                raise OSError("removed by the workspace sweep")
-            return real_read_bytes(self)
+                opens += 1
+                if opens > 1:
+                    raise OSError("removed by the workspace sweep")
+            return real_open(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", _vanished)
+        monkeypatch.setattr(Path, "open", _vanished)
         assert transcript.diagnose_codex(workspace, "uuid", timeout_s=600) == []

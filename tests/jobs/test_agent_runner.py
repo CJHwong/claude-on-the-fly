@@ -359,9 +359,12 @@ async def test_keyed_job_reuses_one_workspace_and_session_across_runs(
     assert seen[0] == seen[1], "a keyed job must resume, not start fresh"
     workspace, _ = seen[0]
     assert workspace.exists(), "a keyed workspace IS the continuity, so it must survive"
-    # `/` in the key would otherwise make a nested directory.
+    # `/` in the key would otherwise make a nested directory. The segment
+    # keeps the readable spelling plus a digest of the original key, so a
+    # different key that sanitizes alike (`jira#ACE-1`) resumes elsewhere.
     assert workspace.parent == tmp_path / "workspaces" / "cron"
-    assert workspace.name == "jira_ACE-1"
+    assert workspace.name == safe_segment("jira/ACE-1")
+    assert workspace.name.startswith("jira_ACE-1-")
 
 
 async def test_different_keys_get_different_workspaces(tmp_path: Path) -> None:

@@ -408,11 +408,44 @@ def _cmd_run() -> int:
 
 
 def _cmd_doctor() -> int:
-    env = settings.environment()
-    results = checks.check_frontend("jobs", env) + checks.check_backend(env)
+    # Posture included (J2): the worker runs unattended bypass turns, so
+    # its doctor must state the boundary it runs under -- sandbox,
+    # require_signed, privsep, limits -- not only whether it can start.
+    # Each group is crash-captured (J11): doctor renders a broken config
+    # as a red row instead of dying on it.
+    try:
+        env = settings.environment()
+    except Exception as exc:
+        sys.stdout.write(
+            f"  doctor.settings          invalid  {type(exc).__name__}: {exc}\n"
+        )
+        return 1
+    # (result, counts_toward_failure): posture rows state exposure, they
+    # do not block a daemon (check_posture's contract), so a red posture
+    # row warns here rather than failing the worker's doctor.
+    results: list[tuple[checks.CheckResult, bool]] = []
+    for group, run in (
+        ("posture", lambda: checks.check_posture(env)),
+        ("jobs", lambda: checks.check_frontend("jobs", env)),
+        ("backend", lambda: checks.check_backend(env)),
+    ):
+        try:
+            results += [(r, group != "posture") for r in run()]
+        except Exception as exc:  # doctor renders, never crashes (J11)
+            results.append(
+                (
+                    checks.CheckResult(
+                        name=f"doctor.{group}",
+                        status="invalid",
+                        detail=f"{group} checks crashed: {type(exc).__name__}: {exc}",
+                        fix_hint="fix the configuration named above, then re-run doctor",
+                    ),
+                    True,
+                )
+            )
     failed = 0
     warned = 0
-    for r in results:
+    for r, counts_toward_failure in results:
         name = checks.display_name(r.name)
         sys.stdout.write(f"  {name:30s} {r.status:8s} {r.detail}\n")
         if r.status != "ok":
@@ -420,7 +453,7 @@ def _cmd_doctor() -> int:
                 sys.stdout.write(f"    hint: {r.fix_hint}\n")
             # Advisory results are printed with their hint but do not fail the
             # run: an enqueue-only worker is a legitimate install, not an error.
-            if checks.is_blocking(r):
+            if counts_toward_failure and checks.is_blocking(r):
                 failed += 1
             else:
                 warned += 1

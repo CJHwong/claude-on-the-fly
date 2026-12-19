@@ -10,11 +10,12 @@ load-bearing: `done/` distinguishes `<id>.json` from `<id>.result.json` and
 `<id>.delivered.json` by suffix, so a key allowed to contain dots could produce
 an id whose job file is indistinguishable from another id's result file.
 
-Sanitizing is many-to-one (`a/b` and `a?b` both become `a_b`), so two different
-keys can collide into one segment. That is deliberate: a collision costs a shared
-dedup slot, while the alternative — encoding to stay injective — costs
-readability in every log line and directory listing for a case that does not
-arise when keys come from tracker identifiers.
+Sanitizing used to be many-to-one (`a/b` and `a?b` both became `a_b`), so two
+different keys collided into one segment -- a shared dedup slot, and worse, a
+shared session/workspace directory for two different items. A lossy
+sanitization now carries a digest of the original (`a_b-<digest>`), so distinct
+keys stay distinct while a key that needs no sanitizing (`ACE-1234`) keeps its
+readable spelling and its existing filenames.
 
 Runs of unsafe characters collapse to a *single* `_`, which is load-bearing
 rather than cosmetic: it means a sanitized segment can never contain `__`, so the
@@ -40,18 +41,52 @@ MAX_SEGMENT = 96
 _DIGEST_CHARS = 8
 
 
-def safe_segment(value: str, max_len: int = MAX_SEGMENT) -> str:
-    """`value` reduced to one path/filename component.
+# A value that may be joined into a path *verbatim* (a job's `platform`, its
+# `id`, a cron entry name read back out of `origin`): one component, no
+# separators, no dots, so `..`, `/etc`, and `a/b` are all refused rather than
+# sanitized. Sanitizing (`safe_segment`) is for producer-chosen keys, where
+# many-to-one is acceptable; these fields name a directory or a file the
+# daemon itself chose, so a value outside the whitelist is forged or corrupt
+# and the caller should refuse it, not quietly rename it.
+_SAFE_PATH_SEGMENT = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
-    Over-long input is truncated and given a digest of the *original* so the
-    result stays deterministic and distinct: two keys sharing a 96-character
-    prefix must not land on the same segment just because they were both cut.
+
+def is_safe_path_segment(value: object) -> bool:
+    """Whether `value` may be used verbatim as one path component."""
+    return isinstance(value, str) and _SAFE_PATH_SEGMENT.fullmatch(value) is not None
+
+
+def safe_segment(value: str, max_len: int = MAX_SEGMENT) -> str:
+    """`value` reduced to one path/filename component, injectively.
+
+    A value that is already one safe segment is returned verbatim, so
+    ordinary tracker keys keep their filenames. Anything sanitizing had to
+    change -- punctuation collapsed to `_`, or truncation -- gains a digest
+    of the *original*: `jira/ACE-1`, `jira.ACE-1`, and `jira#ACE-1` are
+    three items and must not share a session directory, a dedup slot, or a
+    key-state file just because they sanitize alike. Two keys sharing a
+    long prefix likewise stay distinct after truncation.
     """
     cleaned = _UNSAFE.sub("_", value)
-    if len(cleaned) <= max_len:
+    if cleaned == value and len(cleaned) <= max_len:
         return cleaned
-    digest = hashlib.blake2b(value.encode(), digest_size=8).hexdigest()[:_DIGEST_CHARS]
-    return f"{cleaned[: max_len - _DIGEST_CHARS - 1]}-{digest}"
+    if not value:
+        return ""
+    digest = hashlib.blake2b(
+        value.encode("utf-8", "backslashreplace"), digest_size=8
+    ).hexdigest()[:_DIGEST_CHARS]
+    keep = max(0, max_len - _DIGEST_CHARS - 1)
+    return f"{cleaned[:keep]}-{digest}"
+
+
+def session_segment(session_key: str) -> str:
+    """Directory name for a session key: `safe_segment`, digest included.
+
+    Named separately because the session directory is where a sanitizing
+    collision does real damage (two items resuming in one workspace), and
+    callers should not have to know which helper carries the digest.
+    """
+    return safe_segment(session_key)
 
 
 def split_key(key: str) -> tuple[str, str]:

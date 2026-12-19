@@ -89,6 +89,28 @@ egress:
     - metadata.goog
     - instance-data
     - metadata
+    # Cloud metadata literals, incl. the AWS IMDS IPv6 address. The
+    # non-public address check refuses these anyway; naming them keeps
+    # them out of approval subjects on every path.
+    - fd00:ec2::254
+    - 169.254.169.254
+    - 169.254.170.2
+    - 100.100.100.200
+
+  # Tunnel bounds for approved hosts; port gate defaults to 443 only.
+  # tunnel_ttl_seconds: 3600
+  # tunnel_max_bytes: 1073741824  # 1 GiB, the shipped default
+  # allowed_ports: [443]
+  #
+  # Session-level bounds are enforced by default in the proxy itself
+  # (aggregate session bytes 4 GiB, 64 concurrent tunnels, pre-approved
+  # tunnels live at most 1 hour, tunnels idle 15 minutes close).
+  # Uncomment to override one; 0/off/none disables that bound. The
+  # legacy COTF_EGRESS_* environment spellings still win when set.
+  # session_max_bytes: 4294967296
+  # max_concurrent_tunnels: 64
+  # preapproved_ttl_seconds: 3600
+  # idle_timeout_seconds: 900
 
 commands:
   # CLIs the sandboxed agent reaches through the command broker.
@@ -418,8 +440,11 @@ sandbox:
   # write_paths:
   #   - ~/notes
 
-  # Narrow egress to the broker's loopback port and the egress proxy's, nothing else.
-  # broker_only_loopback: true
+  # Narrow egress to the broker's loopback port and the egress proxy's, nothing
+  # else (macOS jail; Linux namespaces are always broker-only). Seeded on for
+  # new installs: with it off, a jailed turn can reach every loopback service
+  # on the host. Doctor warns while it is off under a macOS jail.
+  broker_only_loopback: true
 
   # macOS only, with broker_only_loopback enabled. Optional extra localhost
   # ports for trusted services such as a privacy hook. The entire worker can
@@ -427,14 +452,23 @@ sandbox:
   # macos_loopback_ports: []
 
   # jail mode only. Give each chat thread its own agent session store, so a turn
-  # reads and writes only its own transcripts instead of every thread's. Off by
-  # default: with it off, every backend keeps one shared store, which is where a
-  # thread started before this setting existed left its transcript. Turning it on
-  # carries each codex thread's rollout into its new home on the next turn.
+  # reads and writes only its own transcripts instead of every thread's. On by
+  # default; set false only to keep the legacy shared store (every thread can
+  # then read every other thread's transcript). Turning it on carries each
+  # codex thread's rollout into its new home on the next turn.
   # scope_sessions: true
+  # Linux jail namespace hardening (pid/ipc/uts unshare); on by default.
+  # strict_namespaces: true
 
 agent:
-  # backend: claude (default) | codex
+  # backend: claude (default) | codex | stub
+  # `stub` is a deterministic, scripted backend for tests and development:
+  # no agent API, no CLI spawn, no network, no credentials. Never run it in
+  # production -- it answers from a script, not a model. See
+  # docs/agent/backends.md. Scenario files must live in the data dir.
+  # stub:
+  #   model: stub
+  #   scenario: stub-scenario.yaml
   # Per-backend mode: native | ollama | pty. `pty` runs the CLI's own interactive
   # UI on a terminal, which is what makes the dashboard's watch pane worth
   # looking at; for claude it is also the only mode that reports a context
@@ -651,6 +685,10 @@ slack:
   # Everyone: allowed_senders: ["*"] -- must be quoted; a bare * is YAML alias syntax
   # blocked_senders: [B0NOISYBOT]   # wins over the allowlist
   # silent_senders: [B0CRONBOT]     # trigger the agent, post no reply
+  # Who may approve gated actions. Unset defaults to the explicit allowed
+  # senders; if allowed_senders contains "*", approvers must be listed here
+  # or nobody can approve.
+  # approvers: [U012ABCDEF]
 
   # Optional per-bot gate, evaluated before a session or agent process is created.
   # Bot ids here must still appear in allowed_senders. Invalid policies log an
@@ -735,6 +773,8 @@ slack:
 telegram:
   # One bot, one operator. There is no list.
   # allowed_user_id: 123456789
+  # Who may approve gated actions; unset means the allowed user.
+  # approvers: [123456789]
   # stats: summary
 
   # Failure-alert target for cron/job failures: a Telegram chat id (a DM chat
@@ -780,6 +820,14 @@ jobs:
   # prompt named ever ran, and whether the same tool kept erroring. codex and
   # claude; another backend alerts exactly as before.
   # diagnose_failures: false
+  # Poison-job bound: dead-letter after this many claims (default 3).
+  # max_attempts: 3
+  # Queue payloads are HMAC-signed; unsigned payloads are quarantined.
+  # Set false only for a one-time migration of a pre-signing queue.
+  # require_signed: true
+  # queue_key_file: ~/.claude-on-the-fly/.jobs-queue.key
+  # retry_backoff_s: 30
+  # producer_item_max_chars: 4000
 
   # Per-job persona, keyed by the job key exactly as the producer set it. Only cron
   # sets one: the entry name, or <entry>/<item key> for a producer entry. A job with
@@ -851,3 +899,63 @@ upgrade:
 # verified_reply:
 #   path: /opt/assistant/formatters/confirmation.py
 #   sha256: <64-character lowercase SHA-256>
+
+
+security:
+  # enforce (default): a broken security section (sandbox, permissions, egress,
+  # commands, accounts, routing, slack, telegram, security, policy, jobs,
+  # broker, limits, agent, verified_reply, upgrade, daemons) refuses to load
+  # instead of degrading to weaker bundled defaults. warn restores the old
+  # degrade-and-log behaviour for a migration window. Restart to apply.
+  # strict_config: enforce
+  # enforce (default for new installs) | warn | off: execution-risk taint gate
+  # for downloaded/cloned content. Enforce refuses to execute tainted paths
+  # until an approval bound to path+digest clears them.
+  # taint: enforce
+  # on (default) | off: sanitize untrusted output (ANSI/control stripping,
+  # secret-shape masking, length caps) before it reaches prompts and logs.
+  # output_sanitize: "on"
+
+limits:
+  # Global turn governance. Restart to apply max_concurrent_turns.
+  # The cap is cross-process: chat daemons and the jobs worker sharing
+  # one data dir share one slot pool (state/limits/), and the strictest
+  # declared limit wins. Daemons with different data dirs only share a
+  # cap when every one sets COTF_LIMITS_STATE_DIR to the same absolute
+  # path. Set the same value everywhere; raising it takes effect after
+  # current holders drain.
+  #
+  # MIGRATION (D01): this used to be commented out, and unset meant
+  # UNLIMITED concurrent turns. The bundled default is now 4, and because
+  # bundled defaults merge under your own config.yaml, an existing install
+  # that never set this key gets the cap on upgrade too -- excess turns
+  # queue (bounded by the turn timeout) instead of spawning unbounded
+  # agent CLIs. To keep a higher ceiling, set your own value in your
+  # config.yaml; there is deliberately no "unlimited" spelling (0 and
+  # negative values are rejected). Other total-size defaults that need no
+  # key: outbox/.sent archives are swept after 30 days / over 1 GiB total,
+  # logs rotate at 50 MiB per file with a 500 MiB directory cap, and one
+  # reply is capped at 50 messages.
+  max_concurrent_turns: 4
+  # turn_timeout_seconds: 3600
+
+policy:
+  # Unified allow/ask/deny policy (see docs/reference/config-yaml.md).
+  # off | observe | enforce. Observe logs what would change; enforce applies
+  # the stricter of legacy settings and the policy block.
+  # mode: observe
+
+broker:
+  # enforce | legacy: where broker credentials live. enforce (default)
+  # spawns brokerd as a child process holding the keychain/codex/env
+  # credentials, tool execution and approval grants; this frontend only
+  # holds a brokerd client token and placeholder route templates.
+  # legacy is an explicit opt-out: the credential and command brokers
+  # run in this process, which then holds every broker credential in
+  # memory. Startup logs a WARNING in legacy mode.
+  # privsep: enforce
+  # enforce (default, new installs included) | warn: credential-broker
+  # route sub-scope (method x path). Enforce refuses out-of-scope calls
+  # (or asks the operator where a channel exists); warn only logs them
+  # and is an explicit migration opt-in, never the shipped posture.
+  # scope_enforce: enforce

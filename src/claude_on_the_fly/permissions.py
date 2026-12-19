@@ -36,17 +36,28 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
+import json
 import logging
+import math
 import os
 import re
+import secrets
 import shlex
-from collections.abc import Awaitable, Callable
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
+
+from aiohttp.abc import AbstractAccessLogger
 
 from claude_on_the_fly import settings
 from claude_on_the_fly.approvals import ApprovalBroker, ApprovalRequest
+from claude_on_the_fly.cotf_approve import TOKEN_ENV, TOKEN_HEADER
+from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
 
 logger = logging.getLogger(__name__)
 
@@ -142,9 +153,16 @@ def _seconds(section: dict[str, object], key: str, fallback: float) -> float:
         return fallback
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ConfigError(f"`{key}` must be a number of seconds, got {value!r}")
-    if value <= 0:
-        raise ConfigError(f"`{key}` must be greater than zero, got {value!r}")
-    return float(value)
+    try:
+        seconds = float(value)
+    except OverflowError:
+        raise ConfigError(f"`{key}` is too large, got {value!r}") from None
+    if not math.isfinite(seconds) or seconds <= 0 or seconds > 30 * 86400:
+        raise ConfigError(
+            f"`{key}` must be finite, greater than zero, and at most "
+            f"{30 * 86400} seconds, got {value!r}"
+        )
+    return seconds
 
 
 def parse(section: dict[str, object]) -> Permissions:
@@ -166,10 +184,12 @@ def parse(section: dict[str, object]) -> Permissions:
 def configured() -> Permissions:
     """Resolved permissions config: the operator's file over bundled defaults.
 
-    Falls back to the bundled defaults (which are `off`) when the operator's
-    block is unusable, and logs why. Failing *closed* here would mean a typo in a
-    timeout could gate every tool call in a deployment that never asked for it,
-    so the fallback direction is deliberately "behave as before".
+    A semantically broken block (a mode typo, a negative TTL) is a security
+    setting the operator wrote and the daemon cannot honour. Under
+    `security.strict_config: enforce` (the default) that raises
+    `SettingsError`: silently degrading to `off` is exactly how a typo used
+    to switch approvals off while the config still said `ask`. Only under
+    `warn` does it fall back to the bundled defaults (`off`), loudly.
     """
     merged = {**settings.bundled("permissions"), **settings.operator("permissions")}
     # Mode decides whether the per-session service and generated approval
@@ -178,6 +198,13 @@ def configured() -> Permissions:
     try:
         return parse(merged)
     except ConfigError as exc:
+        if settings.strict_config() == "enforce":
+            raise settings.SettingsError(
+                f"permissions: the `permissions:` block of "
+                f"{settings.operator_settings()} is unusable ({exc}); refusing "
+                "to degrade to approvals OFF. Fix the block, or set "
+                "security.strict_config: warn to degrade instead."
+            ) from exc
         logger.error(
             "permissions: ignoring the `permissions:` block of %s (%s); approvals "
             "are OFF and tool calls are not gated",
@@ -268,24 +295,124 @@ class ToolCall:
         return value if isinstance(value, str) else ""
 
 
-def _flatten(text: str) -> str:
-    """Collapse a tool input to one line of printable text.
+def _flatten(text: str, *, mark_edges: bool = True) -> str:
+    """One line of printable text, with line structure made visible.
 
-    Newlines are structural in every frontend this reaches, so an agent that puts
-    them in a command or a file body could otherwise draw extra lines into the
-    operator's approval card -- a fake verdict line underneath the real one is the
-    obvious use. Markdown escaping is the frontend's job and happens after this;
-    flattening is this module's, because only here is the untrusted string still
-    whole.
+    Newlines are structural in every frontend this reaches, so an agent that
+    puts them in a command or a file body could otherwise draw extra lines
+    into the operator's approval card -- a fake verdict line underneath the
+    real one is the obvious use. Collapsing them to spaces (the old shape)
+    was safe but lossy in exactly the place the operator is deciding:
+    ``echo a\\nb`` (a literal backslash-n), ``echo a<newline>b`` (two
+    commands), and ``echo a b`` all rendered alike. So an actual line break
+    becomes a visible ``⏎``, a tab ``⇥``, and runs of spaces keep their
+    length (a quoted ``"a  b"`` is not ``"a b"``); the literal two
+    characters ``\\n`` stay ``\\n`` and cannot be confused with either.
+    Leading/trailing whitespace is marked rather than trimmed for the same
+    reason. Controls and bidi/format characters go through
+    ``strip_controls`` (Trojan-Source reordering has no place on a card),
+    plus the Unicode line/paragraph separators it leaves, which some
+    renderers break lines on. Markdown escaping is the frontend's job and
+    happens after this.
     """
-    return " ".join(text.split())
+    text = text.replace("\u2028", "\n").replace("\u2029", "\n")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = strip_controls(text)
+    # Other Unicode spaces render as an ordinary space (or nothing) while
+    # splitting words for some parsers; make them visible too.
+    text = re.sub(r"[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]", "␣", text)
+    text = text.replace("\t", "⇥").replace("\n", "⏎")
+    if mark_edges and text != text.strip(" "):
+        # Mark, do not trim: leading spaces are indentation the operator
+        # should see counted, and a trailing space can be load-bearing in
+        # a quoted argument. One marker per edge, count in the run itself.
+        text = text.replace(" ", "␣", len(text) - len(text.lstrip(" ")))
+        trailing = len(text) - len(text.rstrip(" "))
+        if trailing:
+            text = text[:-trailing] + "␣" * trailing
+    return text
 
 
-def _capped(text: str) -> str:
-    """`text` bounded to DETAIL_LIMIT, saying so when it had to cut."""
+def _flat_masked(text: str) -> str:
+    """Card text: strip, mask, then flatten -- in that order.
+
+    Masking must see the raw line structure (a PEM block's body is
+    only recognisable across its newlines) and the rejoined token an
+    escape sequence split, so it runs before `_flatten` turns breaks
+    into visible markers. The grant digest still binds the complete
+    unmasked call (see `subject_for`); only the card is masked, so an
+    operator approving a command that carries a credential does not
+    publish that credential into the chat thread for its retention.
+    """
+    return _flatten(mask_secrets(strip_controls(text))[0])
+
+
+def _digest(payload: object) -> str:
+    """SHA-256 of `payload` as canonical JSON: the identity a grant binds to.
+
+    Canonical (sorted keys, tight separators) so the same call re-asked with
+    its arguments in a different order still hits the grant, while any change
+    to a value -- file content, URL query, an unknown tool's argument --
+    misses it. `default=str` keeps an unserialisable value from raising
+    here. A pathologically nested input (JSON parsed from a request body can
+    be thousands deep) makes the encoder raise RecursionError; that must
+    degrade to a digest of a bounded repr, not crash the gate -- and the
+    repr of a deep structure is itself depth-limited by the same stack, so
+    it is taken defensively too.
+    """
+    try:
+        canonical = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            default=str,
+        )
+    except (RecursionError, ValueError, TypeError):
+        try:
+            canonical = repr(payload)[:8192]
+        except RecursionError:
+            canonical = f"<{type(payload).__name__}: too deeply nested>"
+    return hashlib.sha256(canonical.encode("utf-8", "backslashreplace")).hexdigest()
+
+
+# How much of a grant digest a card shows. Enough to tell two truncated calls
+# apart and to match the card against the grant log; the full digest stays in
+# the subject, which is the key itself.
+DIGEST_PREFIX = 12
+
+
+def _capped(text: str, digest: str = "") -> str:
+    """`text` bounded to DETAIL_LIMIT, head *and* tail, saying so when cut.
+
+    Head-only truncation hid the end of a command, which is where a second
+    command, a redirect, or the real target sits (``echo ok; <400 chars of
+    padding>; rm -rf x`` read as ``echo ok; ...``). Keeping both ends makes
+    the common padding attack visible; the marker names the total length
+    and, when the caller has one, the grant digest's prefix: the grant binds
+    the *complete* call, so a truncated card must say which exact whole the
+    tap covers.
+    """
     if len(text) <= DETAIL_LIMIT:
         return text
-    return f"{text[:DETAIL_LIMIT]}… [cut, {len(text)} chars total]"
+    bound = f", grant binds full text sha256:{digest[:DIGEST_PREFIX]}" if digest else ""
+    marker = f" … [cut, {len(text)} chars total{bound}] … "
+    keep = max(0, DETAIL_LIMIT - len(marker))
+    head = keep * 2 // 3
+    tail = keep - head
+    return f"{text[:head]}{marker}{text[len(text) - tail :] if tail else ''}"
+
+
+def _head_tail(text: str, limit: int = 160) -> str:
+    """A flattened, secret-masked snippet of `text`, for payload fields."""
+    flat = _flat_masked(text)
+    if len(flat) <= limit:
+        return flat
+    marker = f" … [{len(flat)} chars] … "
+    keep = max(0, limit - len(marker))
+    head = keep * 2 // 3
+    tail = keep - head
+    return f"{flat[:head]}{marker}{flat[len(flat) - tail :] if tail else ''}"
 
 
 def _segments(command: str) -> list[str] | None:
@@ -304,34 +431,45 @@ def _segments(command: str) -> list[str] | None:
     return argv or None
 
 
-def _bash_subject(command: str) -> str:
-    """Grant scope for a shell command.
+def _bash_subject(call: ToolCall) -> str:
+    """Grant scope for a shell command: its complete input, exactly.
 
-    Every command is scoped to its complete, canonical argv (or complete shell
-    text for a compound command). A program-only grant would let approval for
-    one invocation of `chmod`, `git`, or another command silently cover a
-    materially different invocation later in the turn.
+    A program-only grant would let approval for one invocation of `chmod`,
+    `git`, or another command silently cover a materially different invocation
+    later in the turn. The whole input is digested -- not just the `command`
+    string -- because the other fields change what runs too (`run_in_background`
+    detaches it, a `timeout` bounds it), and because a non-string `command`
+    read through `text()` collapses every such call to the same empty string:
+    approving one malformed call must not approve the next, different one.
+    The raw values are digested rather than a canonicalised argv or a
+    flattened rendering, because both of those collapse distinctions the
+    shell does not: `echo "a  b"; x` and `echo "a b"; x` flatten to the same
+    string and run differently. Exactness costs a re-ask when only spacing
+    changed; that is the recoverable direction.
     """
-    argv = _segments(command)
-    canonical = shlex.join(argv) if argv is not None else _flatten(command)
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return f"bash-exact:{digest}"
+    return f"bash-exact:{_digest({'tool': call.name, 'input': call.input})}"
 
 
-def _write_subject(path_text: str, workspace: Path) -> str:
-    """Grant scope for a write, distinguishing inside the workspace from outside.
+def _write_subject(call: ToolCall, workspace: Path) -> str:
+    """Grant scope for a write: where, *and* exactly what lands there.
 
-    Escapes get the absolute path rather than one shared "outside" bucket. A
-    single bucket would mean approving one write to ~/.zshrc also authorises the
-    next write to ~/.ssh/config, which is not what the operator agreed to.
+    The readable half distinguishes inside the workspace from outside, and
+    escapes get the absolute path rather than one shared "outside" bucket: a
+    single bucket would mean approving one write to ~/.zshrc also authorises
+    the next write to ~/.ssh/config. The digest half binds the whole input --
+    path, content, old/new strings -- because a path-only grant let the agent
+    spend the TTL rewriting the approved file with content nobody saw.
     """
+    digest = _digest({"tool": call.name, "input": call.input})
+    path_text = call.text("file_path") or call.text("notebook_path")
     if not path_text:
-        return "write:<no path>"
+        return f"write:<no path>#{digest}"
     target = Path(path_text)
     try:
-        return f"write:{target.resolve().relative_to(workspace.resolve())}"
+        relative = target.resolve().relative_to(workspace.resolve())
     except (ValueError, OSError):
-        return f"write-outside:{target}"
+        return f"write-outside:{target}#{digest}"
+    return f"write:{relative}#{digest}"
 
 
 def subject_for(call: ToolCall, workspace: Path) -> str:
@@ -341,68 +479,267 @@ def subject_for(call: ToolCall, workspace: Path) -> str:
     the agent wrote *about* its own call. An agent under injection controls its
     tool input, so it can influence what it asks for; it must not be able to
     influence how narrowly the answer is remembered.
+
+    Every shape binds the complete call, not a summary of it. The readable
+    prefix (path, host, tool name) is for the operator and the log; the digest
+    after it is the identity, so changing the content, the URL past the host,
+    or any argument of an unrecognised tool misses the standing grant and asks
+    again instead of reusing an approval given for something else.
     """
     if call.name == "Bash":
-        return _bash_subject(call.text("command"))
+        return _bash_subject(call)
     if call.name in _WRITE_TOOLS:
         # apply_patch carries the patch in `command`; the claude tools use
-        # `file_path`. Same question either way: what is being written, and where.
+        # `file_path`. Same question either way: what is being written, and
+        # where. The digest binds the complete input either way, so a second
+        # field riding beside `command` cannot change the call under a grant
+        # minted for the first spelling of it.
         if call.name == "apply_patch":
-            patch = _flatten(call.text("command"))
-            digest = hashlib.sha256(patch.encode("utf-8")).hexdigest()
+            digest = _digest({"tool": call.name, "input": call.input})
             return f"patch-exact:{digest}"
-        return _write_subject(call.text("file_path"), workspace)
+        return _write_subject(call, workspace)
     if call.name in _FETCH_TOOLS:
         host = urlsplit(call.text("url")).hostname or "<no host>"
-        return f"fetch:{host}"
-    return f"tool:{call.name}"
+        digest = _digest({"tool": call.name, "input": call.input})
+        return f"fetch:{host}#{digest}"
+    digest = _digest({"tool": call.name, "input": call.input})
+    return f"tool:{call.name}#{digest}"
+
+
+def _subject_digest(subject: str) -> str:
+    """The digest half of a subject, for cards that must name what they bind."""
+    _, _, tail = subject.rpartition("#")
+    if tail and tail != subject:
+        return tail
+    _, _, tail = subject.rpartition(":")
+    return tail if tail != subject else ""
 
 
 def _call_text(call: ToolCall) -> str:
     """The one field of `call` that says what it would actually do.
 
-    Per tool shape, because a bare tool name is not a decision an operator can make:
-    a Bash call is its command, a write is its path, a fetch is its URL. Unknown
-    tools fall back to the whole input rather than to nothing.
+    Per tool shape, because a bare tool name is not a decision an operator
+    can make: a Bash call is its command, a write is its path, a fetch is
+    its URL, a search is its query (WebSearch carries no `url`; reading one
+    left its card blank, so the operator approved a search they never saw).
+    Unknown tools fall back to the whole input rather than to nothing.
     """
     if call.name == "Bash":
-        return _flatten(call.text("command"))
+        if "command" in call.input and not isinstance(call.input["command"], str):
+            return f"<command: {type(call.input['command']).__name__}, not a string>"
+        return _flat_masked(call.text("command"))
     if call.name in _WRITE_TOOLS:
-        return _flatten(call.text("file_path") or call.text("command"))
+        return _flat_masked(
+            call.text("file_path") or call.text("notebook_path") or call.text("command")
+        )
+    if call.name == "WebSearch":
+        query = _flat_masked(call.text("query"))
+        domains = call.input.get("allowed_domains")
+        if isinstance(domains, list) and domains:
+            shown = ", ".join(_flat_masked(str(d)) for d in domains[:5])
+            query = f"{query} (allowed_domains: {shown})" if query else shown
+        return query
     if call.name in _FETCH_TOOLS:
-        return _flatten(call.text("url"))
-    return _flatten(str(call.input)) if call.input else ""
+        return _flat_masked(call.text("url"))
+    if call.input:
+        try:
+            return _flat_masked(str(call.input))
+        except RecursionError:
+            return "<input too deeply nested to display>"
+    return ""
 
 
-def scope_for(call: ToolCall) -> str:
+# Input fields that carry the payload of a write rather than its address.
+_WRITE_PAYLOAD_FIELDS = ("content", "new_string", "new_source", "command")
+
+
+def _payload_note(call: ToolCall, digest: str) -> str:
+    """What lands in the file, head and tail, or "" when there is none.
+
+    A bare path plus a char count asked the operator to approve content
+    they could not see at all: the first and last lines of a Write (or the
+    old/new pair of an Edit) are where a payload declares itself -- a
+    shebang, an appended second script, a swapped URL at the end. Snippets
+    are flattened with visible line markers and bounded; the digest prefix
+    names the complete input the grant binds when a snippet was cut.
+    """
+    if call.name not in _WRITE_TOOLS or call.name == "apply_patch":
+        return ""
+    bound = f", sha256:{digest[:DIGEST_PREFIX]}" if digest else ""
+    if call.name == "Edit" and (call.text("old_string") or call.text("new_string")):
+        old, new = call.text("old_string"), call.text("new_string")
+        return (
+            f"(replaces {len(old)} chars: {_head_tail(old, 120)!r} "
+            f"with {len(new)} chars: {_head_tail(new, 160)!r}{bound})"
+        )
+    for field_name in _WRITE_PAYLOAD_FIELDS:
+        value = call.text(field_name)
+        if value:
+            return (
+                f"({field_name}: {len(value)} chars: {_head_tail(value, 200)!r}{bound})"
+            )
+        if field_name in call.input and call.input[field_name] is not None:
+            return f"({field_name}: {type(call.input[field_name]).__name__}, not a string{bound})"
+    return ""
+
+
+# Two-label public suffixes common enough that eTLD+1 is three labels.
+# Not the full PSL (that is a data file, not a constant); the point is that
+# `login.example.co.uk` emphasises `example.co.uk`, not `co.uk`, and an
+# unlisted suffix degrades to last-two-labels, never to nothing.
+_SECOND_LEVEL_SUFFIXES = frozenset(
+    {
+        "co.uk",
+        "org.uk",
+        "ac.uk",
+        "gov.uk",
+        "co.jp",
+        "or.jp",
+        "ne.jp",
+        "co.kr",
+        "com.au",
+        "net.au",
+        "org.au",
+        "com.br",
+        "com.cn",
+        "com.tw",
+        "com.hk",
+        "com.sg",
+        "co.in",
+        "com.mx",
+        "co.nz",
+        "co.za",
+        "com.ar",
+        "com.co",
+        "com.pl",
+        "com.tr",
+        "co.il",
+        "com.vn",
+        "com.my",
+        "com.ph",
+        "com.ng",
+        "com.pk",
+        "com.bd",
+        "com.np",
+        "com.kh",
+        "com.mm",
+        "co.id",
+        "co.th",
+        "com.eg",
+        "com.sa",
+        "com.ua",
+        "com.pe",
+        "com.ve",
+        "com.cl",
+    }
+)
+
+
+def _registrable_domain(host: str) -> str:
+    """The eTLD+1 of `host` -- the part that identifies who is being called.
+
+    `secure.login.example.com.evil.example` is a call to evil.example; a
+    card that leads with the full host (or the URL, where the eye stops at
+    the familiar substring) invites approving the wrong party. IP literals
+    and single labels are their own registrable domain.
+    """
+    host = host.rstrip(".").lower()
+    labels = [label for label in host.split(".") if label]
+    if len(labels) <= 2 or all(label.isdigit() for label in labels):
+        return host
+    if ".".join(labels[-2:]) in _SECOND_LEVEL_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def _host_note(call: ToolCall) -> str:
+    """`host **registrable**` lead-in for a fetch, or "" for other tools."""
+    if call.name != "WebFetch":
+        return ""
+    parsed = urlsplit(call.text("url"))
+    host = parsed.hostname or ""
+    if not host:
+        return "host **<no host in URL>**"
+    registrable = _registrable_domain(host)
+    note = f"host **{_flatten(registrable)}**"
+    if host.lower().rstrip(".") != registrable:
+        note += f" (full host {_flatten(host)})"
+    if any(ord(ch) > 127 for ch in host):
+        try:
+            note += f" (punycode {host.encode('idna').decode('ascii')})"
+        except (UnicodeError, ValueError):
+            note += " (non-ASCII host)"
+    if parsed.username or parsed.password:
+        # `https://github.com@evil.example/` -- the userinfo is the decoy,
+        # the host after the @ is the destination. Say so; never show the
+        # password half.
+        note += (
+            " (URL carries userinfo before the @; the host above is the destination)"
+        )
+    return note
+
+
+def scope_for(call: ToolCall, digest: str = "") -> str:
     """What a grant covers, spelled out, in the same shape a pty dialog's scope has.
 
     Deliberately not `subject_for`. A subject is a stable digest so the grant key
-    cannot be confused with display text. This carries the complete arguments for
-    the operator and logs; the key remains exact and machine-oriented.
+    cannot be confused with display text. This carries the arguments for the
+    operator and logs, capped like every other agent-authored string and saying
+    so -- with the digest prefix -- when the cap cuts, because the grant binds
+    the complete call whether or not the card could show it.
     """
-    body = _capped(_call_text(call))
+    # Derive the digest when the caller did not supply one, so a truncated
+    # scope always names what the grant binds (brokerd calls this bare).
+    digest = digest or _subject_digest(subject_for(call, Path(".")))
+    body = _capped(mask_secrets(_call_text(call))[0], digest)
     return f"{call.name.lower()}:{body}" if body else ""
 
 
-def detail_for(call: ToolCall, *, asked_by: str) -> str:
+def detail_for(call: ToolCall, *, asked_by: str, digest: str = "") -> str:
     """Operator-facing description of `call`. Flattened and capped; not escaped.
 
     :param asked_by: who raised the question. "claude" when the CLI's own
         permission system did and cotf is only forwarding it, "cotf" when cotf
         decided this was worth interrupting for. The two mean different things
         about how much thought went into the question, so the operator sees which.
+    :param digest: the grant digest this card would bind, shown (as a prefix)
+        whenever the card cannot show the whole call: a truncation, or a write
+        whose content is bound but not displayed.
     """
+    digest = digest or _subject_digest(subject_for(call, Path(".")))
     body = _call_text(call)
-    described = _flatten(call.text("description"))
+    described = _flat_masked(call.text("description"))
     # The tool name and who asked used to be a prefix here. They moved to the card's
     # headline (`origin`), because repeating them in front of the command pushed the
     # command itself off the first line on a phone -- and the command is the one
-    # thing the operator is actually deciding about.
-    parts = [_capped(body)] if body else []
+    # thing the operator is actually deciding about. The one lead-in kept is
+    # the fetch host: for a URL the destination *is* the decision, and it is
+    # the part a long path/query pushes off the visible line.
+    parts: list[str] = []
+    host_note = _host_note(call)
+    if host_note:
+        parts.append(host_note + " —")
+    if call.name == "WebSearch" and body:
+        parts.append("query:")
+    if body:
+        parts.append(_capped(body, digest))
+    note = _payload_note(call, digest)
+    if note:
+        parts.append(note)
     if described:
-        parts.append(f"({_capped(described)})")
+        described = mask_secrets(described)[0]
+        # The description is agent-authored prose about its own call. Bare
+        # parentheses let it read as cotf's own summary ("(safe cleanup)");
+        # labelling it keeps the operator from mistaking the pitch for the
+        # judgement.
+        parts.append(f"(agent says: {_capped(described, digest)})")
     return " ".join(parts) or f"{asked_by} asked: {call.name}"
+
+
+# Headline budget: a tool name is agent/backend-shaped text and a 500-char
+# one pushes the actual question off the card (and some frontends reject
+# the block outright, turning the ask into a silent deny).
+HEADLINE_LIMIT = 96
 
 
 def origin_label(tool: str, asked_by: str) -> str:
@@ -412,10 +749,30 @@ def origin_label(tool: str, asked_by: str) -> str:
     permission system raised this and cotf is forwarding it verbatim. "asked by
     cotf" is not: cotf is the thing showing you the card, so naming it says nothing
     the operator did not already know. Only the informative half is printed.
+    Flattened (a tool name carrying a newline/bidi must not draw its own
+    headline) and length-capped.
     """
+    name = _flat_masked(tool)[:64].strip() or "tool"
+    if len(_flat_masked(tool)) > 64:
+        name = name[:63] + "…"
     if asked_by == SOURCE_COTF:
-        return tool or "tool"
-    return f"{tool or 'tool'}, asked by {asked_by}"
+        label = name
+    else:
+        label = f"{name}, asked by {_flat_masked(asked_by)[:32]}"
+    return label[:HEADLINE_LIMIT]
+
+
+def _ttl_note(ttl_seconds: float) -> str:
+    """Exact grant lifetime for the card body.
+
+    Frontends render the footer TTL rounded to whole minutes, so a 90s
+    grant reads "2 min" and a 30s grant "0 min" -- the operator approves a
+    lifetime they were not shown. The exact seconds ride in the detail,
+    where no rounding happens, with the reuse scope stated beside them.
+    """
+    ttl = float(ttl_seconds)
+    shown = f"{ttl:.0f}" if ttl == int(ttl) else f"{ttl:g}"
+    return f"(grant TTL exactly {shown}s, reusable only for this exact call)"
 
 
 def request_for(
@@ -426,13 +783,19 @@ def request_for(
     ttl_seconds: float = DEFAULT_TTL_SECONDS,
 ) -> ApprovalRequest:
     """The ApprovalRequest an operator will be shown for `call`."""
+    subject = subject_for(call, workspace)
+    digest = _subject_digest(subject)
     return ApprovalRequest(
         kind="tool",
-        subject=subject_for(call, workspace),
-        detail=detail_for(call, asked_by=asked_by),
+        subject=subject,
+        detail=(
+            detail_for(call, asked_by=asked_by, digest=digest)
+            + " "
+            + _ttl_note(ttl_seconds)
+        ),
         ttl_seconds=ttl_seconds,
         origin=origin_label(call.name, asked_by),
-        scope=scope_for(call),
+        scope=scope_for(call, digest),
     )
 
 
@@ -441,7 +804,83 @@ def request_for(
 # --------------------------------------------------------------------------
 
 
-def worth_asking(call: ToolCall) -> bool:
+# Path roots a read-only program must not touch unasked, beyond the
+# credential stores `policy.is_sensitive_path` already names: the whole of
+# ~/.config (not just the per-tool stores under it), the agent CLIs' own
+# state, and the system account databases. `cat ~/.ssh/id_rsa` is a read;
+# it is not a read an operator should learn about from the transcript.
+_SENSITIVE_EXTRA_ROOTS = (
+    "~/.config",
+    "~/.claude",
+    "~/.codex",
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+)
+
+# Substrings that mark a sensitive path however it was spelled ($HOME/.ssh,
+# a quoted fragment, an unexpanded variable). Over-inclusive on purpose: the
+# cost is one prompt.
+_SENSITIVE_MARKERS = (
+    "/.ssh/",
+    "/.ssh",
+    "/.gnupg/",
+    "/.aws/",
+    "/.config/",
+    "/.claude/",
+    "/.codex/",
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/sudoers",
+)
+
+# git flags that turn a reporting subcommand into a write or an exec, however
+# read-only the subcommand name sounds: `--output` writes the report to a
+# file, `--ext-diff`/`--textconv` run a driver of the repo's choosing, and
+# `--open-files-in-pager` hands paths to a pager command.
+_GIT_WRITE_FLAGS = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager")
+
+
+def _path_candidates(argv: list[str]) -> list[str]:
+    """Argv tokens that could name a path (mirrors policy._path_arguments)."""
+    paths = []
+    for token in argv:
+        if token.startswith("-") and "=" in token:
+            paths.append(token.split("=", 1)[1])
+        elif not token.startswith("-"):
+            paths.append(token)
+    return paths
+
+
+def _touches_sensitive_path(argv: list[str], workspace: Path | None) -> bool:
+    """True if any argument names a credential store or account database."""
+    from claude_on_the_fly import policy
+
+    for candidate in _path_candidates(argv):
+        expanded = candidate.replace("${HOME}", "~").replace("$HOME", "~")
+        if any(marker in expanded for marker in _SENSITIVE_MARKERS):
+            return True
+        if policy.is_sensitive_path(expanded, workspace=workspace):
+            return True
+        target = Path(expanded).expanduser()
+        if not target.is_absolute():
+            target = (workspace or Path.cwd()) / target
+        try:
+            resolved = target.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return True
+        for root in _SENSITIVE_EXTRA_ROOTS:
+            try:
+                root_path = Path(root).expanduser().resolve(strict=False)
+            except (OSError, RuntimeError):
+                return True
+            if resolved == root_path or root_path in resolved.parents:
+                return True
+    return False
+
+
+def worth_asking(call: ToolCall, workspace: Path | None = None) -> bool:
     """True if `call` should reach the operator. Used for codex and nothing else.
 
     **This is a convenience filter, not a security boundary, and it must never be
@@ -459,16 +898,81 @@ def worth_asking(call: ToolCall) -> bool:
 
     Unknown tools and unparseable commands return True. Costing an operator a tap
     is recoverable; not asking is not.
+
+    Three spellings that used to slip the filter are asked about: a program
+    named by path (`./cat`, `/tmp/ls` -- the basename is the attacker's to
+    choose, so any `/` in argv[0] asks), a read-only program pointed at a
+    sensitive path (`cat ~/.ssh/id_rsa`, judged by
+    `policy.is_sensitive_path` plus the roots above), and a read-only git
+    subcommand carrying a writing/exec flag (`git log --output=f`).
     """
     if call.name != "Bash":
         return True
     argv = _segments(call.text("command"))
     if argv is None:
         return True
-    program = Path(argv[0]).name
+    if "/" in argv[0]:
+        return True
+    program = argv[0]
     if program == "git":
-        return not (len(argv) > 1 and argv[1] in _READ_ONLY_GIT)
-    return program not in _READ_ONLY_PROGRAMS
+        if not (len(argv) > 1 and argv[1] in _READ_ONLY_GIT):
+            return True
+        if any(
+            token == flag or token.startswith(flag + "=")
+            for token in argv[2:]
+            for flag in _GIT_WRITE_FLAGS
+        ):
+            return True
+    elif program not in _READ_ONLY_PROGRAMS:
+        return True
+    elif program == "file" and any(
+        token in ("-C", "--compile") or token.startswith("--compile=")
+        for token in argv[1:]
+    ):
+        # `file -C` compiles a magic database: a write wearing a reader's name.
+        return True
+    return _touches_sensitive_path(argv[1:], workspace)
+
+
+def taint_refusal(call: ToolCall, workspace: Path) -> str | None:
+    """Execution-risk taint verdict for a Bash call, or None to proceed.
+
+    Content that arrived from outside (a clone, a download, an attachment)
+    is data, not instructions: running it needs a path+digest approval, not
+    a tool-call tap. The registry decides by mode -- `enforce` returns the
+    refusal reason, `warn` logs and returns None, `off` returns None -- so
+    this is a pure relay of `TaintRegistry.check_execution` over every argv
+    the command string parses to, compound commands included.
+    """
+    if call.name != "Bash":
+        return None
+    command = call.text("command")
+    if not command:
+        return None
+    from claude_on_the_fly.taint import TaintRegistry
+
+    registry = TaintRegistry()
+    argvs: list[list[str]] = []
+    single = _segments(command)
+    if single is not None:
+        argvs.append(single)
+    else:
+        for chunk in re.split(r"[|&;()<>`\n\r]+", command):
+            try:
+                argv = shlex.split(chunk)
+            except ValueError:
+                # The split cuts inside quotes, so `./x.sh "a;b"` leaves
+                # `./x.sh "a`, which does not lex. Skipping it let bash run
+                # ./x.sh unchecked; refusing it would refuse most quoted
+                # commands. Splitting at quotes too only adds words to check.
+                argv = [word for word in re.split(r"[\s'\"]+", chunk) if word]
+            if argv:
+                argvs.append(argv)
+    for argv in argvs:
+        reason = registry.check_execution(argv, cwd=workspace)
+        if reason is not None:
+            return reason
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -484,6 +988,16 @@ DECIDE_PATH = "/decide"
 # keystrokes, out of band.
 NOTIFY_PATH = "/notify"
 
+# Largest decide/notify body accepted. Explicit, and tighter than
+# aiohttp's 1 MiB default: a decision request is a tool name plus its
+# input, and 512 KiB already covers a very large single tool call.
+# Anything bigger is refused by the framework before JSON parsing, so
+# an unauthenticated prober cannot pin memory with an unbounded body
+# the handler would only reject after reading. A legitimate call over
+# the cap fails closed (the shim sees the refusal and the call is
+# denied), never open.
+MAX_REQUEST_BYTES = 512 * 1024
+
 # Who raised the question, which decides whether cotf filters it.
 #
 #   "claude"  the CLI's own permission system did, and it only calls out for the
@@ -492,6 +1006,44 @@ NOTIFY_PATH = "/notify"
 #             or a turn of `ls` and `git status` costs twenty taps.
 SOURCE_CLAUDE = "claude"
 SOURCE_COTF = "cotf"
+
+
+def _token_matches(supplied: str, expected: str) -> bool:
+    """Constant-time token comparison that cannot raise on odd input.
+
+    `hmac.compare_digest` on `str` raises TypeError for non-ASCII, and a
+    header is attacker-shaped bytes decoded latin-1: one `é` in the token
+    header turned a refusal into a 500. Comparing encoded bytes refuses
+    instead. `backslashreplace` keeps lone surrogates (a JSON string can
+    carry one) from raising on encode, identically on both sides.
+    """
+    return bool(supplied) and hmac.compare_digest(
+        supplied.encode("utf-8", "backslashreplace"),
+        expected.encode("utf-8", "backslashreplace"),
+    )
+
+
+class _RedactingAccessLogger(AbstractAccessLogger):
+    """aiohttp access log with any token-shaped path segment cut out.
+
+    The token no longer rides in URLs this service publishes, but a stale
+    client (or a prober) can still put one there, and the default access
+    line would write it to the daemon log verbatim.
+    """
+
+    def log(self, request, response, time):  # type: ignore[no-untyped-def,override]
+        path = request.path_qs
+        segments = [seg for seg in path.split("/") if seg]
+        if len(segments) >= 2 and segments[-1] in ("decide", "notify"):
+            path = "/<redacted>/" + segments[-1]
+        self.logger.info(
+            '%s "%s %s" %d %.3fs',
+            request.remote,
+            request.method,
+            path,
+            response.status,
+            time,
+        )
 
 
 @dataclass
@@ -505,12 +1057,27 @@ class PermissionService:
     Deliberately not an MCP server. MCP framing lives in the shim the backends
     actually spawn, because a hook cannot speak MCP at all and would have needed a
     second door anyway. One HTTP endpoint, two shim modes.
+
+    **Every request must carry this session's token.** The port is loopback, but
+    loopback is shared: any local process -- another session's agent, a web page
+    probing 127.0.0.1, anything that can guess or scan a port -- could otherwise
+    POST a forged `source: claude` decision request, pre-fetch a grant by asking
+    about a call before the agent makes it, or spam /notify into typing at a pty
+    pane. The token is generated per service (so per session), never written to
+    a file, and never logged; it reaches the shim through the spawn environment
+    (see `agent_env`). It does not hide from the session's own
+    agent, whose environment carries it -- the same posture as the command
+    broker's per-turn token. What it closes is everyone else.
     """
 
     broker: ApprovalBroker
     workspace: Path
     ttl_seconds: float = DEFAULT_TTL_SECONDS
     label: str = ""
+    # repr=False: a dataclass repr in a log or traceback must not become the
+    # leak. Generated here, per instance, so a restarted session's old token
+    # is worthless and one chat's token cannot ask in another chat.
+    _token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     # Every decision this service was asked for, ever. Load-bearing rather than
     # telemetry: codex silently skips an untrusted hook and runs the command
     # anyway, so a turn that made tool calls and asked nothing is the signature of
@@ -525,7 +1092,23 @@ class PermissionService:
     # the failures an operator cannot otherwise see: an ERROR in a log file is no
     # use to someone watching a spinner on a phone.
     notify: Callable[[str], Awaitable[None]] | None = None
+    # Privsep: brokerd client for approval_decide precheck/record.
+    # Policy/grant判定 and grant state live in brokerd; the operator
+    # question (Slack/Telegram card via self.broker) stays here, and
+    # its answer is recorded back. None = legacy in-process decision.
+    brokerd_client: Any = field(default=None, repr=False)
+    # Identity this service's grants are bound to, forwarded to brokerd so
+    # a grant recorded for one session/workspace/sender cannot be replayed
+    # by another. Set by the orchestrator per turn; empty = unknown.
+    session_id: str = ""
+    sender_id: str = ""
     _relays: set = field(default_factory=set, repr=False)
+    _relay_task: Any = field(default=None, repr=False)
+    _relay_pending: bool = field(default=False, repr=False)
+    _relay_active: bool = field(default=False, repr=False)
+    _decide_times: Any = field(default_factory=deque, repr=False)
+    _decide_inflight: Any = field(default_factory=dict, repr=False)
+    _last_notice: Any = field(default_factory=dict, repr=False)
     _runner: object = field(default=None, repr=False)
     _port: int | None = field(default=None, repr=False)
 
@@ -540,19 +1123,242 @@ class PermissionService:
         self.ttl_seconds = ttl_seconds
         self.broker.update_timeout(timeout_seconds)
 
+    def rotate_token(self) -> None:
+        """Mint a fresh per-turn token; the previous turn's stops working.
+
+        Called by the orchestrator at turn start (the new value reaches the
+        spawn through `agent_env`) and paired with `revoke_token` at turn
+        end, so a token leaked into a transcript, a file, or a surviving
+        child process cannot ask for approvals between turns -- the same
+        per-turn posture as the command broker's token.
+        """
+        self._token = secrets.token_urlsafe(32)
+
+    def revoke_token(self) -> None:
+        """Invalidate the current token without issuing a usable one."""
+        self._token = secrets.token_urlsafe(32)
+
+    # Decide requests per minute per session before refusing locally.
+    # Generous against a real turn's tool-call rate, tight against a
+    # flood: the check runs BEFORE the brokerd precheck so a burst cannot
+    # spend brokerd/operator attention to earn its refusal.
+    DECIDE_RATE_LIMIT = 120
+    DECIDE_RATE_WINDOW_S = 60.0
+
+    def _rate_limited(self) -> bool:
+        now = time.monotonic()
+        times = self._decide_times
+        while times and now - times[0] >= self.DECIDE_RATE_WINDOW_S:
+            times.popleft()
+        if len(times) >= self.DECIDE_RATE_LIMIT:
+            return True
+        times.append(now)
+        return False
+
     @property
     def base_url(self) -> str:
+        """Loopback base the spawn plumbing appends DECIDE_PATH/NOTIFY_PATH to.
+
+        No token in the URL: URLs end up in logs, error messages and process
+        listings in ways a header does not, and the access log was writing
+        the published form verbatim. The token travels as its own env var
+        (`agent_env`, COTF_APPROVE_TOKEN) and the shim sends it as a header;
+        the sandbox passthrough must name that variable for the shim inside
+        the jail to receive it.
+        """
         return f"http://127.0.0.1:{self.port}"
 
-    async def decide(self, call: ToolCall, source: str) -> tuple[bool, str]:
-        """(allowed, message). The message is only meaningful on a denial.
+    def agent_env(self) -> dict[str, str]:
+        """Spawn env for this service: endpoints plus the token as its own var.
 
-        A `cotf`-sourced call that `worth_asking` declines is allowed without
-        anyone being asked, and says so in the message so the log distinguishes
-        "nobody minded" from "the operator approved it".
+        The only delivery form: endpoints token-free, token as its own
+        variable. The values are secrets-adjacent: hand them to the spawn,
+        never log them.
+        """
+        from claude_on_the_fly import cotf_approve
+
+        root = f"http://127.0.0.1:{self.port}"
+        return {
+            cotf_approve.ENDPOINT_ENV: root + DECIDE_PATH,
+            cotf_approve.NOTIFY_ENV: root + NOTIFY_PATH,
+            TOKEN_ENV: self._token,
+        }
+
+    def _authorized(self, request: object) -> bool:
+        """True when `request` carries this session's token in the header.
+
+        Header only: the path form (`/<token>/decide`) is no longer routed,
+        so a token cannot arrive in a URL this service then logs. The
+        comparison is constant-time over bytes (a non-ASCII guess refuses
+        rather than raising) and the supplied value is never logged -- a
+        wrong-token log line that prints the guess teaches an attacker
+        nothing, but one that prints the *expected* value would end the game.
+        """
+        from aiohttp import web
+
+        assert isinstance(request, web.Request)
+        supplied = request.headers.get(TOKEN_HEADER, "")
+        return _token_matches(supplied, self._token)
+
+    def _refuse_unauthorized(self, request: object, path: str) -> object:
+        """403 for a request without this session's token. Logged, always.
+
+        A silent refusal would make a broken shim indistinguishable from an
+        operator who keeps saying no; a loud one with no token material in it
+        is the record that separates "wiring broke" from "someone is probing".
+        """
+        from aiohttp import web
+
+        logger.warning(
+            "permissions[%s]: refused unauthenticated %s request (missing or "
+            "wrong session token)",
+            self.label,
+            path,
+        )
+        return web.json_response(
+            {"behavior": "deny", "message": "unauthorized"}, status=403
+        )
+
+    async def _brokerd_approval(
+        self,
+        call: ToolCall,
+        source: str,
+        *,
+        phase: str,
+        granted: bool | None = None,
+        ask_nonce: str | None = None,
+    ) -> dict | None:
+        """One approval_decide op; None when brokerd cannot be reached."""
+        client: Any = self.brokerd_client
+        if client is None:
+            return None
+        kwargs: dict[str, Any] = {
+            "tool_use_id": call.tool_use_id,
+            "source": source,
+            "workspace": self.workspace,
+            "phase": phase,
+            "granted": granted,
+            "ttl_seconds": self.ttl_seconds,
+            "ask_nonce": ask_nonce,
+        }
+        # Grant identity: pass session/workspace/sender so brokerd can bind
+        # a grant to who asked, where. A brokerd client that predates the
+        # fields simply does not receive them (signature-checked, so an
+        # old client is tolerated rather than failing every decision);
+        # fail-closed binding is brokerd's side once it accepts them.
+        import inspect
+
+        try:
+            params = inspect.signature(client.approval_decide).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_kwargs = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        for key, value in (
+            ("session_id", self.session_id),
+            ("sender_id", self.sender_id),
+            ("workspace_id", str(self.workspace)),
+        ):
+            if value and (accepts_kwargs or key in params):
+                kwargs[key] = value
+        try:
+            return await asyncio.to_thread(
+                client.approval_decide,  # type: ignore[attr-defined]
+                call.name,
+                call.input,
+                **kwargs,
+            )
+        except Exception:
+            logger.exception(
+                "permissions[%s]: brokerd approval_decide %s failed",
+                self.label,
+                phase,
+            )
+            return None
+
+    async def decide(self, call: ToolCall, source: str) -> tuple[bool, str]:
+        """(allowed, message), joining an identical in-flight question.
+
+        A concurrent duplicate of a call already being decided is a joiner,
+        not a new question: it must not spend decide-rate budget (the
+        global approval budget already exempts joiners; charging them here
+        denied duplicates of a question the operator was already answering,
+        and in privsep mode minted a second brokerd pending ask for one
+        card). Joiners await the leader's exact verdict. Source is part of
+        the key: a `cotf` call below the ask threshold must never answer a
+        `claude`-sourced call that was escalated.
         """
         self.requests_seen += 1
-        if source == SOURCE_COTF and not worth_asking(call):
+        key = (source, subject_for(call, self.workspace))
+        existing = self._decide_inflight.get(key)
+        if existing is not None:
+            return await asyncio.shield(existing)
+        if self._rate_limited():
+            logger.warning(
+                "permissions[%s]: deny %s (decide rate limit, before brokerd)",
+                self.label,
+                call.name,
+            )
+            return False, (
+                "Too many approval requests in a short window; denied. "
+                "Do not retry it in a burst."
+            )
+        future: asyncio.Future[tuple[bool, str]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._decide_inflight[key] = future
+        try:
+            result = await self._decide_once(call, source)
+        except BaseException:
+            if not future.done():
+                future.set_result((False, "approval decision failed; denied"))
+            raise
+        else:
+            if not future.done():
+                future.set_result(result)
+            return result
+        finally:
+            self._decide_inflight.pop(key, None)
+
+    async def _decide_once(self, call: ToolCall, source: str) -> tuple[bool, str]:
+        """One leader decision. See `decide` for the joiner contract."""
+        # Taint before the ask filter and before any standing grant: a
+        # below-threshold spelling (`./downloaded-script` is asked about,
+        # but `python3 ./x.py` under a grant is not) must not become the
+        # way outside content executes. Enforce-mode refusal is a denial,
+        # not a question -- the approval that clears taint is bound to a
+        # path+digest, which this card cannot express.
+        refusal = taint_refusal(call, self.workspace)
+        if refusal is not None:
+            logger.warning(
+                "permissions[%s]: deny %s (%s)", self.label, call.name, refusal
+            )
+            return False, (
+                f"{refusal}. Do not retry it; tell the user what you wanted "
+                "to run and let them approve that exact content."
+            )
+        ask_nonce = None
+        if self.brokerd_client is not None:
+            # Privsep: brokerd makes the policy/grant判定 (taint,
+            # standing grant, ask threshold). Only "ask" reaches the
+            # operator card here, and the answer is recorded back so
+            # the grant lives in brokerd. Brokerd unreachable fails
+            # closed rather than degrading to frontend-only grants.
+            verdict = await self._brokerd_approval(call, source, phase="precheck")
+            if verdict is None:
+                return False, (
+                    "The approval broker (brokerd) is unavailable; denied. "
+                    "Do not retry it."
+                )
+            if verdict.get("behavior") == "allow":
+                return True, str(verdict.get("message") or "approved")
+            if verdict.get("behavior") != "ask":
+                return False, str(verdict.get("message") or "denied by approval policy")
+            ask_nonce = verdict.get("ask_nonce")
+            if not ask_nonce:
+                return False, "approval broker issued no ask nonce; denied."
+        elif source == SOURCE_COTF and not worth_asking(call, self.workspace):
             logger.debug(
                 "permissions[%s]: %s not worth asking about", self.label, call.name
             )
@@ -561,6 +1367,17 @@ class PermissionService:
             call, self.workspace, asked_by=source, ttl_seconds=self.ttl_seconds
         )
         granted = await self.broker.check(request)
+        if self.brokerd_client is not None:
+            recorded = await self._brokerd_approval(
+                call, source, phase="record", granted=granted, ask_nonce=ask_nonce
+            )
+            if granted and (recorded is None or recorded.get("behavior") != "allow"):
+                # The operator said yes but brokerd would not record
+                # it (taint raced in, brokerd died): fail closed.
+                return False, (
+                    "Approval could not be recorded with brokerd; denied. "
+                    "Do not retry it."
+                )
         if granted:
             return True, "approved"
         # Deliberately not "denied by policy": the agent cannot tell the difference
@@ -575,8 +1392,16 @@ class PermissionService:
         from aiohttp import web
 
         assert isinstance(request, web.Request)
+        if not self._authorized(request):
+            return self._refuse_unauthorized(request, DECIDE_PATH)
         try:
             body = await request.json()
+        except web.HTTPRequestEntityTooLarge:
+            # Over MAX_REQUEST_BYTES: fail closed with the real status,
+            # not a JSON-parse 400 the shim might read as retryable.
+            return web.json_response(
+                {"behavior": "deny", "message": "request too large"}, status=413
+            )
         except Exception:
             return web.json_response({"error": "body must be JSON"}, status=400)
         if not isinstance(body, dict):
@@ -587,7 +1412,25 @@ class PermissionService:
             input=raw_input if isinstance(raw_input, dict) else {},
             tool_use_id=str(body.get("tool_use_id") or ""),
         )
-        source = SOURCE_CLAUDE if body.get("source") == SOURCE_CLAUDE else SOURCE_COTF
+        # Source decides whether cotf filters, so it is validated, not coerced:
+        # an unrecognised value is a forged or broken caller, and quietly
+        # reading it as either real source would let it pick its own filtering.
+        # A *missing* source still reads as cotf (the filtered, recoverable
+        # direction) for callers that predate the field.
+        raw_source = body.get("source")
+        if raw_source in (SOURCE_CLAUDE, SOURCE_COTF):
+            source = raw_source
+        elif raw_source in (None, ""):
+            source = SOURCE_COTF
+        else:
+            logger.warning(
+                "permissions[%s]: refused decision request with unknown source %r",
+                self.label,
+                raw_source,
+            )
+            return web.json_response(
+                {"behavior": "deny", "message": "unknown source"}, status=403
+            )
         if not call.name:
             # Fail closed: an unnamed call cannot be classified, and allowing it
             # would make a malformed request the way around the gate.
@@ -600,10 +1443,14 @@ class PermissionService:
     async def start(self, host: str = "127.0.0.1", port: int = 0) -> int:
         from aiohttp import web
 
-        app = web.Application()
+        app = web.Application(client_max_size=MAX_REQUEST_BYTES)
         app.router.add_post(DECIDE_PATH, self._handle)  # ty: ignore[invalid-argument-type]
         app.router.add_post(NOTIFY_PATH, self._handle_notify)  # ty: ignore[invalid-argument-type]
-        runner = web.AppRunner(app)
+        # No `/{token}/decide` route: a credential in the path is a credential
+        # in every access log, proxy log and error message that quotes the
+        # URL. The redacting access logger is the belt to that braces, for
+        # stale clients that still try the old spelling.
+        runner = web.AppRunner(app, access_log_class=_RedactingAccessLogger)
         await runner.setup()
         site = web.TCPSite(runner, host, port)
         await site.start()
@@ -621,6 +1468,24 @@ class PermissionService:
         self._port = None
 
     async def relay_pty_dialog(self) -> bool:
+        """Single-flight wrapper: concurrent notifies coalesce into one
+        extra relay pass instead of N tasks racing to read/answer the
+        same pane (each could type an answer digit)."""
+        if self._relay_active:
+            self._relay_pending = True
+            return False
+        self._relay_active = True
+        try:
+            result = await self._relay_pty_dialog_once()
+            while self._relay_pending:
+                self._relay_pending = False
+                result = await self._relay_pty_dialog_once()
+            return result
+        finally:
+            self._relay_active = False
+            self._relay_pending = False
+
+    async def _relay_pty_dialog_once(self) -> bool:
         """Forward the dialog claude is parked on, then type the answer back.
 
         Returns True when an answer was delivered. An unreadable dialog refuses to
@@ -648,7 +1513,7 @@ class PermissionService:
             ApprovalRequest(
                 kind="tool",
                 subject=dialog.subject,
-                detail=dialog.body,
+                detail=dialog.detail + " " + _ttl_note(self.ttl_seconds),
                 ttl_seconds=self.ttl_seconds,
                 origin=origin_label(dialog.tool, SOURCE_CLAUDE),
                 scope=dialog.scope,
@@ -699,6 +1564,10 @@ class PermissionService:
         """
         if self.notify is None:
             return
+        now = time.monotonic()
+        if now - self._last_notice.get(text, -1e18) < 60.0:
+            return  # same notice already sent this minute; coalesce
+        self._last_notice[text] = now
         try:
             await self.notify(text)
         except Exception:
@@ -718,13 +1587,31 @@ class PermissionService:
         from aiohttp import web
 
         assert isinstance(request, web.Request)
+        # Authenticated like /decide: an unauthenticated notify is a request to
+        # type keystrokes into a live pane, which is exactly the capability a
+        # port-scanning local process must not be able to borrow.
+        if not self._authorized(request):
+            return self._refuse_unauthorized(request, NOTIFY_PATH)
         try:
             body = await request.json()
+        except web.HTTPRequestEntityTooLarge:
+            # Over MAX_REQUEST_BYTES: fail closed with the real status,
+            # not a JSON-parse 400 the shim might read as retryable.
+            return web.json_response(
+                {"behavior": "deny", "message": "request too large"}, status=413
+            )
         except Exception:
             return web.json_response({"error": "body must be JSON"}, status=400)
         if not isinstance(body, dict):
             return web.json_response({"error": "body must be an object"}, status=400)
+        if self._relay_task is not None and not self._relay_task.done():
+            # A relay is already reading/answering the pane. Coalesce this
+            # notify into one follow-up pass rather than spawning a racer;
+            # a notify flood therefore costs one task, not N.
+            self._relay_pending = True
+            return web.json_response({"status": "coalesced"}, status=202)
         task = asyncio.create_task(self.relay_pty_dialog())
+        self._relay_task = task
         # Held so the task is not garbage collected mid-relay, and discarded on
         # completion so a long session does not accumulate them.
         self._relays.add(task)
@@ -810,7 +1697,7 @@ def write_mcp_config() -> Path:
                     }
                 }
             }
-        )
+        ),
     )
     return path
 
@@ -885,6 +1772,44 @@ def codex_argv(resolved: Permissions | None = None) -> list[str]:
         f"timeout={int(resolved.timeout_seconds)}}}]}}]"
     )
     return ["--dangerously-bypass-hook-trust", "-c", hook]
+
+
+# The claude tools that ask their gate whatever their input, under `default` and
+# `manual`. Bash is absent: claude runs read-only commands (`echo`, `cat`, `ls`)
+# without asking, so a Bash call that reached no gate proves nothing. WebFetch is
+# absent too: claude fetches a built-in list of documentation domains unasked.
+_CLAUDE_EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write", "NotebookEdit"})
+# MCP servers cotf itself attaches. Their tools are cotf's plumbing, not calls
+# the model makes on the operator's behalf.
+_COTF_MCP_PREFIX = "mcp__cotf__"
+
+
+def _claude_always_asks(name: str, claude_mode: str) -> bool:
+    if name.startswith("mcp__"):
+        return not name.startswith(_COTF_MCP_PREFIX)
+    # acceptEdits applies edits without asking; that is what the mode is for.
+    return name in _CLAUDE_EDIT_TOOLS and claude_mode != "acceptEdits"
+
+
+def gated_tool_calls(
+    tool_counts: Mapping[str, int], *, backend: str, claude_mode: str
+) -> int:
+    """How many of a turn's tool calls must have reached the gate.
+
+    codex sends every call through its hook, so every call counts. claude asks
+    only about calls it would have prompted a person for, so counting its reads
+    reported a working gate as UNSUPERVISED on every read-only turn. Under
+    `auto` claude's own classifier decides, so no call is certain to ask.
+    """
+    if backend != "claude":
+        return sum(tool_counts.values())
+    if claude_mode == "auto":
+        return 0
+    return sum(
+        count
+        for name, count in tool_counts.items()
+        if _claude_always_asks(name, claude_mode)
+    )
 
 
 def warn_if_ungated(tool_calls: int, requests_seen: int, *, backend: str) -> bool:
@@ -974,6 +1899,40 @@ class Dialog:
     no_key: str
     command: str = ""
     labelled: bool = False
+    # The whole flattened explanation, before the display cap. The grant
+    # subject hashes this, never the capped `body`: hashing the capped text
+    # made two dialogs that differ only past the cap the same grant, so
+    # approving one approved the other. Display still uses the capped form,
+    # whose cut marker carries this text's digest prefix.
+    full_body: str = ""
+    # The option list as read, (key, label) in pane order. Part of the
+    # digest: the same body with renumbered/relabelled options is a
+    # different question, and the answer keystrokes are read from it.
+    options: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def _digest(self) -> str:
+        return _digest(
+            {
+                "tool": self.tool,
+                "body": self.full_body or self.body,
+                "options": list(self.options),
+                "yes": self.yes_key,
+                "no": self.no_key,
+            }
+        )
+
+    @property
+    def detail(self) -> str:
+        """Card text: the body, capped and secret-masked, digest when cut.
+
+        Masking here is the backstop for a Dialog built any way at
+        all; `parse_dialog` already masks the display body before
+        flattening, which is what catches multi-line shapes. The
+        digest binds the unmasked full body, so two dialogs differing
+        only in a credential value are still different grants.
+        """
+        return _capped(mask_secrets(self.body or self.full_body)[0], self._digest)
 
     @property
     def scope(self) -> str:
@@ -984,9 +1943,13 @@ class Dialog:
         for a labelled dialog; anything else gets the text alone rather than a
         prefix that would imply a scope syntax it does not have.
         """
-        text = self.command or self.body
+        text = mask_secrets(self.command or self.body)[0]
         if not text:
             return ""
+        # Cap here as well as at parse time, so a Dialog built any other way
+        # cannot put an unbounded, unmarked truncation on a card: when the
+        # cap cuts, the marker names the digest the grant actually binds.
+        text = _capped(text, self._digest)
         return f"{self.tool.lower()}:{text}" if self.labelled else text
 
     @property
@@ -1001,100 +1964,160 @@ class Dialog:
         over-widen. The operator still sees the full text on the card; the digest is
         what ends up in the grant log.
         """
-        import hashlib
+        return f"pty:{self.tool or 'tool'}:{self._digest}"
 
-        digest = hashlib.sha256(self.body.encode()).hexdigest()[:12]
-        return f"pty:{self.tool or 'tool'}:{digest}"
+
+_DIALOG_FOOTER = re.compile(r"^\s*Esc to cancel\b")
 
 
 def parse_dialog(pane: str) -> Dialog | None:
     """Read a permission dialog out of a captured tmux pane, or None.
 
-    None means "do not answer this". A dialog whose options cannot be resolved
-    unambiguously is one where typing a digit is a guess, and guessing into a live
-    session is how an operator's "no" becomes a standing allow rule.
+    None means "do not answer this". A dialog whose options cannot be
+    resolved unambiguously is one where typing a digit is a guess, and
+    guessing into a live session is how an operator's "no" becomes a
+    standing allow rule.
 
-    The pane is *only* used for the keystroke mapping and for the decorative body.
-    The grant subject comes from the transcript, because a terminal hard-wraps: one
-    real capture broke a file path across two lines mid-sentence, which makes this
-    text unusable for anything that has to be exact.
+    Anchoring: the *last* question line in the pane is the live dialog.
+    Everything above it is scrollback, which is agent-shaped text -- a
+    command that printed a fake dialog (question, options, footer and all)
+    earlier in the turn must not be the one parsed, or the operator is
+    shown the fake body while the keystroke lands on the real dialog
+    underneath. The question must be the whole line, not a substring of a
+    longer one. Options are read only between that question and its
+    ``Esc to cancel`` footer when a footer is present, so option-shaped
+    lines below the footer cannot renumber the answer; a pane captured
+    mid-paint before the footer lands still parses (the blank line ends
+    the list), because refusing every footerless capture would park real
+    dialogs the older shapes produce.
     """
     lines = pane.splitlines()
-    try:
-        question = next(
-            index for index, line in enumerate(lines) if _DIALOG_QUESTION in line
-        )
-    except StopIteration:
+    questions = [
+        index
+        for index, line in enumerate(lines)
+        if _flatten(line, mark_edges=False).strip() == _DIALOG_QUESTION
+    ]
+    if not questions:
         return None
+    question = questions[-1]
+    footer = next(
+        (
+            index
+            for index in range(question + 1, len(lines))
+            if _DIALOG_FOOTER.match(lines[index])
+        ),
+        len(lines),
+    )
 
     options: dict[str, str] = {}
     last_key = ""
-    for line in lines[question + 1 :]:
+    for line in lines[question + 1 : footer]:
         match = _OPTION_RE.match(line)
         if match is not None:
             last_key = match.group(1)
-            options[last_key] = match.group(2)
+            if last_key in options:
+                # The same digit twice is two different answers to one
+                # keystroke. Ambiguous means unanswerable.
+                return None
+            options[last_key] = _flatten(match.group(2))
             continue
         if not options:
             continue
-        # A blank line ends the list. The footer ("Esc to cancel...") follows one,
-        # so this stops before it without having to recognise its wording.
+        # A blank line ends the list. The footer follows one, so this
+        # stops before it even when the footer wording changes.
         if not line.strip():
             break
-        # Otherwise this is the previous option's label wrapped onto a second
-        # line, which the terminal does for a long one: a widen-scope option
-        # naming a full path is the common case. Treating it as the end of the
-        # list -- which is what "stop at the first non-option line" did -- dropped
-        # every option after it, so `No` went missing and the whole dialog became
-        # unanswerable. Measured on a real pane: `2. Yes, and don't ask again
-        # for: chmod 700 <path>` wrapped, and `3. No` below it was never read.
-        options[last_key] = f"{options[last_key]} {line.strip()}"
+        # Otherwise this is the previous option's label wrapped onto a
+        # second line, which the terminal does for a long one: a
+        # widen-scope option naming a full path is the common case.
+        # Treating it as the end of the list dropped every option after
+        # it, so `No` went missing and the whole dialog became
+        # unanswerable. Measured on a real pane.
+        options[last_key] = (
+            f"{options[last_key]} {_flatten(line, mark_edges=False).strip()}"
+        )
 
-    yes_key = no_key = ""
+    yes_keys: list[str] = []
+    no_keys: list[str] = []
     for key, label in options.items():
         if _WIDENING.match(label):
             continue
         lowered = label.lower()
-        if lowered.startswith("yes") and not yes_key:
-            yes_key = key
-        elif lowered.startswith("no") and not no_key:
-            no_key = key
-    if not yes_key or not no_key:
+        if lowered.startswith("yes"):
+            yes_keys.append(key)
+        elif lowered.startswith("no"):
+            no_keys.append(key)
+    if len(yes_keys) != 1 or len(no_keys) != 1:
         return None
+    yes_key, no_key = yes_keys[0], no_keys[0]
 
-    # Everything between the dialog's own header and the question. Deliberately not
-    # cleverer than that: a rule like "just the last line" would have dropped two
-    # thirds of a wrapped sensitive-file explanation.
-    start = 0
+    # Everything between the dialog's own header and the question, never
+    # reaching above the previous dialog's footer/question in scrollback.
+    floor = 0
     for index in range(question - 1, -1, -1):
+        if _DIALOG_FOOTER.match(lines[index]) or (
+            _flatten(lines[index], mark_edges=False).strip() == _DIALOG_QUESTION
+        ):
+            floor = index + 1
+            break
+    start = floor
+    for index in range(question - 1, floor - 1, -1):
         if set(lines[index].strip()) <= {"─", ""} and lines[index].strip():
             start = index + 1
             break
     explanation = lines[start:question]
-    # The header is the dialog's first line, e.g. " Bash command" or " Claude
-    # requested permissions to edit". Only the leading word is useful, and only for
-    # labelling; nothing is decided from it.
-    header = _flatten(explanation[0]) if explanation else ""
+    # The header is the dialog's first nonblank line, e.g. " Bash command".
+    header_index = next((i for i, line in enumerate(explanation) if line.strip()), None)
+    header = (
+        _flatten(explanation[header_index], mark_edges=False).strip()
+        if header_index is not None
+        else ""
+    )
     tool = header.split()[0] if header else ""
-    # Drop the header only when it is *nothing but* a label, i.e. "Bash command".
-    # The tool name is on the card's headline now, so repeating it cost the first
-    # line of the body -- which is where the command is. Any other header carries
-    # meaning ("Claude requested permissions to edit" is the verb of the sentence
-    # its next line completes) and is kept, or the body would lose its subject.
+    # Drop the header only when it is *nothing but* a label, i.e. "Bash
+    # command". Any other header carries meaning and is kept.
     labelled = _HEADER_IS_JUST_A_LABEL.match(header) is not None
-    said = explanation[1:] if labelled else explanation
-    body = _capped(_flatten(" ".join(said)))
-    return Dialog(
+    said = (
+        explanation[header_index + 1 :]
+        if labelled and header_index is not None
+        else explanation
+    )
+    full_body = _flatten(
+        " ".join(line.strip() for line in said if line.strip()),
+        mark_edges=False,
+    ).strip()
+    dialog = Dialog(
         tool=tool,
-        body=body,
-        command=_deepest_indented(said),
+        body="",
+        command="",
         labelled=labelled,
         yes_key=yes_key,
         no_key=no_key,
+        full_body=full_body,
+        options=tuple(options.items()),
+    )
+    # Display body is masked on the raw lines (multi-line shapes
+    # intact), then flattened; full_body above stays unmasked for the
+    # digest alone and is never rendered when body exists.
+    masked_body = _flatten(
+        mask_secrets("\n".join(line.strip() for line in said if line.strip()))[
+            0
+        ].replace("\n", " "),
+        mark_edges=False,
+    ).strip()
+    return Dialog(
+        tool=tool,
+        body=_capped(masked_body, dialog._digest),
+        command=_deepest_indented(said, dialog._digest),
+        labelled=labelled,
+        yes_key=yes_key,
+        no_key=no_key,
+        full_body=full_body,
+        options=tuple(options.items()),
     )
 
 
-def _deepest_indented(lines: list[str]) -> str:
+def _deepest_indented(lines: list[str], digest: str = "") -> str:
     """The most-indented run of `lines`, flattened. "" if there is nothing to take.
 
     claude draws the command indented under the dialog header and the escalation
@@ -1114,14 +2137,17 @@ def _deepest_indented(lines: list[str]) -> str:
     if not indents:
         return ""
     deepest = max(indents)
+    raw = "\n".join(
+        line.strip()
+        for line in lines
+        if line.strip() and len(line) - len(line.lstrip()) == deepest
+    )
     return _capped(
         _flatten(
-            " ".join(
-                line
-                for line in lines
-                if line.strip() and len(line) - len(line.lstrip()) == deepest
-            )
-        )
+            mask_secrets(raw)[0].replace("\n", " "),
+            mark_edges=False,
+        ).strip(),
+        digest,
     )
 
 
@@ -1231,6 +2257,24 @@ async def answer_dialog(session: str, dialog: Dialog, *, allowed: bool) -> bool:
     end normally -- and is also the only way the reason reaches the model, since a
     keystroke carries no text.
     """
+    # Re-read and re-parse immediately before typing. The operator may
+    # have taken minutes to answer; in that window the pane can have moved
+    # to a *different* dialog (the first timed out, a second call asked),
+    # and typing the old digit into the new question approves something
+    # nobody was shown. Digest (body + options + keys) must match exactly.
+    current = parse_dialog(await capture_pane(session))
+    if (
+        current is None
+        or current._digest != dialog._digest
+        or current.yes_key != dialog.yes_key
+        or current.no_key != dialog.no_key
+    ):
+        logger.error(
+            "permissions: dialog in %s changed (or vanished) before the "
+            "answer was typed; sending nothing",
+            session,
+        )
+        return False
     key = dialog.yes_key if allowed else dialog.no_key
     code, _ = await _tmux("send-keys", "-t", session, key, session=session)
     if code != 0:
@@ -1334,9 +2378,12 @@ def write_pty_settings() -> Path:
     """
     import json
 
+    from claude_on_the_fly.logs import ensure_private_dir, write_private_text
+
     path = pty_settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    ensure_private_dir(path.parent)
+    write_private_text(
+        path,
         json.dumps(
             {
                 "hooks": {
@@ -1354,7 +2401,7 @@ def write_pty_settings() -> Path:
                     ]
                 }
             }
-        )
+        ),
     )
     return path
 

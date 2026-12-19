@@ -36,9 +36,55 @@
 ;; -- Process & system essentials (mirrors fs-allow-reads.sb) --
 (allow process-exec)
 (allow process-fork)
-(allow process-info*)
-(allow signal)
-(allow mach*)
+;; Process introspection and signalling stop at this sandbox. The unfiltered
+;; forms let a jailed turn enumerate every process on the host -- cmdlines
+;; included, which is where a prompt or a token passed as an argument sits --
+;; and signal the daemon, the tmux server, and every other thread's turn.
+;; `same-sandbox` is the closest SBPL spelling of "this turn's own process
+;; tree": the agent and the children it forks share the sandbox, nothing
+;; outside it does. process-info is narrower still, self only, so even a
+;; sibling child is not inspectable; a turn that needs to poll its children
+;; still has waitpid and signal 0, which the signal rules below cover.
+(allow process-info* (target self))
+(allow signal (target self))
+(allow signal (target same-sandbox))
+;; Mach lookup is an allowlist, not a blanket grant. A mach service is a
+;; capability channel to a daemon running outside this sandbox, and several
+;; of them undo the jail outright: LaunchServices opens applications
+;; unsandboxed, the security server answers keychain queries the jail overlay
+;; denies as files, FSEvents reports on paths the turn was never granted,
+;; mDNSResponder takes DNS queries -- names included -- around the egress
+;; deny, distributed notifications signal other sandboxes, and the pasteboard
+;; is a read/write channel to whatever the operator last copied. None of
+;; those is named below, and neither are mach-register or the privileged
+;; mach operations, which stay denied by omission.
+;;
+;; What is named is the infrastructure a CLI turn cannot start or work
+;; without, each entry a lookup-only system daemon:
+;;   opendirectoryd / DirectoryService -- uid, gid and user-name resolution
+;;   bsd.dirhelper                     -- per-user temp/cache directories
+;;   cfprefsd.agent                    -- preference reads (the write side
+;;                                        stays denied: only
+;;                                        user-preference-read is granted)
+;;   system.logger / logd / diagnosticd -- os_log and asl
+;;   trustd.agent                      -- TLS certificate trust evaluation;
+;;                                        the turn's TLS to its model host
+;;                                        is end-to-end through the egress
+;;                                        proxy, so this is on that path
+;;   SystemConfiguration.configd       -- resolver and proxy configuration
+;; Adding a service here is granting the turn a channel to that daemon;
+;; treat it with the same suspicion as a filesystem grant.
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.system.DirectoryService.libinfo_v1")
+  (global-name "com.apple.bsd.dirhelper")
+  (global-name "com.apple.cfprefsd.agent")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.diagnosticd")
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.SystemConfiguration.configd"))
 (allow sysctl*)
 (allow ipc-posix-shm*)
 (allow ipc-posix-sem*)
@@ -121,7 +167,7 @@
 ;; It lives outside the workspace, so deny-most makes it opaque along with the
 ;; rest of $HOME unless it is granted back. Scoped to memory/ so the sibling .env
 ;; and logs/ stay unreadable.
-(allow file-read* (subpath (string-append (param "_DATA_DIR") "/memory")))
+(allow file-read* (subpath (string-append (param "_DATA_DIR") "/memory/knowledge")))
 ;; The agent's own uv cache. Written by it, so it has to be readable back, and it
 ;; lives under the data dir this profile makes opaque. See the write grant below
 ;; for why it is not the operator's cache.
@@ -280,8 +326,10 @@
 ;; can move it outside $HOME where the rule above reaches nothing. Every claude
 ;; re-grant below is written against this param for the same reason.
 (deny file-write* (subpath (param "_CLAUDE_CONFIG")))
-(allow file-write* (literal (string-append (param "_HOME") "/.claude.json")))
-(allow file-write* (literal (string-append (param "_CLAUDE_CONFIG") "/.claude.json")))
+;; ~/.claude.json is NOT writable: it holds global MCP server
+;; definitions, so a turn writing it registers tool servers every
+;; later run loads. jail.sb denies the write after both bases;
+;; Linux binds a per-session copy instead, which seatbelt cannot.
 ;; The denies above cover projects/, where the claude CLI writes the session JSONL
 ;; that makes resume work, and its per-project memory directory. The CLI is the
 ;; jailed process, so it was denied both. Turns still completed, which is why this
@@ -347,6 +395,8 @@
 (allow file-write*
   (subpath (string-append (param "_CODEX_OPERATOR_HOME") "/plugins/.remote-plugin-install-staging")))
 (allow file-write* (literal (string-append (param "_CODEX_OPERATOR_HOME") "/models_cache.json")))
+;; `ollama launch codex` rewrites its model catalog here on every launch.
+(allow file-write* (literal (string-append (param "_CODEX_OPERATOR_HOME") "/model.json")))
 (allow file-write* (literal (string-append (param "_CODEX_OPERATOR_HOME") "/version.json")))
 (allow file-write* (literal (string-append (param "_CODEX_OPERATOR_HOME") "/installation_id")))
 ;; The agent's own OAuth credential. Denying the *write* protects nothing: the read
@@ -369,7 +419,7 @@
 (allow file-write* (subpath (string-append (param "_DATA_DIR") "/uv-cache")))
 (allow file-write* (subpath (string-append (param "_HOME") "/.ollama")))
 (allow file-write* (subpath (string-append (param "_HOME") "/.Trash")))
-(allow file-write* (subpath (string-append (param "_DATA_DIR") "/memory")))
+(allow file-write* (subpath (string-append (param "_DATA_DIR") "/memory/knowledge")))
 ;; The pane socket, see the read grant. tmux writes to the socket file and creates
 ;; its lock beside it, so read alone leaves the pane unreachable.
 (allow file-write* (subpath (string-append (param "_DATA_DIR") "/panes")))
@@ -392,6 +442,30 @@
 (deny file-write* (literal (string-append (param "_PROJECT_DIR") "/.mcp.json")))
 (deny file-write* (subpath (string-append (param "_PROJECT_DIR") "/.vscode")))
 (deny file-write* (subpath (string-append (param "_PROJECT_DIR") "/.idea")))
+(deny file-write* (literal (string-append (param "_PROJECT_DIR") "/.claude/settings.json")))
+(deny file-write* (literal (string-append (param "_PROJECT_DIR") "/.claude/settings.local.json")))
+(deny file-write* (subpath (string-append (param "_PROJECT_DIR") "/.claude/skills")))
+(deny file-write* (subpath (string-append (param "_PROJECT_DIR") "/.claude/agents")))
+(deny file-write* (subpath (string-append (param "_PROJECT_DIR") "/.claude/commands")))
+(deny file-write* (subpath (string-append (param "_PROJECT_DIR") "/.codex")))
+(deny file-write* (subpath (string-append (param "_PROJECT_DIR") "/.agents/skills")))
+(deny file-write* (literal (string-append (param "_PROJECT_DIR") "/.envrc")))
+(deny file-write* (literal (string-append (param "_PROJECT_DIR") "/.pre-commit-config.yaml")))
+(deny file-write* (literal (string-append (param "_PROJECT_DIR") "/.pre-commit-config.yml")))
+
+;; The same denies at any depth, plus the .git node itself: renaming
+;; .git away, editing hooks/config under the new name and renaming it
+;; back matches neither literal above, and a nested repository's
+;; hooks are run by the operator's next git command there. Project
+;; agent config (.claude/settings*.json, skills/agents/commands,
+;; .codex/, .agents/skills), .envrc and pre-commit config execute or
+;; instruct on a later run, so they are denied wherever they sit.
+;; Existing repositories are protected dynamically: the root's hooks/config
+;; by the rules above, nested ones by rules sandbox.py appends at spawn. That
+;; keeps `git init` working in the workspace, as it does under Linux; a new
+;; repository is picked up by the next spawn's scan.
+(deny file-write* (require-all (subpath (param "_PROJECT_DIR"))
+  (regex "/(\\.claude/(settings[^/]*\\.json$|(skills|agents|commands)(/|$))|\\.codex(/|$)|\\.agents/skills(/|$)|\\.envrc$|\\.pre-commit-config\\.ya?ml$|\\.mcp\\.json$|\\.(bashrc|zshrc|gitconfig)$|\\.(vscode|idea)(/|$))")))
 
 ;; ---------------------------------------------------------------------------
 ;; -- Operator write grants (COTF_SANDBOX_WRITE_PATHS, capped at 6) --
@@ -461,6 +535,14 @@
 (allow file-write* (subpath (param "_UNPROTECT_4")))
 (allow file-write* (subpath (param "_UNPROTECT_5")))
 (allow file-write* (subpath (param "_UNPROTECT_6")))
+
+;; Project-config denies inside operator write grants, any depth.
+(deny file-write* (require-all (subpath (param "_WRITE_1")) (regex "/(\\.claude/(settings[^/]*\\.json$|(skills|agents|commands)(/|$))|\\.codex(/|$)|\\.agents/skills(/|$)|\\.envrc$|\\.pre-commit-config\\.ya?ml$|\\.mcp\\.json$|\\.(bashrc|zshrc|gitconfig)$|\\.(vscode|idea)(/|$))")))
+(deny file-write* (require-all (subpath (param "_WRITE_2")) (regex "/(\\.claude/(settings[^/]*\\.json$|(skills|agents|commands)(/|$))|\\.codex(/|$)|\\.agents/skills(/|$)|\\.envrc$|\\.pre-commit-config\\.ya?ml$|\\.mcp\\.json$|\\.(bashrc|zshrc|gitconfig)$|\\.(vscode|idea)(/|$))")))
+(deny file-write* (require-all (subpath (param "_WRITE_3")) (regex "/(\\.claude/(settings[^/]*\\.json$|(skills|agents|commands)(/|$))|\\.codex(/|$)|\\.agents/skills(/|$)|\\.envrc$|\\.pre-commit-config\\.ya?ml$|\\.mcp\\.json$|\\.(bashrc|zshrc|gitconfig)$|\\.(vscode|idea)(/|$))")))
+(deny file-write* (require-all (subpath (param "_WRITE_4")) (regex "/(\\.claude/(settings[^/]*\\.json$|(skills|agents|commands)(/|$))|\\.codex(/|$)|\\.agents/skills(/|$)|\\.envrc$|\\.pre-commit-config\\.ya?ml$|\\.mcp\\.json$|\\.(bashrc|zshrc|gitconfig)$|\\.(vscode|idea)(/|$))")))
+(deny file-write* (require-all (subpath (param "_WRITE_5")) (regex "/(\\.claude/(settings[^/]*\\.json$|(skills|agents|commands)(/|$))|\\.codex(/|$)|\\.agents/skills(/|$)|\\.envrc$|\\.pre-commit-config\\.ya?ml$|\\.mcp\\.json$|\\.(bashrc|zshrc|gitconfig)$|\\.(vscode|idea)(/|$))")))
+(deny file-write* (require-all (subpath (param "_WRITE_6")) (regex "/(\\.claude/(settings[^/]*\\.json$|(skills|agents|commands)(/|$))|\\.codex(/|$)|\\.agents/skills(/|$)|\\.envrc$|\\.pre-commit-config\\.ya?ml$|\\.mcp\\.json$|\\.(bashrc|zshrc|gitconfig)$|\\.(vscode|idea)(/|$))")))
 ;; A dotenv inside a write grant stays unwritable, not merely unreadable. The
 ;; read deny at the end of this file already hides it; without these, a turn
 ;; could still truncate or overwrite the operator's token file in a tree they

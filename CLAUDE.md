@@ -5,7 +5,7 @@ Experimental project that spawns Claude Code with `--permission-mode bypassPermi
 ## Stack
 
 - Python 3.12+, [uv](https://docs.astral.sh/uv/) (never pip)
-- Two agent backends: `claude` (default), `codex` — see `src/claude_on_the_fly/agent.py` for dispatch
+- Agent backends: `claude` (default), `codex`, and `stub` (scripted, test-only, gated by `COTF_ALLOW_STUB=1` outside pytest) — see `src/claude_on_the_fly/agent.py` for dispatch
 - `prek` for hooks, `ruff` + `ruff-format` for lint/format, `ty` for typecheck, `pytest` + `pytest-asyncio` (asyncio_mode=auto)
 
 ## Layout
@@ -13,35 +13,60 @@ Experimental project that spawns Claude Code with `--permission-mode bypassPermi
 ```
 src/claude_on_the_fly/
   agent.py             # Backend dispatch + Response + shared helpers
-  backends/            # claude.py, codex.py
+  backends/            # claude.py, codex.py, stub.py (scripted, COTF_ALLOW_STUB-gated)
   transcript.py        # Cross-backend conversation handoff
   pricing.py           # OpenRouter-backed price table (codex)
   logs.py              # Log naming (<role>-<host>-<date>), rollover, retention
+  audit.py             # Replay past transcripts against jail/broker policy (audit-before-jailing)
   orchestrator.py      # Shared session/queue layer for chat frontends
   button_presses.py    # Press ledger and start-up marker for suggestion taps
   migration.py         # Folds a pre-shared-workspace thread directory into its workspace
   interim.py           # Mid-turn progress: coalescing + rate limiting for one turn
   model_command.py     # The $model / /model command: grammar, catalogue checks, wording
+  accounts.py          # Named CLI account profiles; account_fallback.py: quota fallback
+  codex_auth.py        # ChatGPT-login broker route; codex_state.py: per-workspace homes
   broker.py            # Loopback credential broker (keeps API keys out of the agent)
+  brokerd.py           # Privsep broker process (default): credentials/commands/grants
   egress.py            # CONNECT proxy gating outbound HTTPS by destination host
   commands.py          # Runs credentialed CLIs outside the sandbox via PATH shims
   approvals.py         # Runtime permission grants (ask the operator, then widen)
   permissions.py       # Tool-call approvals: config, subjects, per-backend wiring
   cotf_approve.py      # Shim a sandboxed backend runs to ask (MCP or hook)
+  policy.py            # Unified allow/ask/deny manifest, dual-read with legacy sections
+  taint.py             # Execution-risk taint registry + cotf-taint CLI (not a boundary)
+  claims.py            # Claim-style memory store + cotf-claims CLI (digest-approved)
+  output_sanitize.py   # Untrusted-output sanitizer: control strip, secret mask, fencing
+  parse_sandbox.py     # One-shot jail for parsing untrusted files (fail-closed)
+  verified_reply.py    # Digest-pinned formatter reproduction (parse-sandbox caller)
+  limits.py            # Cross-process concurrent-turn cap (state/limits slot pool)
+  cli_contract.py      # Installed claude/codex/ollama version vs verified range
+  checks.py            # Doctor/posture checks; preflight.py: startup gates
   settings.py          # config.yaml (all settings, re-read on save); .env is secrets only
   envfile.py           # Reads DATA_DIR/.env the way a spawned daemon receives it (file wins)
-  sandbox.py           # Spawn-time env curation + seatbelt jail wrapping
-  tmux.py              # Hosts a turn in a private tmux server; captures the pane
+  sandbox.py           # Spawn-time env curation + jail wrapping (dispatch)
+  sandbox_linux.py     # bubblewrap jail; sandbox_macos.py: seatbelt jail
+  sandbox_profiles.py  # Named sandbox profiles; sandbox_routes.py: per-workload modes
+  sandbox_ops.py       # Broker refusal/started signals; sandbox_verify.py: probes
+  sandbox_cli.py       # `claude-tui sandbox plan|verify`; sandbox_replay.py: replay
+  netns_relay.py       # Bridges broker/proxy loopback ports into the Linux netns
+  pty_install.py       # claude-pty install/refresh; quota.py: provider quota reads
+  tmux.py              # Hosts a turn on cotf's shared tmux server; captures the pane
   turns.py             # Durable record of unanswered chat turns (restart recovery)
+  workspace_retention.py # Daily workspace sweep (on by default, 30 days)
+  heartbeat.py         # Daemon heartbeat/instance lock; watchdog.py: stale restart
+  event_dedupe.py      # Processed-event ledger; source_event.py: Slack provenance
+  slack_*.py           # manifest, mrkdwn, decisions, watermarks, failed events
   upgrade.py           # Resolves how this install updates, and runs it
   protocol.py          # Frontend protocol (add new interfaces here)
   cron.py              # Cron producer daemon — runs shell, enqueues Jobs
   slack.py             # telegram.py
   jobs/                # Background-job daemon (claim/run/notify)
-    core.py            # Job + the four ports the worker depends on
-    file_queue.py      # JobQueue Protocol implementations live here
+    core.py            # Job + the ports the worker depends on
+    file_queue.py      # HMAC-signed maildir queue (quarantine, dead-letter)
     keys.py            # job key -> filename / workspace segment
     key_state.py       # per-key backoff + no-progress memory
+    brokers.py         # Job brokers: every ask is DenyAllGate (refused, not queued)
+    agent_runner.py    # Runs one job's agent turn; notifiers.py/alerts.py: delivery
     ...
 ```
 
@@ -123,7 +148,12 @@ Settings live in `~/.claude-on-the-fly/config.yaml`; `.env` holds credentials an
    environment-variable name readers use. Set `sep` if it is a list.
 2. Document it in the bundled `config.yaml`, commented out. Defaults belong in the code
    that reads the setting, not in the template — an absent key means "whatever this
-   build does". `permissions:` is the exception and ships real values.
+   build does". The exceptions ship real values because the safe value must reach
+   existing installs through the bundled merge (`settings.DEFAULTED_SECTIONS`:
+   egress, commands, permissions, sandbox, limits). A new-install-only posture
+   instead goes in `seed_operator_settings`, which rewrites the seeded copy and
+   never touches an existing operator file. Document the flip and its opt-out in
+   `docs/how-to/upgrade-safely.md` either way.
 3. Read it with `settings.get(NAME, default)`, which is a drop-in for
    `os.environ.get`. Never bind one to a module constant: that cannot see a value
    `envfile.load_into_process()` sets after import, nor a later edit to the file. That

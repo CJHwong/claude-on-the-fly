@@ -708,6 +708,7 @@ class TestAggregators:
             "backend",
             "binaries",
             "commands",
+            "posture",
         }
 
     def test_check_all_uses_os_environ_by_default(self, monkeypatch):

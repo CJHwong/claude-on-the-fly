@@ -11,6 +11,13 @@ to the operator account. Restart affected daemons after changing it.
 | `JOBS_SLACK_TOKEN` | Optional jobs override | Token used to post job results |
 | `LOG_LEVEL` | All daemons | `DEBUG`, `INFO`, `WARNING`, or `ERROR`; default `INFO` |
 | `COTF_DATA_DIR` | All daemons | Data directory instead of `~/.claude-on-the-fly`; must be set in the real environment, see below |
+| `ANTHROPIC_API_KEY` | Claude backend (sandbox off), broker provisioning | Anthropic API key. The supported Claude credential; subscription OAuth is not supported (see README) |
+| `OPENAI_API_KEY` | Codex backend (sandbox off), broker provisioning | OpenAI API key, the broker-covered alternative to a ChatGPT login |
+| `COTF_ALLOW_STUB` | Test/development only | `1`/`true`/`yes` permits selecting the scripted `stub` backend outside the test suite; without it that selection is refused. Never set it in production |
+| `COTF_LIMITS_STATE_DIR` | Multi-data-dir installs | Absolute path to a shared `limits.max_concurrent_turns` slot pool; every daemon must set the same value or each data dir caps separately |
+| `COTF_CLAIMS_ROOT` | `cotf-claims` | Claim store directory instead of `<data dir>/state/claims` |
+| `CLAUDE_CONFIG_DIR` / `CODEX_HOME` | Agent CLIs | The CLIs' own config/credential trees; set them when a second data dir also needs isolated CLI logins |
+| `OLLAMA_HOST` | Ollama mode | Where the local Ollama server listens, when not the CLI's default |
 
 ### Multiple daemons on one machine
 
@@ -33,9 +40,14 @@ second daemon needs those isolated too.
 Use a bot token for `JOBS_SLACK_TOKEN`. If the worker inherits a user token, it posts
 as that user and the Slack frontend can ingest the result as a new request.
 
-Model API keys may be inherited directly when sandboxing is off. Under `sandbox.mode:
+Model API keys may be inherited directly when sandboxing is off — which is
+also the posture where the agent process holds them. Under `sandbox.mode:
 env` or `jail`, provision supported keys in the host keychain so the credential broker
-can inject them upstream. For Claude on macOS:
+(in `cotf-brokerd` by default; `broker.privsep: legacy` keeps it in the
+frontend) can inject them upstream, and the agent environment is scrubbed of
+token-like variables. Claude subscription OAuth is not a supported credential
+here (see README); Codex's ChatGPT login is a separate arrangement, brokered
+only with `agent.codex.chatgpt_via_broker`. For Claude on macOS:
 
 ```bash
 security add-generic-password -a "$USER" -s cotf-anthropic -w "<key>" -U

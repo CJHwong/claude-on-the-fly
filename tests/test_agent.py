@@ -2095,11 +2095,12 @@ class TestEnsurePersona:
         assert not (workspace / "CLAUDE.md").is_symlink()
         assert not (workspace / "AGENTS.md").is_symlink()
 
-    def test_a_real_file_is_left_alone_when_nothing_resolves(
+    def test_a_real_file_is_quarantined_when_nothing_resolves(
         self, tmp_path: Path
     ) -> None:
-        """Only links into DATA_DIR are ours. A CLAUDE.md the agent wrote in its own
-        workspace is content, and deleting it would be data loss."""
+        """An unconfigured CLAUDE.md is standing orders no operator wrote:
+        it is quarantined (content preserved), not left to steer the
+        next run and not deleted."""
         workspace = tmp_path / "ws"
         workspace.mkdir()
         (workspace / "CLAUDE.md").write_text("written by the agent")
@@ -2107,9 +2108,14 @@ class TestEnsurePersona:
         with patch("claude_on_the_fly.agent.DATA_DIR", tmp_path):
             ensure_persona(workspace)
 
-        assert (workspace / "CLAUDE.md").read_text() == "written by the agent"
+        assert not (workspace / "CLAUDE.md").exists()
+        quarantined = list((workspace / ".cotf-quarantine").glob("CLAUDE.md.*"))
+        assert len(quarantined) == 1
+        assert quarantined[0].read_text() == "written by the agent"
 
-    def test_a_link_outside_data_dir_is_left_alone(self, tmp_path: Path) -> None:
+    def test_a_link_outside_data_dir_is_removed_when_unconfigured(
+        self, tmp_path: Path
+    ) -> None:
         elsewhere = tmp_path / "elsewhere.md"
         elsewhere.write_text("not ours")
         data_dir = tmp_path / "data"
@@ -2121,7 +2127,9 @@ class TestEnsurePersona:
         with patch("claude_on_the_fly.agent.DATA_DIR", data_dir):
             ensure_persona(workspace)
 
-        assert (workspace / "CLAUDE.md").is_symlink()
+        # Unconfigured persona link removed; its target is untouched.
+        assert not (workspace / "CLAUDE.md").is_symlink()
+        assert elsewhere.read_text() == "not ours"
 
 
 # ---------------------------------------------------------------------------
@@ -3365,11 +3373,17 @@ class TestResumeSystemPrompt:
         cmd = mock.call_args_list[0][0][1]
         assert "--session-id" in cmd
         assert "--system-prompt-file" in cmd
-        # Not the inline flag: the prompt is a file in the workspace, 0600,
-        # readable by the CLI while it starts and by nobody else.
+        # Not the inline flag: the prompt is a staged file, 0600,
+        # readable by the CLI while it starts and by nobody else. It
+        # lives outside the agent-writable workspace (a lingering turn
+        # could swap a workspace file before the CLI reads it), in a
+        # private per-turn directory under DATA_DIR/jail/prompts.
         assert "--system-prompt" not in cmd
         assert staged.text.startswith("You are an autonomous assistant")
-        assert Path(staged.path).parent == workspace
+        assert Path(staged.path).parent != workspace
+        assert (
+            Path(staged.path).parent.parent == agent_mod.DATA_DIR / "jail" / "prompts"
+        )
         assert staged.mode == 0o600
         # And gone once the turn is over.
         assert not Path(staged.path).exists()
@@ -4636,7 +4650,7 @@ class TestAttachmentHandoffRefusesWhatItCannotVouchFor:
     def test_a_failed_write_leaves_no_temp_file_behind(self, tmp_path, monkeypatch):
         dest = tmp_path / "out.bin"
 
-        def boom(_src, _dst):
+        def boom(_src, _dst, **_kwargs):
             raise OSError("read-only filesystem")
 
         monkeypatch.setattr(agent_mod.os, "replace", boom)

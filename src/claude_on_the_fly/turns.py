@@ -61,6 +61,17 @@ DEFAULT_TTL_S = 30 * 60
 # `key_state`'s answer to the same problem.
 MAX_REPLAYS = 2
 
+# Journal bounds (D13). The file was rewritten whole on every mutation with
+# no ceiling on entries or bytes, so a flood of accepted-but-unanswered
+# turns (or one giant paste per turn) grew it — and the rewrite cost —
+# without limit. Writes keep the newest MAX_JOURNAL_ENTRIES within
+# MAX_JOURNAL_BYTES, dropping the oldest with a log line; reads refuse a
+# file larger than MAX_JOURNAL_READ_BYTES instead of loading it whole.
+# 500 turns / 16 MiB is far above one frontend's real outstanding queue.
+MAX_JOURNAL_ENTRIES = 500
+MAX_JOURNAL_BYTES = 16 * 1024 * 1024
+MAX_JOURNAL_READ_BYTES = 32 * 1024 * 1024
+
 
 @dataclass(frozen=True)
 class PendingTurn:
@@ -366,6 +377,27 @@ class TurnJournal:
 
     def _read(self) -> list[PendingTurn]:
         try:
+            size = self._path.stat().st_size
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            logger.warning(
+                "turns: cannot read %s (%s), treating as empty", self._path, exc
+            )
+            return []
+        if size > MAX_JOURNAL_READ_BYTES:
+            # Bounded read (D13): a journal this large is a flood or a
+            # plant, and loading it whole on every mutation is the DoS.
+            # The file is left in place for the operator to inspect.
+            logger.error(
+                "turns: %s is %d bytes (cap %d), treating as empty; "
+                "inspect and remove it to restore replay",
+                self._path,
+                size,
+                MAX_JOURNAL_READ_BYTES,
+            )
+            return []
+        try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return []
@@ -378,13 +410,83 @@ class TurnJournal:
             logger.warning("turns: %s is not a list, treating as empty", self._path)
             return []
         rebuilt = [
-            PendingTurn.from_dict(item) for item in raw if isinstance(item, dict)
+            PendingTurn.from_dict(item) if isinstance(item, dict) else None
+            for item in raw
         ]
-        return [turn for turn in rebuilt if turn is not None]
+        turns = [turn for turn in rebuilt if turn is not None]
+        dropped = len(raw) - len(turns)
+        if dropped:
+            # J15: a dropped entry is a person's message that will not
+            # replay. It used to vanish silently -- the journal read as
+            # simply shorter, and nobody could tell a corrupt record
+            # from a turn that never existed.
+            logger.warning(
+                "turns: %s holds %d unusable entr%s, dropping %s; "
+                "those turns will not replay",
+                self._path,
+                dropped,
+                "y" if dropped == 1 else "ies",
+                "it" if dropped == 1 else "them",
+            )
+        # Duplicate turn_ids: keep the newest record of each, log the rest.
+        by_id: dict[str, PendingTurn] = {}
+        for turn in turns:
+            by_id[turn.turn_id] = turn
+        if len(by_id) != len(turns):
+            logger.warning(
+                "turns: %s holds %d duplicate turn_id record(s), keeping "
+                "the newest of each",
+                self._path,
+                len(turns) - len(by_id),
+            )
+            turns = list(by_id.values())
+        if len(turns) > MAX_JOURNAL_ENTRIES:
+            turns.sort(key=lambda t: t.turn_id)
+            logger.warning(
+                "turns: %s holds %d entries (cap %d), keeping the newest",
+                self._path,
+                len(turns),
+                MAX_JOURNAL_ENTRIES,
+            )
+            turns = turns[-MAX_JOURNAL_ENTRIES:]
+        return turns
 
     def _write(self, entries: list[PendingTurn]) -> bool:
+        # Bounded journal (D13): keep the newest entries within the byte
+        # cap. Oldest-first dropping is logged — a dropped turn is a
+        # person whose message will not replay, never a silent event.
+        if len(entries) > MAX_JOURNAL_ENTRIES:
+            ordered = sorted(entries, key=lambda t: t.turn_id)
+            logger.warning(
+                "turns: journal %s over %d entries, dropping %d oldest",
+                self._path,
+                MAX_JOURNAL_ENTRIES,
+                len(ordered) - MAX_JOURNAL_ENTRIES,
+            )
+            entries = ordered[-MAX_JOURNAL_ENTRIES:]
         try:
             payload = json.dumps([entry.to_dict() for entry in entries], indent=2)
+            while len(payload.encode("utf-8")) > MAX_JOURNAL_BYTES and len(entries) > 1:
+                ordered = sorted(entries, key=lambda t: t.turn_id)
+                drop = max(1, len(ordered) // 2)
+                logger.warning(
+                    "turns: journal %s over %d bytes, dropping %d oldest",
+                    self._path,
+                    MAX_JOURNAL_BYTES,
+                    drop,
+                )
+                entries = ordered[drop:]
+                payload = json.dumps([entry.to_dict() for entry in entries], indent=2)
+            if len(payload.encode("utf-8")) > MAX_JOURNAL_BYTES:
+                # One entry alone exceeds the cap (a giant paste). Refuse
+                # to journal it rather than truncate somebody's message:
+                # the turn still runs, it just cannot replay.
+                logger.warning(
+                    "turns: single entry for %s exceeds %d bytes, not journaling",
+                    self._path,
+                    MAX_JOURNAL_BYTES,
+                )
+                return False
         except (TypeError, ValueError):
             # A frontend's `route_for` returned something that will not serialize.
             # That is the frontend's bug, and the turn it describes must still be

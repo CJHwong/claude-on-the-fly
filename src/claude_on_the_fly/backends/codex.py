@@ -804,12 +804,16 @@ def _pane_env_file(env: dict[str, str], path: Path) -> Path | None:
         if os.environ.get(key) != value and "\0" not in key
     }
     try:
-        # Opened through os.open so the mode is set at creation: a write_text
-        # followed by chmod leaves a window where the token is world-readable.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            for key, value in sorted(curated.items()):
-                handle.write(f"export {key}={shlex.quote(value)}\n")
+        # O_NOFOLLOW + fchmod inside write_turn_file: a pre-planted symlink
+        # at the predictable pane name must not redirect the token, and a
+        # pre-existing loose-mode file is tightened before bytes land.
+        tmux.write_turn_file(
+            path,
+            "".join(
+                f"export {key}={shlex.quote(value)}\n"
+                for key, value in sorted(curated.items())
+            ),
+        )
     except OSError as exc:
         logger.warning(
             "codex exec: could not stage the pane env (%s); the pane runs with "
@@ -834,10 +838,7 @@ def _write_pane_script(body: str, path: Path) -> Path:
     0600 and daemon-owned for the same reason the env file is: it carries this
     turn's prompt, and the pane it belongs to is the only reader.
     """
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(body + "\n")
-    return path
+    return tmux.write_turn_file(path, body + "\n")
 
 
 # Names of the tmux server a daemon was started under. Dropped from every spawn
@@ -1050,6 +1051,15 @@ async def _run_codex_in_pane(
             )
             raise _PaneUnavailable
 
+        # Pre-create the tap output through the same O_NOFOLLOW path: the
+        # pipe-pane shell appends by name, and a symlink pre-planted at the
+        # predictable output name would otherwise redirect pane output
+        # (prompt included) wherever it points.
+        try:
+            tmux.write_turn_file(output_path, "")
+        except OSError as exc:
+            logger.warning("codex exec: could not stage pane output (%s)", exc)
+            raise _PaneUnavailable from exc
         # Tap the pane, then release it. A failed tap costs the failure detail, not
         # the run, so it is logged and released anyway rather than wedging the pane.
         tap = await asyncio.create_subprocess_exec(
@@ -1222,6 +1232,15 @@ async def _run_codex_exec(
     )
     follower.start()
     try:
+        # Re-verify the codex home's links/sessions immediately
+        # before spawn (TOCTOU): ensure_home ran before sandbox wrap
+        # and env building, and the home is writable by a lingering
+        # previous turn. A swapped link here is standing orders.
+        if not codex_state.verify_home(workspace):
+            raise RuntimeError(
+                "codex home link verification failed before spawn; "
+                "refusing to run on a swapped home"
+            )
         hosted = pane is not None and interactive is not None
         if hosted:
             try:

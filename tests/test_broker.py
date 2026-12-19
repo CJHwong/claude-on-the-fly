@@ -262,6 +262,9 @@ def test_routes_from_keychain_filters_absent(monkeypatch):
 
 
 async def test_start_default_broker_publishes_base_url(monkeypatch):
+    # In-process keychain mocks: legacy mode (privsep is covered
+    # by tests/test_brokerd_frontend.py).
+    monkeypatch.setenv("COTF_BROKER_PRIVSEP", "legacy")
     monkeypatch.setattr(broker, "keychain_exists", lambda s: True)
     monkeypatch.setattr(broker, "read_keychain", lambda s: "REAL")
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
@@ -277,6 +280,9 @@ async def test_start_default_broker_publishes_base_url(monkeypatch):
 
 
 async def test_start_default_broker_none_without_keychain(monkeypatch):
+    # In-process keychain mocks: legacy mode (privsep is covered
+    # by tests/test_brokerd_frontend.py).
+    monkeypatch.setenv("COTF_BROKER_PRIVSEP", "legacy")
     monkeypatch.setattr(broker, "keychain_exists", lambda s: False)
     assert await broker.start_default_broker() is None
 
@@ -1032,6 +1038,9 @@ def _chatgpt_route() -> Route:
 async def test_default_broker_without_keychain_serves_only_the_chatgpt_login(
     monkeypatch,
 ):
+    # In-process keychain mocks: legacy mode (privsep is covered
+    # by tests/test_brokerd_frontend.py).
+    monkeypatch.setenv("COTF_BROKER_PRIVSEP", "legacy")
     from claude_on_the_fly import codex_auth
 
     monkeypatch.setattr(broker, "keychain_exists", lambda s: True)
@@ -1052,6 +1061,9 @@ async def test_default_broker_without_keychain_serves_only_the_chatgpt_login(
 async def test_default_broker_adds_the_chatgpt_login_beside_keychain_routes(
     monkeypatch,
 ):
+    # In-process keychain mocks: legacy mode (privsep is covered
+    # by tests/test_brokerd_frontend.py).
+    monkeypatch.setenv("COTF_BROKER_PRIVSEP", "legacy")
     from claude_on_the_fly import codex_auth
 
     monkeypatch.setattr(broker, "keychain_exists", lambda s: True)
@@ -1072,6 +1084,9 @@ async def test_default_broker_adds_the_chatgpt_login_beside_keychain_routes(
 
 
 async def test_default_broker_without_keychain_or_chatgpt_starts_nothing(monkeypatch):
+    # In-process keychain mocks: legacy mode (privsep is covered
+    # by tests/test_brokerd_frontend.py).
+    monkeypatch.setenv("COTF_BROKER_PRIVSEP", "legacy")
     monkeypatch.setattr(broker, "keychain_exists", lambda s: True)
     assert await broker.start_default_broker(keychain=False) is None
 

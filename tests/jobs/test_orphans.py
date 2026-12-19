@@ -238,10 +238,11 @@ class TestLedgerAndSweepSurviveAHostileFilesystem:
         path.write_text('{"pgid": 111, "command": "claude -p"}\n', encoding="utf-8")
         ledger = orphans.ProcessLedger(path)
 
-        def write_fails(self, *_args, **_kwargs):
+        def replace_fails(self, *_args, **_kwargs):
             raise OSError("read-only filesystem")
 
-        monkeypatch.setattr(Path, "write_text", write_fails)
+        # The rewrite is an atomic tmp-file + replace; fail the replace.
+        monkeypatch.setattr(Path, "replace", replace_fails)
         with caplog.at_level("WARNING", logger="claude_on_the_fly.jobs.orphans"):
             ledger.forget(111)
         assert "could not rewrite the process ledger" in "\n".join(

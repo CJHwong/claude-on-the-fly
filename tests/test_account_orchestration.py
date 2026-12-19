@@ -230,7 +230,7 @@ def test_empty_template_sections_preserve_default_behavior(setup_accounts):
 def test_invalid_account_section_fails_at_startup(setup_accounts):
     config, _ = setup_accounts
     config.write_text("accounts: wrong-type")
-    with pytest.raises(accounts.AccountError, match="mapping"):
+    with pytest.raises(settings.SettingsError, match="mapping"):
         settings.check_operator_settings()
 
 

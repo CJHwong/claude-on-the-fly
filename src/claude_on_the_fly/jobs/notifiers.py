@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from claude_on_the_fly.jobs.core import Result
+from claude_on_the_fly.jobs.keys import is_safe_path_segment
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,12 @@ class LogNotifier:
             # result delivered, and a cron result with nowhere to go is a bug
             # worth keeping visible in `undelivered()` until it is fixed.
             raise ValueError(f"cron origin has no 'entry' to log against: {origin!r}")
+        if not is_safe_path_segment(entry):
+            # The entry names a log file (`cron-<entry>-…`); a traversal
+            # value out of a forged origin must not choose where the reply
+            # is appended. Real entry names already match this whitelist
+            # (cron config validation), so only forged ones land here.
+            raise ValueError(f"cron origin entry {entry!r} is not a safe name")
         stamp = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
         status = "done" if result.ok else "FAILED"
         body = result.text.rstrip()

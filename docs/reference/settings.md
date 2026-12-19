@@ -21,8 +21,16 @@ The first daemon start seeds `config.yaml` from the packaged template. An existi
 operator file is never overwritten on upgrade. Missing fields inherit current packaged
 defaults; open the packaged reference through `[g]` in the TUI to see new options.
 
-Sections are merged independently. A malformed operator section logs an error and
-falls back for that section without discarding unrelated sections.
+Sections are merged independently — with one deliberate exception. Under
+`security.strict_config: enforce` (the default), broken *security* config
+refuses to load instead of falling back: an unparseable file, an unknown
+top-level or nested security key, or a malformed security section/field stops
+startup with the problem named. Security sections are `accounts`, `routing`,
+`egress`, `commands`, `permissions`, `sandbox`, `slack`, `telegram`,
+`security`, `policy`, `jobs`, `broker`, `limits`, `agent`, `verified_reply`.
+Non-security sections still degrade independently, and
+`security.strict_config: warn` restores degrade-and-log everywhere for a
+migration window. See the [`security` reference](config-yaml.md#security).
 
 ## Lifecycle vocabulary
 
@@ -57,7 +65,12 @@ falls back for that section without discarding unrelated sections.
 | `jobs.poll_interval_s` | Jobs daemon | Worker loop receives it at startup |
 | `jobs.timeout` | Jobs daemon | Agent runner is constructed with it |
 | `jobs.workspace_keep_days` | Jobs daemon | Read once, by the startup workspace sweep |
-| `jobs.diagnose_failures` | Jobs daemon | Read per failed job, for a backend that has a reader |
+| `agent.codex.chatgpt_via_broker` | Chat and jobs daemons | Adds a route to the credential broker, which is built once |
+| `security.strict_config` | All daemons | Governs the loaders themselves; a running process keeps its startup posture |
+| `security.taint` | Chat and jobs daemons | The execution-risk gate is wired at startup |
+| `broker.privsep` | Chat and jobs daemons | Decides whether credentials live in `cotf-brokerd` or in the frontend process; brokers are constructed once either way |
+| `limits.max_concurrent_turns` | Chat and jobs daemons | The cross-process slot pool is joined at startup; raising it takes effect after current holders drain |
+| `policy.mode` | Chat and jobs daemons | Observe/enforce is decided when the gate is constructed |
 
 The chat frontend reports changes represented by `settings.RESTART_REQUIRED` on the
 next turn. The jobs worker cannot post that notice; restart it explicitly after editing
@@ -68,6 +81,7 @@ worker settings.
 These are not safe to describe as live even though they do not all appear in the
 restart notification:
 
+- `jobs.diagnose_failures` is read per failed job; no restart.
 - `agent.pty.auto_install` and `agent.pty.auto_refresh` act during preflight.
 - `logs.keep_days` acts when pruning runs, normally daemon startup.
 - `logs.host_tag` selects the current log filename at handler construction; a daily
@@ -83,9 +97,12 @@ restart notification:
 
 ## Validation
 
-Unknown top-level YAML sections are reported. Individual readers validate security
-policy and numeric values, but unknown nested keys are not universally rejected. Use
-doctor after editing rather than treating a silent key as proof it was accepted:
+Under `security.strict_config: enforce` (the default), unknown top-level
+sections, unknown nested keys inside security sections, malformed security
+sections/fields and an unparseable file all refuse to load — a misspelled key
+is a boundary you believe is set and is not. Unknown nested keys in
+non-security sections are still only logged by their readers. Use doctor
+after editing rather than treating a silent key as proof it was accepted:
 
 ```bash
 uv run claude-tui  # press d

@@ -23,13 +23,14 @@ import os
 import re
 import shlex
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import Any
 
-Grants = dict[str, list[Path]]
+# sandbox.LinuxGrants (a TypedDict) satisfies this read-only shape.
+Grants = Mapping[str, Any]
 
 _CONTROL = {";", "&&", "||", "|", "|&", "&", "(", ")", ";;", "{", "}"}
 _WRITE_REDIRECTS = {">", ">>", "&>", "&>>", ">|"}

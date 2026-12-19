@@ -156,3 +156,49 @@ The file holds the text of unanswered messages. It is denied to the agent in bot
 directions under `sandbox.mode: jail`, and the daemon proves that at startup, but it
 is plain text on disk: it falls under the same retention thinking as
 `~/.claude-on-the-fly/logs`.
+
+## Default flips on upgrade, and how to opt out
+
+An existing `config.yaml` is never rewritten. That does **not** mean an upgrade
+changes nothing: bundled defaults merge under your file, and code defaults
+apply where neither file says anything. Before upgrading a deployment that
+matters, check which of these you are relying on the old side of, and pin the
+opt-out in your own file first if you need it. A legacy environment variable,
+where one exists, still wins over the file.
+
+Only a **new install** (no config file yet) is seeded gated:
+`sandbox.mode: env`, `permissions.mode: ask`, `security.taint: enforce`,
+`policy.mode: enforce`. An existing install keeps its sandbox and permissions
+modes exactly as set — both still default to `off` when absent.
+
+These apply to existing installs on upgrade, because the key was never set:
+
+| Flip | New behaviour | Opt out |
+|---|---|---|
+| `security.strict_config` | `enforce`: broken security config (unparseable file, unknown security key, malformed security section/field) refuses to load instead of degrading | Fix the config; or `security.strict_config: warn` for a migration window, then remove it |
+| `broker.privsep` | `enforce`: credentials, command execution and approval grants move into a spawned `cotf-brokerd`; route-scope misses fail closed instead of asking | `broker.privsep: legacy` (startup WARNING; frontend holds every broker credential) |
+| `broker.scope_enforce` | `enforce`: credential routes refuse method/path calls outside their measured scope | `broker.scope_enforce: warn` (logs only; migration opt-in) |
+| `sandbox.broker_only_loopback` | Bundled `true` merges in: a macOS jail reaches only broker/proxy loopback ports | Explicit `sandbox.broker_only_loopback: false` (re-opens every host loopback service) |
+| `sandbox.scope_sessions` | On: a jailed turn reaches only its own conversation's session store; codex rollouts are carried into per-workspace homes | Explicit `sandbox.scope_sessions: false` (shared store; cross-thread transcript reads/writes return) |
+| `sandbox.strict_namespaces` | On: Linux jail also unshares PID/IPC/UTS/cgroup; a host that refuses fails the spawn loudly | `sandbox.strict_namespaces: false` (doctor warns) |
+| `limits.max_concurrent_turns` | Bundled `4` merges in: excess turns queue instead of spawning unbounded agent CLIs; there is no "unlimited" spelling | Set your own higher value; `0`/negative are rejected |
+| `jobs.require_signed` | `true`: unsigned legacy queue payloads are quarantined like forgeries; invalid signatures never run | `jobs.require_signed: false` for a one-time legacy-queue migration, then back to `true` once drained |
+| Workspace retention | Daily sweep on by default, 30 days, even with no `workspace_retention_days` key | `workspace_retention_days: 0` in `cron.yaml` (removing the key restores 30) |
+| Egress bounds | CONNECT only to port 443 unless `egress.allowed_ports` adds more; tunnel/session byte, lifetime, idle and concurrency caps apply | Add ports explicitly; `0`/`off`/`none` disables a named cap |
+| `security.output_sanitize` | `on`: untrusted output is sanitized before prompts/logs | `security.output_sanitize: "off"` (command-broker pass only) |
+
+These do **not** flip for an existing install: `sandbox.mode` and
+`permissions.mode` (stay as set, `off` when absent), `security.taint`
+(existing-install default `warn`) and `policy.mode` (existing-install default
+`observe`). Turning those on is a deliberate edit plus a restart, which is
+also the recommended order after an upgrade: strict config first, then
+sandbox, then approvals, watching doctor and the logs at each step.
+
+If `security.taint` is already `enforce`, this release refuses three more cases.
+It refuses them only while the taint registry holds an entry:
+
+1. A path the check cannot `lstat`, or a file it cannot read.
+2. A file too large to fingerprint whose size equals a tainted file's size.
+3. A command that names 512 or more paths. Split it into smaller commands.
+
+In `warn` mode these cases log a `taint (warn)` line instead.

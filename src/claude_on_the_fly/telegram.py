@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import mimetypes
 import os
+import re
 import secrets
 import tempfile
+import time
 from collections import OrderedDict
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -35,16 +38,46 @@ from claude_on_the_fly.agent import (
     install_download,
     persona_for,
     read_attachment,
+    release_inbox_placeholder,
     sender_marker,
     workspace_path,
 )
 from claude_on_the_fly.approvals import ApprovalRequest
+from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
 from claude_on_the_fly.protocol import Frontend, IncomingMessageHandler, LegacyWorkspace
+from claude_on_the_fly.slack_mrkdwn import MAX_REPLY_MESSAGES, truncate_reply
+from claude_on_the_fly.slack_mrkdwn import split_blocks as _split_blocks_chars
 
 if TYPE_CHECKING:
     from claude_on_the_fly.orchestrator import Orchestrator
 
 logger = logging.getLogger(__name__)
+
+
+def _masked_text(text: str) -> str:
+    """Reply/card text with controls stripped and secrets masked.
+
+    Strip first so an escape/zero-width split cannot hide a token
+    from the masker; applied at the send boundary so a credential
+    the agent quotes is not published into the chat.
+    """
+    return mask_secrets(strip_controls(text))[0]
+
+
+def _decided_text(request: ApprovalRequest) -> str:
+    """Retired-card text: kind + digest prefix for a digest subject.
+
+    The scope carries command arguments; after the decision they are
+    a standing copy in the chat of whatever the command carried.
+    A readable no-digest subject keeps its masked scope/subject.
+    """
+    match = re.search(r"(?:#|:)([0-9a-f]{32,64})$", request.subject)
+    if match:
+        kind = re.split(r"[:#]", request.subject, maxsplit=1)[0]
+        kind = _masked_text(kind)[:32] or "request"
+        return f"{kind} sha256:{match.group(1)[:12]}"
+    return _masked_text(request.scope or request.subject)
+
 
 MAX_MESSAGE_LENGTH = 4096
 MEDIA_GROUP_WAIT = 0.5
@@ -55,11 +88,170 @@ PHOTO_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gi
 # session the user was last on, instead of snapping back to the base session.
 # Base sessions (no token) need no entry — their UUID is deterministic.
 SESSIONS_FILE = DATA_DIR / "state" / "telegram-sessions.json"
+# The shape `_mint_session_token` produces (%Y%m%d-%H%M%S); anything else
+# in the saved file is not a token this build minted and is dropped (J14).
+_SESSION_TOKEN_RE = re.compile(r"\d{8}-\d{6}")
+_MAX_SAVED_SESSIONS = 10000
+# Highest update_id already claimed, persisted so a redelivery after a restart
+# is dropped instead of executed a second time. Telegram update_ids increase
+# monotonically per bot, so one integer is the whole ledger -- the same shape
+# as slack_watermarks, minus the per-conversation map.
+WATERMARK_FILE = DATA_DIR / "state" / "telegram-update-watermark.json"
+# Private chats only. This frontend is built as a single-operator DM
+# (`channel_context`, `persona_source`, the approval fallback all assume it);
+# group and supergroup chats were previously accepted by omission, which put
+# replies and approval cards in front of every group member. They are now
+# rejected explicitly, as are channels and any other chat type.
+ALLOWED_CHAT_TYPES = frozenset({"private"})
 # Cap on remembered generated-label entries and spent shortcut menus. Both are
 # keyed per message and normally retired by a tap; the caps bound the store
 # for a long-running daemon whose messages are never tapped.
 SUGGESTION_LABEL_CAP = 500
 SUGGESTION_SPENT_CAP = 500
+# Freshness bound for an inbound message/command. Telegram queues updates
+# while the bot is down; without a bound, a command typed hours ago
+# executes on restart as if it were just sent. Two hours is generous for
+# a restart and short enough that a stale instruction is not obeyed.
+# A date further than the skew allowance in the future is likewise not
+# a message from now.
+MESSAGE_MAX_AGE = timedelta(hours=2)
+MESSAGE_MAX_FUTURE_SKEW = timedelta(minutes=5)
+# Per-sender quota for suggestion taps, mirroring Slack's button gate:
+# twenty dispatched tap-turns in ten minutes.
+SUGGESTION_TURN_LIMIT = 20
+SUGGESTION_TURN_WINDOW_SECONDS = 600.0
+
+
+def _utf16_len(text: str) -> int:
+    """Length in UTF-16 code units, the unit Telegram's limit counts in.
+
+    Characters outside the BMP (most emoji) are one Python character
+    but two UTF-16 code units, so a chunk measured in Python
+    characters can be up to twice Telegram's 4096 limit and bounce
+    with "message is too long" -- losing the reply, or worse, the
+    approval card.
+    """
+    return sum(2 if ord(char) > 0xFFFF else 1 for char in text)
+
+
+def _split_utf16(text: str, limit: int) -> list[str]:
+    """Losslessly split `text` into chunks of at most `limit` UTF-16 units.
+
+    Line boundaries are preferred; a single line longer than the limit
+    is hard-cut, never inside a surrogate pair (a Python character is
+    never split, so pairs stay intact by construction).
+    """
+    chunks: list[str] = []
+    current = ""
+    current_units = 0
+    for line in text.splitlines(keepends=True) or [""]:
+        line_units = _utf16_len(line)
+        if line_units > limit:
+            if current:
+                chunks.append(current)
+                current, current_units = "", 0
+            piece = ""
+            piece_units = 0
+            for char in line:
+                char_units = 2 if ord(char) > 0xFFFF else 1
+                if piece_units + char_units > limit and piece:
+                    chunks.append(piece)
+                    piece, piece_units = "", 0
+                piece += char
+                piece_units += char_units
+            current, current_units = piece, piece_units
+            continue
+        if current_units + line_units > limit and current:
+            chunks.append(current)
+            current, current_units = "", 0
+        current += line
+        current_units += line_units
+    if current or not chunks:
+        chunks.append(current)
+    return chunks
+
+
+def split_blocks(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:
+    """Split a reply into Telegram-sized chunks, measured in UTF-16 units.
+
+    The shared splitter's markdown-aware cut points (blank lines,
+    fences, tables) are kept; any chunk it returns that is within the
+    character limit but over the UTF-16 limit -- emoji-dense text --
+    is re-split by UTF-16 units. Lossless either way:
+    ``"".join(split_blocks(text)) == text``.
+    """
+    chunks: list[str] = []
+    for chunk in _split_blocks_chars(text, limit=limit):
+        if _utf16_len(chunk) <= limit:
+            chunks.append(chunk)
+        else:
+            chunks.extend(_split_utf16(chunk, limit))
+    return chunks
+
+
+def _forward_origin_text(msg) -> str:
+    """Attribution line for a forwarded message, or "" when not forwarded.
+
+    `forward_origin` is Telegram's own record of where the content came
+    from -- a user, a hidden user, a chat, or a channel -- and it is the
+    difference between "the operator said this" and "the operator relayed
+    somebody else's words". The origin's stable id rides along where
+    Telegram provides one; a hidden user's name is all there is, and is
+    labelled as unverified. Anything that is not a recognisable origin
+    object (a partial or synthetic message) yields no line rather than a
+    guessed one.
+    """
+    origin = getattr(msg, "forward_origin", None)
+    if origin is None:
+        return ""
+    kind = getattr(origin, "type", None)
+    # PTB's MessageOriginType is a str enum; a plain string is its value.
+    if not isinstance(kind, str):
+        return ""
+    date = getattr(origin, "date", None)
+    when = f" at {date.isoformat()}" if isinstance(date, datetime) else ""
+    if kind == "user":
+        sender = getattr(origin, "sender_user", None)
+        sender_id = getattr(sender, "id", None)
+        name = getattr(sender, "username", None) or getattr(sender, "first_name", None)
+        who = f"{name} (id {sender_id})" if name else f"user id {sender_id}"
+        return f"Forwarded from {who}{when}."
+    if kind == "hidden_user":
+        name = getattr(origin, "sender_user_name", "") or "unknown"
+        return f"Forwarded from {name} (hidden user, unverified){when}."
+    if kind == "chat":
+        chat = getattr(origin, "sender_chat", None)
+        title = getattr(chat, "title", None) or getattr(chat, "username", None)
+        chat_id = getattr(chat, "id", None)
+        signature = getattr(origin, "author_signature", None)
+        who = f"{title} (chat id {chat_id})" if title else f"chat id {chat_id}"
+        if signature:
+            who += f", signed {signature}"
+        return f"Forwarded from {who}{when}."
+    if kind == "channel":
+        chat = getattr(origin, "chat", None)
+        title = getattr(chat, "title", None) or getattr(chat, "username", None)
+        chat_id = getattr(chat, "id", None)
+        message_id = getattr(origin, "message_id", None)
+        signature = getattr(origin, "author_signature", None)
+        who = f"{title} (chat id {chat_id})" if title else f"chat id {chat_id}"
+        if signature:
+            who += f", signed {signature}"
+        return f"Forwarded from channel {who}, message {message_id}{when}."
+    return ""
+
+
+def _fence_forwarded(text: str, origin_line: str) -> str:
+    """Forwarded content fenced as untrusted, origin line inside the fence.
+
+    The operator relayed these words; they did not write them. Fencing
+    (with the origin attribution) is what keeps a forwarded instruction
+    from posing as the operator's own.
+    """
+    from claude_on_the_fly.output_sanitize import wrap_untrusted
+
+    body = f"{origin_line}\n\n{text}" if origin_line else text
+    return wrap_untrusted(body, "telegram:forwarded-message")
 
 
 class TelegramFrontend(Frontend):
@@ -84,6 +276,11 @@ class TelegramFrontend(Frontend):
         # port plus scope, and short enough that a subject would get truncated
         # into ambiguity.
         self._pending_approvals: dict[str, asyncio.Future[bool]] = {}
+        # nonce -> {(chat_id, message_id)} cards posted for it, so a tap
+        # can be compared against the card that asked.
+        self._pending_approval_cards: dict[str, set[tuple[int, int]]] = {}
+        # sender_id -> monotonic suggestion-tap dispatch times (quota).
+        self._suggestion_turn_times: dict[int, list[float]] = {}
         # (chat_id, message_id) -> suggestion labels. Labels cannot ride the
         # 64-byte callback_data, so the tap resolves them from the message
         # that carried them. Message ids are only unique per chat, so the key
@@ -96,6 +293,10 @@ class TelegramFrontend(Frontend):
         # old to edit); this is the synchronous guard that actually stops a
         # re-tap from sending twice.
         self._spent_menus: dict[tuple[int, int], None] = {}
+        # Highest claimed update_id; None until the first claim. Loaded lazily
+        # (and in `start`) so constructing a frontend never touches disk.
+        self._watermark: int | None = None
+        self._watermark_loaded = False
 
     def set_orchestrator(self, orchestrator: object) -> None:
         from claude_on_the_fly.orchestrator import Orchestrator
@@ -165,7 +366,7 @@ class TelegramFrontend(Frontend):
         return str(chat_id)
 
     def channel_context(self, chat_id: int) -> str:
-        return "dm"  # Telegram bot is always a DM
+        return "dm"  # enforced: `_allowed` rejects non-private chats
 
     def session_facts(self, chat_id: int) -> dict[str, str]:
         facts = {"conversation": f"dm chat {chat_id}", "sender_id": str(chat_id)}
@@ -187,43 +388,106 @@ class TelegramFrontend(Frontend):
     def describe(self) -> dict[str, str]:
         from claude_on_the_fly.orchestrator import _redact_token
 
+        allowed = self._current_allowed_user_id()
         return {
             "bot_token": _redact_token(self._token),
-            "allowed_user_id": str(self._current_allowed_user_id()),
+            "allowed_user_id": (
+                str(allowed) if allowed is not None else "invalid (denying all)"
+            ),
         }
 
     # --- Session persistence ---
 
     def _load_sessions(self) -> None:
         """Seed _session_tokens from disk and push each onto the orchestrator so
-        the workspace suffix and session UUID resume in step after a restart."""
+        the workspace suffix and session UUID resume in step after a restart.
+
+        Per-entry validation (J14): one malformed record used to raise
+        ValueError out of the dict comprehension and take the whole load
+        (and every other chat's session) down with it, and a token of any
+        shape was trusted into a workspace suffix. Bad entries are
+        skipped and counted in the log; good ones still resume.
+        """
         try:
             data = json.loads(SESSIONS_FILE.read_text())
         except (OSError, json.JSONDecodeError):
             return
         if not isinstance(data, dict):
+            logger.warning(
+                "telegram: %s is not a mapping, ignoring saved sessions",
+                SESSIONS_FILE,
+            )
             return
-        self._session_tokens = {int(k): str(v) for k, v in data.items()}
+        tokens: dict[int, str] = {}
+        dropped = 0
+        for raw_id, raw_token in data.items():
+            try:
+                chat_id = int(str(raw_id).strip())
+            except (TypeError, ValueError):
+                dropped += 1
+                continue
+            if (
+                not isinstance(raw_token, str)
+                or not _SESSION_TOKEN_RE.fullmatch(raw_token)
+                or len(tokens) >= _MAX_SAVED_SESSIONS
+            ):
+                dropped += 1
+                continue
+            tokens[chat_id] = raw_token
+        if dropped:
+            logger.warning(
+                "telegram: dropped %d unusable saved session entr%s from %s",
+                dropped,
+                "y" if dropped == 1 else "ies",
+                SESSIONS_FILE,
+            )
+        self._session_tokens = tokens
         for chat_id, token in self._session_tokens.items():
             if self._orchestrator:
                 self._orchestrator.set_session_token(chat_id, token)
 
     def _save_sessions(self) -> None:
+        """Persist session tokens atomically at 0600 (J14).
+
+        The plain write_text this replaces truncated in place at umask
+        mode: a crash mid-write left a torn file the loader then dropped
+        wholesale, and the tokens (which name session workspaces) were
+        world-readable on a shared host.
+        """
+        tmp = SESSIONS_FILE.with_name(f".{SESSIONS_FILE.name}.tmp-{os.getpid()}")
         try:
-            SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            SESSIONS_FILE.write_text(
-                json.dumps({str(k): v for k, v in self._session_tokens.items()})
-            )
+            parent_existed = os.path.lexists(SESSIONS_FILE.parent)
+            SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not parent_existed:
+                with contextlib.suppress(OSError):
+                    os.chmod(SESSIONS_FILE.parent, 0o700)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(tmp, flags, 0o600)
+            except FileExistsError:
+                os.unlink(tmp)
+                fd = os.open(tmp, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps({str(k): v for k, v in self._session_tokens.items()})
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, SESSIONS_FILE)
         except OSError:
             logger.exception(
                 "telegram: failed to persist sessions to %s", SESSIONS_FILE
             )
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
 
     # --- Lifecycle ---
 
     async def start(self, on_message: IncomingMessageHandler) -> None:
         self._on_message = on_message
         self._load_sessions()
+        self._load_watermark()
         self._app = Application.builder().token(self._token).build()
         self._app.add_handler(CommandHandler("new", self._cmd_new))
         self._app.add_handler(CommandHandler("status", self._cmd_status))
@@ -276,20 +540,72 @@ class TelegramFrontend(Frontend):
 
     # --- Runtime permission approvals ---
 
-    def _approval_chat(self, chat_id: int | None = None) -> int | None:
-        """Where an approval prompt goes.
+    def _approvers(self) -> set[int]:
+        """Who may approve gated actions, re-read on every decision.
 
-        The session's own chat, so the question appears where the work is. For
-        work with no conversation behind it (cron, the job queue), the allowed
-        user's DM -- a Telegram DM chat id equals the user id, so the fallback is
-        never a group.
-
-        There is deliberately no override: a prompt belongs with the work that
-        caused it, and routing it elsewhere only makes it harder to judge. Slack
-        goes further and denies for sessionless work rather than falling back at
-        all, because nobody is watching a cron job's thread.
+        `telegram.approvers` (config.yaml list, or TELEGRAM_APPROVERS
+        comma-separated in the environment -- `settings.lookup` sees
+        both) names the approvers explicitly; only they may tap
+        Approve, and approval cards are sent to them. Unset, the
+        allowed user is the approver, as before. Set-but-empty (an
+        explicit `approvers: []`) means nobody may approve, and a
+        malformed list also approves nobody: both fail closed rather
+        than silently widening back to the allowed user, mirroring
+        Slack's approvers handling. `lookup` distinguishes unset
+        (None) from set-empty (""), which `get` cannot.
         """
-        return chat_id if chat_id is not None else self._current_allowed_user_id()
+        raw = settings.lookup("TELEGRAM_APPROVERS")
+        if raw is None:
+            allowed = self._current_allowed_user_id()
+            return {allowed} if allowed is not None else set()
+        approvers: set[int] = set()
+        for token in raw.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            try:
+                value = int(token)
+            except ValueError:
+                logger.error(
+                    "telegram: invalid telegram.approvers %r (expected a "
+                    "list of user ids); nobody can approve until it is fixed",
+                    raw,
+                )
+                return set()
+            if value <= 0:
+                logger.error(
+                    "telegram: invalid telegram.approvers %r (user ids are "
+                    "positive); nobody can approve until it is fixed",
+                    raw,
+                )
+                return set()
+            approvers.add(value)
+        return approvers
+
+    def _approval_recipients(self, chat_id: int | None = None) -> list[int]:
+        """DM chat ids an approval card goes to.
+
+        The session's own chat when that chat is an approver's DM, so
+        the question appears where the work is; otherwise every
+        approver's DM (a Telegram DM chat id equals the user id, so
+        these are never groups). With approvers unset this is exactly
+        the old behaviour: the session chat, or the allowed user's DM
+        for sessionless work. With approvers set, a card never lands
+        in a chat whose occupant cannot decide it -- and never only
+        there, where a bystander could read the gated detail.
+        """
+        approvers = self._approvers()
+        if chat_id is not None and chat_id in approvers:
+            return [chat_id]
+        return sorted(approvers)
+
+    def _approval_chat(self, chat_id: int | None = None) -> int | None:
+        """Where an approval prompt goes (first recipient; see
+        `_approval_recipients` for the full routing)."""
+        if chat_id is not None:
+            return chat_id
+        recipients = self._approval_recipients(None)
+        return recipients[0] if recipients else None
 
     async def ask_approval(
         self, request: ApprovalRequest, chat_id: int | None = None
@@ -299,8 +615,18 @@ class TelegramFrontend(Frontend):
         The caller (approvals.ApprovalBroker) owns the timeout and treats any
         exception as a denial, so this only has to resolve or raise.
         """
-        chat_id = self._approval_chat(chat_id)
-        if not self._app or chat_id is None:
+        recipients = self._approval_recipients(chat_id)
+        if not recipients:
+            # Nobody may approve (invalid allowed_user_id with approvers
+            # unset, an explicit empty approvers list, or a malformed
+            # one), so no tap could ever grant this; posting the card
+            # would only leak its detail.
+            logger.error(
+                "telegram: approval denied, no approvers configured "
+                "(check telegram.approvers / telegram.allowed_user_id)"
+            )
+            return False
+        if not self._app:
             return False
         nonce = secrets.token_urlsafe(8)
         future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
@@ -322,8 +648,8 @@ class TelegramFrontend(Frontend):
         # own prompt, hiding the real subject behind formatting or a fake verdict
         # line. Escaping keeps the one text the operator must be able to trust
         # literal.
-        subject = escape_markdown(request.subject, version=1)
-        detail = escape_markdown(request.detail, version=1)
+        subject = escape_markdown(_masked_text(request.subject), version=1)
+        detail = escape_markdown(_masked_text(request.detail), version=1)
         # Same split as the Slack card: an `origin` requester has a digest for a
         # subject, so the readable label leads and the digest drops to the footer
         # where it is still available for matching against the grant log.
@@ -332,43 +658,72 @@ class TelegramFrontend(Frontend):
         # see slack._approval_footer for the card that made that obvious.
         foot = f"Grant lasts {minutes:.0f} min and dies on restart."
         if request.origin:
-            head = (
-                f"*Permission request* ({escape_markdown(request.origin, version=1)})"
-            )
+            head = f"*Permission request* ({escape_markdown(_masked_text(request.origin), version=1)})"
         else:
             head = f"*Permission request*\n\n`{subject}`"
-        message = await self._app.bot.send_message(
-            chat_id=chat_id,
-            text=f"{head}\n\n{detail}\n\n{foot}",
-            parse_mode="Markdown",
-            reply_markup=keyboard,
-            # The detail names the host the agent asked for, so a preview would
-            # fetch the very destination being gated -- from the operator's client,
-            # before any decision, which is both noise and a small leak of the
-            # pending request. Also keeps the buttons above the fold on a phone.
-            disable_web_page_preview=True,
-        )
+        # One card per approver DM, all carrying the same nonce: the
+        # first tap decides, and every card is retired with the verdict
+        # so no approver is left looking at a live keyboard for a
+        # settled request. A send that fails for one approver (they
+        # never started the bot, say) does not deny the others their
+        # chance to decide; only if no card lands at all is this a
+        # denial, raised so the broker logs it as one.
+        posted: list[tuple[int, int]] = []
+        send_error: Exception | None = None
+        for recipient in recipients:
+            try:
+                message = await self._app.bot.send_message(
+                    chat_id=recipient,
+                    text=f"{head}\n\n{detail}\n\n{foot}",
+                    parse_mode="Markdown",
+                    reply_markup=keyboard,
+                    # The detail names the host the agent asked for, so a
+                    # preview would fetch the very destination being gated
+                    # -- from the operator's client, before any decision,
+                    # which is both noise and a small leak of the pending
+                    # request. Also keeps the buttons above the fold.
+                    disable_web_page_preview=True,
+                )
+                posted.append((recipient, message.message_id))
+                self._approval_cards().setdefault(nonce, set()).add(
+                    (recipient, message.message_id)
+                )
+            except Exception as exc:
+                send_error = exc
+                logger.warning(
+                    "telegram: could not post approval card to approver %s: %s",
+                    recipient,
+                    exc,
+                )
+        if not posted:
+            self._pending_approvals.pop(nonce, None)
+            self._approval_cards().pop(nonce, None)
+            # `recipients` is non-empty (checked above), so every recipient
+            # either posted a card or recorded why it could not.
+            assert send_error is not None
+            raise send_error
         granted = False
         try:
             granted = await future
         finally:
             # Reached on the caller's timeout cancellation too, so a stale
-            # nonce can never accumulate or be answered later. The prompt is
-            # retired in here for the same reason: on the timeout path the
-            # cancellation used to skip it, leaving a spent card with a
+            # nonce can never accumulate or be answered later. The prompts
+            # are retired in here for the same reason: on the timeout path
+            # the cancellation used to skip it, leaving a spent card with a
             # live-looking keyboard in the chat forever.
             self._pending_approvals.pop(nonce, None)
+            self._approval_cards().pop(nonce, None)
             verdict = "APPROVED" if granted else "DENIED"
-            try:
-                await self._retire_approval(
-                    chat_id, message.message_id, request, verdict
-                )
-            except Exception:
-                # Never let a cosmetic edit change the answer, but never lose it
-                # either: `_retire_approval` already logs the BadRequest it
-                # expects, so anything arriving here is a surprise and the one
-                # place it would be visible is this log line.
-                logger.exception("telegram: retiring the approval prompt failed")
+            for recipient, message_id in posted:
+                try:
+                    await self._retire_approval(recipient, message_id, request, verdict)
+                except Exception:
+                    # Never let a cosmetic edit change the answer, but never
+                    # lose it either: `_retire_approval` already logs the
+                    # BadRequest it expects, so anything arriving here is a
+                    # surprise and the one place it would be visible is this
+                    # log line.
+                    logger.exception("telegram: retiring the approval prompt failed")
         return granted
 
     async def _retire_approval(
@@ -380,7 +735,7 @@ class TelegramFrontend(Frontend):
         # The scope, not the subject: a subject is the grant key, scoped to the
         # program, so this read "Permission approved / bash:chmod" -- a record that
         # does not say which file. The scope carries the arguments.
-        decided = request.scope or request.subject
+        decided = _decided_text(request)
         try:
             await self._app.bot.edit_message_text(
                 chat_id=chat_id,
@@ -393,6 +748,18 @@ class TelegramFrontend(Frontend):
         except BadRequest as exc:
             logger.warning("could not retire approval prompt: %s", exc)
 
+    def _approval_cards(self) -> dict[str, set[tuple[int, int]]]:
+        cards = getattr(self, "_pending_approval_cards", None)
+        if cards is None:
+            cards = self._pending_approval_cards = {}
+        return cards
+
+    def _suggestion_times(self) -> dict[int, list[float]]:
+        times = getattr(self, "_suggestion_turn_times", None)
+        if times is None:
+            times = self._suggestion_turn_times = {}
+        return times
+
     async def _on_approval_tap(
         self, update: Update, ctx: ContextTypes.DEFAULT_TYPE
     ) -> None:
@@ -401,19 +768,39 @@ class TelegramFrontend(Frontend):
         if query is None or not query.data:
             return
         await query.answer()
-        # Only the configured operator may widen policy. Without this any user
-        # who can see the message could grant the agent a new host.
-        if not self._allowed(update):
+        # Only an approver may widen policy. Without this any user who
+        # can see the message could grant the agent a new host; with
+        # telegram.approvers set, even the allowed user cannot approve
+        # unless listed.
+        if not self._approval_authorized(update):
             logger.warning(
                 "ignoring approval tap from unauthorized user %s",
                 update.effective_user.id if update.effective_user else "unknown",
             )
+            return
+        if not self._claim_update(update):
             return
         action, _, nonce = query.data.partition(":")
         future = self._pending_approvals.get(nonce)
         if future is None or future.done():
             logger.info("approval tap for unknown or settled nonce %s", nonce)
             return
+        # The tap must come from a card this request posted: same chat,
+        # same message. A tap carrying no message cannot be compared and
+        # is refused when cards are on record.
+        cards = self._approval_cards().get(nonce)
+        if cards:
+            message = query.message
+            tapped = (
+                (message.chat.id, message.message_id) if message is not None else None
+            )
+            if tapped not in cards:
+                logger.warning(
+                    "ignoring approval tap from %s for a card posted to %s",
+                    tapped,
+                    sorted(cards),
+                )
+                return
         future.set_result(action == "cotf-grant")
 
     async def _on_suggestion_tap(
@@ -430,6 +817,9 @@ class TelegramFrontend(Frontend):
                 update.effective_user.id if update.effective_user else "unknown",
             )
             return
+        if not self._claim_update(update):
+            await query.answer()
+            return
         index = self._suggestion_index(query.data)
         message = query.message
         key = (message.chat.id, message.message_id) if message is not None else None
@@ -443,6 +833,23 @@ class TelegramFrontend(Frontend):
         if label is None:
             await query.answer(text="This option is no longer available.")
             logger.info("suggestion tap for unknown index, dropping")
+            return
+        # Per-sender quota, the same conservative bound Slack's button
+        # gate uses. Refused before the menu is spent, so the tapper can
+        # retry when the window slides.
+        sender_id = update.effective_user.id if update.effective_user else 0
+        now = time.monotonic()
+        times = [
+            t
+            for t in self._suggestion_times().get(sender_id, [])
+            if now - t < SUGGESTION_TURN_WINDOW_SECONDS
+        ]
+        self._suggestion_times()[sender_id] = times
+        if len(times) >= SUGGESTION_TURN_LIMIT:
+            await query.answer(
+                text="Too many turns in a short window; try again shortly."
+            )
+            logger.info("suggestion tap from %s refused: quota", sender_id)
             return
         # Telegram gives a tapped button no selected state, so the menu is
         # retired on any tap: the toast says what was sent, and the ✓ remnant
@@ -478,6 +885,7 @@ class TelegramFrontend(Frontend):
             return
         chat_id = update.effective_chat.id
         sender = self._chat_names.get(chat_id, "unknown")
+        self._suggestion_times().setdefault(sender_id, []).append(time.monotonic())
         # Same sender marker a typed message carries, so the agent sees who
         # pressed the button.
         await self._on_message(chat_id, f"{sender_marker(chat_id, sender)} {label}")
@@ -515,7 +923,7 @@ class TelegramFrontend(Frontend):
     async def send(self, chat_id: int, response: Response) -> list[Path] | None:
         if not self._app:
             return []
-        text = response.body
+        text = _masked_text(response.body)
         stats, tools = footer_parts(response, "telegram")
         if stats:
             text = f"{text}\n\n_{stats}_"
@@ -525,7 +933,7 @@ class TelegramFrontend(Frontend):
         # One button per row: short labels read better stacked on a phone.
         # Empty suggestions mean no buttons; the store below is how a tap
         # resolves the label back out of this message.
-        labels = response.suggestions
+        labels = [_masked_text(label) for label in response.suggestions]
         keyboard = None
         if labels:
             keyboard = InlineKeyboardMarkup(
@@ -595,22 +1003,31 @@ class TelegramFrontend(Frontend):
     ) -> int | None:
         """Send a reply split into chunks; return the last chunk's message id
         (None when nothing was sent), so the caller can key per-message state
-        to the message that actually carries the keyboard."""
-        lines = text.split("\n")
-        chunk = ""
+        to the message that actually carries the keyboard.
+
+        Splitting is lossless (`split_blocks`, the same splitter Slack uses):
+        a single line longer than the limit is cut into limit-sized pieces
+        and sent as several messages. The previous line packer truncated
+        such a line at the limit and silently dropped the tail.
+
+        The whole reply is capped at `MAX_REPLY_MESSAGES` messages (D09):
+        past ~200k characters the text is truncated with a visible notice
+        before splitting, so a runaway body cannot become hundreds of
+        posts (or make the splitter chew an unbounded string).
+        """
+        if not text.strip("\n"):
+            return None  # empty / newlines only is not a message
+        capped = truncate_reply(text, MAX_REPLY_MESSAGES * MAX_MESSAGE_LENGTH)
+        chunks = split_blocks(capped, limit=MAX_MESSAGE_LENGTH)
+        while len(chunks) > MAX_REPLY_MESSAGES:
+            capped = truncate_reply(text, max(1, len(capped) // 2))
+            chunks = split_blocks(capped, limit=MAX_MESSAGE_LENGTH)
         last_id: int | None = None
-        for line in lines:
-            candidate = f"{chunk}\n{line}" if chunk else line
-            if len(candidate) > MAX_MESSAGE_LENGTH:
-                if chunk:
-                    last_id = await self._send_msg(chat_id, chunk)
-                chunk = line[:MAX_MESSAGE_LENGTH]
-            else:
-                chunk = candidate
-        if chunk:
+        for index, chunk in enumerate(chunks):
             # The keyboard rides only the last chunk: intermediate chunks are
             # splits of one reply, and the buttons belong on the tail end.
-            last_id = await self._send_msg(chat_id, chunk, reply_markup=reply_markup)
+            markup = reply_markup if index == len(chunks) - 1 else None
+            last_id = await self._send_msg(chat_id, chunk, reply_markup=markup)
         return last_id
 
     async def _send_msg(
@@ -637,32 +1054,314 @@ class TelegramFrontend(Frontend):
 
     # --- Receiving ---
 
-    def _allowed(self, update: Update) -> bool:
-        return (
-            update.effective_user is not None
-            and update.effective_user.id == self._current_allowed_user_id()
-        )
+    def _private_chat(self, update: Update) -> bool:
+        """Whether the update's chat is affirmatively a private chat.
 
-    def _current_allowed_user_id(self) -> int:
-        """Authorization principal, re-read so revocation applies immediately."""
+        Fail-closed on absence: a missing chat or a missing/non-string
+        chat type is rejected, not waved through on the user check
+        alone. A real Telegram chat always carries a string type, so
+        absence means a partial or synthetic update -- exactly the
+        shape that must not inherit the operator's authority by
+        omission. (Non-string objects that are not plain JSON-shaped
+        values only occur in test doubles; the wire type is a string
+        or absent, and absent is what is rejected here.)
+        """
+        chat = update.effective_chat
+        chat_type = getattr(chat, "type", None) if chat is not None else None
+        # Fail closed on every wire-shaped value that is not affirmatively
+        # "private": absence, any JSON scalar/container, and any other
+        # builtin. PTB delivers ChatType, a str enum whose value is the
+        # wire string, so the string check is the real one; a non-string
+        # object from outside the wire (a test double) is the only thing
+        # that can still pass, and it cannot arrive from Telegram.
+        if isinstance(chat_type, str):
+            if chat_type not in ALLOWED_CHAT_TYPES:
+                logger.warning(
+                    "telegram: ignoring update in %s chat %s; "
+                    "only private chats are accepted",
+                    chat_type,
+                    chat.id if chat is not None else "unknown",
+                )
+                return False
+            return True
+        if chat_type is None or type(chat_type).__module__ == "builtins":
+            logger.warning(
+                "telegram: ignoring update with missing/invalid chat type "
+                "%r (chat %s); only private chats are accepted",
+                chat_type,
+                getattr(chat, "id", "unknown") if chat is not None else "unknown",
+            )
+            return False
+        return True
+
+    def _approval_authorized(self, update: Update) -> bool:
+        """An approver, in a private chat. Both halves required."""
+        user = update.effective_user
+        if user is None or user.id not in self._approvers():
+            return False
+        return self._private_chat(update)
+
+    def _allowed(self, update: Update) -> bool:
+        """The configured operator, in a private chat. Both halves required.
+
+        The chat-type half is what keeps replies and approval cards out of
+        group chats: without it, the operator typing in a group the bot sits
+        in would run turns whose output every member can read. A missing
+        chat type rejects (see `_private_chat`): authorization must be
+        affirmed, not defaulted into.
+        """
+        user = update.effective_user
+        if user is None or user.id != self._current_allowed_user_id():
+            return False
+        return self._private_chat(update)
+
+    def _current_allowed_user_id(self) -> int | None:
+        """Authorization principal, re-read so revocation applies immediately.
+
+        An invalid value denies everyone (None) rather than falling back to
+        the startup value: falling back meant an operator who revoked access
+        by editing the id, then typo'd a later edit, silently re-authorized
+        the very person they had revoked. Absence is different from invalid:
+        unset everywhere keeps the startup value, which is where the id came
+        from in the first place.
+        """
         raw = settings.get("TELEGRAM_ALLOWED_USER_ID", str(self._allowed_user_id))
         try:
-            return int(raw)
-        except ValueError:
+            value = int(raw)
+        except (TypeError, ValueError):
             logger.error(
-                "telegram.allowed_user_id=%r is not an integer; retaining the "
-                "last valid startup value",
+                "telegram.allowed_user_id=%r is not an integer; denying "
+                "everyone until it is fixed (not falling back to the "
+                "startup value)",
                 raw,
             )
-            return self._allowed_user_id
+            return None
+        if value <= 0:
+            logger.error(
+                "telegram.allowed_user_id=%r is not a positive user id; "
+                "denying everyone until it is fixed",
+                raw,
+            )
+            return None
+        return value
+
+    # --- Update dedupe (watermark) ---
+
+    def _message_fresh(self, update: Update) -> bool:
+        """Whether the update's message date is inside the freshness bound.
+
+        Only a real `datetime` is judged: PTB always delivers one, so a
+        missing or non-datetime date is a partial/synthetic update, not a
+        wire shape. A stale message (queued while the daemon was down, or
+        redelivered after the watermark was lost) and a far-future one are
+        both refused -- neither is an instruction from now. Callback taps
+        do not come through here: their message date is the card's, and
+        the tap itself is the fresh act.
+        """
+        message = getattr(update, "message", None)
+        date = getattr(message, "date", None) if message is not None else None
+        if not isinstance(date, datetime):
+            return True
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        now = datetime.now(UTC)
+        if now - date > MESSAGE_MAX_AGE:
+            logger.warning(
+                "telegram: ignoring stale message dated %s (older than %s)",
+                date.isoformat(),
+                MESSAGE_MAX_AGE,
+            )
+            return False
+        if date - now > MESSAGE_MAX_FUTURE_SKEW:
+            logger.warning(
+                "telegram: ignoring future-dated message dated %s",
+                date.isoformat(),
+            )
+            return False
+        return True
+
+    def _accept(self, update: Update) -> bool:
+        """Authorized, fresh, *and* not a redelivery. The gate every
+        side-effecting handler runs first.
+
+        Authorization is checked before claiming so an unauthorized update
+        cannot advance the watermark past an operator update still queued
+        behind it. Freshness is checked before claiming too, so a stale
+        queued update does not consume its id.
+        """
+        return (
+            self._allowed(update)
+            and self._message_fresh(update)
+            and self._claim_update(update)
+        )
+
+    def _claim_update(self, update: Update) -> bool:
+        """Claim this update_id, or return False for a redelivery/old update.
+
+        Claiming happens before the handler runs and is persisted first, so
+        the semantics are at-most-once: a crash mid-turn loses that turn
+        rather than re-executing it after restart. For an agent that runs
+        commands, a lost message the operator can re-send beats a duplicated
+        execution they cannot un-send. The check-and-set has no await in it,
+        so concurrent handlers cannot both claim the same id.
+
+        A non-integer update_id cannot be deduped and is let through; real
+        Telegram updates always carry an int, so this only affects partial
+        or synthetic update objects.
+        """
+        update_id = getattr(update, "update_id", None)
+        if not isinstance(update_id, int) or isinstance(update_id, bool):
+            logger.debug(
+                "telegram: update without an integer update_id (%r); "
+                "cannot dedupe, processing",
+                update_id,
+            )
+            return True
+        if not self._watermark_loaded:
+            self._load_watermark()
+        if self._watermark is not None and update_id <= self._watermark:
+            logger.info(
+                "telegram: dropping redelivered/old update %s (watermark %s)",
+                update_id,
+                self._watermark,
+            )
+            return False
+        self._watermark = update_id
+        self._save_watermark()
+        return True
+
+    def _quarantine_watermark(self, reason: str) -> None:
+        """Move a corrupt watermark aside as evidence, never silently reset.
+
+        The old behaviour -- log a warning and start empty -- destroyed
+        the evidence and quietly re-opened the redelivery window the
+        watermark exists to close. Renaming to `.corrupt` (numbered if
+        one is already there) keeps the bytes for the operator while
+        letting the daemon start: a corrupt ledger must not take the
+        bot down, but it must not vanish either. A rename failure is
+        logged and swallowed for the same reason.
+        """
+        target = WATERMARK_FILE.with_name(WATERMARK_FILE.name + ".corrupt")
+        counter = 1
+        while target.exists() or target.is_symlink():
+            counter += 1
+            target = WATERMARK_FILE.with_name(
+                f"{WATERMARK_FILE.name}.corrupt.{counter}"
+            )
+        try:
+            os.replace(WATERMARK_FILE, target)
+        except OSError as exc:
+            logger.error(
+                "telegram: watermark %s is corrupt (%s) and could not be "
+                "moved aside to %s: %s; starting with an empty watermark, "
+                "redelivered updates may re-run",
+                WATERMARK_FILE,
+                reason,
+                target,
+                exc,
+            )
+            return
+        logger.error(
+            "telegram: watermark %s is corrupt (%s); moved to %s and "
+            "starting with an empty watermark -- redelivered updates "
+            "may re-run until a new watermark is written",
+            WATERMARK_FILE,
+            reason,
+            target,
+        )
+
+    def _load_watermark(self) -> None:
+        """Read the persisted watermark; corrupt starts empty, loudly.
+
+        Starting empty degrades to the pre-watermark behaviour (a
+        redelivery after restart runs again) instead of stopping the
+        daemon, the same trade slack_watermarks and event_dedupe make
+        -- but the corrupt file is preserved as `.corrupt` evidence
+        (see `_quarantine_watermark`) rather than silently reset.
+        A symlinked watermark is corrupt by definition: following it
+        would let whoever planted the link choose the ledger.
+        """
+        self._watermark_loaded = True
+        if WATERMARK_FILE.is_symlink():
+            self._quarantine_watermark("watermark file is a symlink")
+            return
+        try:
+            raw = json.loads(WATERMARK_FILE.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError) as exc:
+            self._quarantine_watermark(str(exc))
+            return
+        value = raw.get("update_id") if isinstance(raw, dict) else None
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            self._quarantine_watermark(f"malformed update_id {value!r}")
+            return
+        if self._watermark is None or value > self._watermark:
+            self._watermark = value
+
+    def _save_watermark(self) -> None:
+        """Persist the watermark atomically at 0600.
+
+        A write failure is logged and swallowed: the in-memory watermark
+        still dedupes within this process, and raising would cost the
+        message being handled right now. The staging file is a random
+        `mkstemp` name (O_EXCL), never a predictable path a planted
+        symlink could redirect. fsync before the rename, and fsync of
+        the directory after it, are cheap at human message rates and
+        are what make the claim survive a power loss, not just a
+        restart.
+        """
+        tmp_path: Path | None = None
+        try:
+            WATERMARK_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{WATERMARK_FILE.name}.",
+                suffix=".tmp",
+                dir=WATERMARK_FILE.parent,
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    fd = -1  # owned by the handle now
+                    handle.write(json.dumps({"update_id": self._watermark}))
+                    handle.write("\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            os.replace(tmp_path, WATERMARK_FILE)
+            tmp_path = None
+            dir_fd = os.open(WATERMARK_FILE.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as exc:
+            logger.warning(
+                "telegram: could not write watermark %s: %s",
+                WATERMARK_FILE,
+                exc,
+            )
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     async def _on_update(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self._allowed(update) or not update.message or not update.effective_chat:
+        if not self._accept(update) or not update.message or not update.effective_chat:
             return
         msg = update.message
         chat_id = update.effective_chat.id
         self._track_name(chat_id, update.effective_user)
         caption = msg.text or msg.caption or ""
+        # A forwarded message's words are its originator's, not the
+        # operator's: render the origin and fence the content as
+        # untrusted before it reaches the agent.
+        origin_line = _forward_origin_text(msg)
+        if origin_line:
+            caption = _fence_forwarded(
+                caption or "(forwarded with no text)", origin_line
+            )
 
         file_id, file_name = self._extract_file(msg)
 
@@ -691,7 +1390,7 @@ class TelegramFrontend(Frontend):
     async def _on_unsupported(
         self, update: Update, ctx: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        if self._allowed(update) and update.message:
+        if self._accept(update) and update.message:
             await update.message.reply_text(
                 "Audio, video, and stickers aren't supported yet. Send text, files, or images."
             )
@@ -707,7 +1406,7 @@ class TelegramFrontend(Frontend):
         return datetime.now().strftime("%Y%m%d-%H%M%S")
 
     async def _cmd_new(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self._allowed(update) or not update.message or not update.effective_chat:
+        if not self._accept(update) or not update.message or not update.effective_chat:
             return
         chat_id = update.effective_chat.id
         token = self._mint_session_token()
@@ -728,7 +1427,7 @@ class TelegramFrontend(Frontend):
         reached Telegram (it lives in `Orchestrator.on_message`); without this it
         could fire with nothing the user could do to trigger — or to expect — it.
         """
-        if not self._allowed(update) or not update.message or not update.effective_chat:
+        if not self._accept(update) or not update.message or not update.effective_chat:
             return
         chat_id = update.effective_chat.id
         if not self._orchestrator:
@@ -744,7 +1443,7 @@ class TelegramFrontend(Frontend):
         here but the chat id: the orchestrator owns the pin, and it answers with
         the text to post whether the request was accepted or refused.
         """
-        if not self._allowed(update) or not update.message or not update.effective_chat:
+        if not self._accept(update) or not update.message or not update.effective_chat:
             return
         chat_id = update.effective_chat.id
         if not self._orchestrator:
@@ -764,7 +1463,7 @@ class TelegramFrontend(Frontend):
         action: a person who stopped a turn learns nothing extra from different
         wording on one platform.
         """
-        if not self._allowed(update) or not update.message or not update.effective_chat:
+        if not self._accept(update) or not update.message or not update.effective_chat:
             return
         chat_id = update.effective_chat.id
         stopped = False
@@ -775,7 +1474,7 @@ class TelegramFrontend(Frontend):
         )
 
     async def _cmd_status(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self._allowed(update) or not update.message or not update.effective_chat:
+        if not self._accept(update) or not update.message or not update.effective_chat:
             return
         chat_id = update.effective_chat.id
         if self._orchestrator:
@@ -808,16 +1507,28 @@ class TelegramFrontend(Frontend):
         workspace = workspace_path(self.workspace_name(chat_id), DATA_DIR)
         workspace.mkdir(parents=True, exist_ok=True)
         dest = inbox_path(workspace, file_name)
-        tg_file = await self._app.bot.get_file(file_id)
-        fd, temp_name = tempfile.mkstemp(prefix=".cotf-download-", dir=workspace)
-        os.close(fd)
-        temp_path = Path(temp_name)
+        temp_path: Path | None = None
         try:
+            tg_file = await self._app.bot.get_file(file_id)
+            fd, temp_name = tempfile.mkstemp(prefix=".cotf-download-", dir=workspace)
+            os.close(fd)
+            temp_path = Path(temp_name)
             await tg_file.download_to_drive(temp_path)
             install_download(temp_path, dest)
         except BaseException:
-            temp_path.unlink(missing_ok=True)
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+            # inbox_path reserved dest with an empty placeholder; a failed
+            # download must not leave it behind as a phantom upload.
+            release_inbox_placeholder(dest)
             raise
+        try:
+            from claude_on_the_fly.taint import TaintRegistry, taint_mode
+
+            if taint_mode() != "off":
+                TaintRegistry().mark(dest, source="attachment:telegram")
+        except Exception:
+            logger.exception("taint: could not mark attachment %s", dest)
         logger.info("Saved file %s for chat %s", file_name, chat_id)
         return dest
 
@@ -871,6 +1582,7 @@ class TelegramFrontend(Frontend):
 
 
 def main() -> None:
+    logs.disable_core_dumps()
     import argparse
     import sys
 

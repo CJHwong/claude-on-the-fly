@@ -19,6 +19,9 @@ Your user ID goes in `~/.claude-on-the-fly/config.yaml`:
 ```yaml
 telegram:
   allowed_user_id: your-id-from-step-5
+  # Optional: who may tap approval buttons. Unset, allowed_user_id approves.
+  # Set, only these ids approve — list yourself too if you still should.
+  # approvers: [your-id-from-step-5]
 ```
 
 Then:

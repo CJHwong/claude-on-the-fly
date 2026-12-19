@@ -86,6 +86,41 @@ async def _notify_interrupted(notifier: Notifier, job: Job) -> None:
         logger.exception("jobs: could not tell %s's origin it was interrupted", job.id)
 
 
+async def _deliver_dead_letters(
+    queue: JobQueue,
+    notifier: Notifier,
+    alert_sink: AlertSink | None,
+    *,
+    skip_job_id: str | None = None,
+) -> int:
+    """Notify and alert jobs the queue dead-lettered (attempt cap reached).
+
+    Optional queue capability, like `requeue`: an adapter with its own
+    dead-letter mechanism need not provide `drain_dead_letters`, and its
+    absence is not an error. The origin gets the failure as its reply and
+    the alert sink gets it as a failure alert — a poison job must end
+    loudly, not vanish into `failed/`."""
+    drain = getattr(queue, "drain_dead_letters", None)
+    if drain is None:
+        return 0
+    delivered = 0
+    for delivery in drain():
+        if delivery.job_id == skip_job_id:
+            continue  # the caller notifies/alerts this one itself
+        await _deliver(
+            queue, notifier, delivery.job_id, delivery.origin, delivery.result
+        )
+        if alert_sink is not None:
+            try:
+                await alert_sink.alert(delivery.origin, delivery.result)
+            except Exception:
+                logger.exception(
+                    "jobs: could not alert dead letter %s", delivery.job_id
+                )
+        delivered += 1
+    return delivered
+
+
 async def redeliver_pending(queue: JobQueue, notifier: Notifier) -> int:
     """Re-post results that were completed but never delivered. Returns the count.
 
@@ -115,6 +150,9 @@ async def run_once(
     """Claim, run, complete, and notify one job. Returns True if a job was
     handled, False if the queue was empty."""
     job = queue.claim()
+    # Claiming can dead-letter other jobs (attempt cap already reached);
+    # their origins are owed the news even when this claim found no work.
+    await _deliver_dead_letters(queue, notifier, alert_sink)
     if job is None:
         return False
     logger.info("jobs: running %s", job.id)
@@ -126,6 +164,37 @@ async def run_once(
         # say so here.
         await _notify_interrupted(notifier, job)
         raise
+    except Exception as exc:
+        # A runner that raises produced no result. When the queue can
+        # requeue, the job retries (bounded by the attempt cap stamped at
+        # claim, with backoff) instead of sitting in cur/ until a restart
+        # recovers it; once attempts are used up it is dead-lettered and
+        # the failure completes, notifies, and alerts like any other.
+        # Without a requeue capability the old behavior stands: propagate,
+        # leaving the job in cur/ for recovery at the next start. A handled
+        # failure (`Result(ok=False)`) never reaches here — it is terminal.
+        requeue = getattr(queue, "requeue", None)
+        if requeue is None:
+            raise
+        if requeue(job):
+            logger.warning(
+                "jobs: runner raised for %s (attempt %d); requeued: %s",
+                job.id,
+                job.attempts,
+                exc,
+            )
+            return True
+        result = Result(
+            ok=False,
+            text=(
+                f"Job failed after {job.attempts} attempt(s) and was "
+                f"dead-lettered: {exc}"
+            ),
+        )
+        # The queue recorded its own dead-letter delivery for this job;
+        # the completion path below notifies and alerts, so skip that one
+        # rather than telling the origin twice (others still deliver).
+        await _deliver_dead_letters(queue, notifier, alert_sink, skip_job_id=job.id)
     queue.complete(job, result)
     if recorder is not None:
         # Guarded even though the port forbids raising: this sits between a
@@ -175,6 +244,11 @@ async def run_loop(
     recovered = queue.recover_stale(None)
     if recovered:
         logger.info("jobs: recovered %d stale job(s) at startup", recovered)
+    # Recovery dead-letters jobs that already used up their attempts (the
+    # crash-loop bound); tell their origins before claiming new work.
+    dead = await _deliver_dead_letters(queue, notifier, alert_sink)
+    if dead:
+        logger.info("jobs: dead-lettered %d job(s) at startup", dead)
 
     # Before claiming anything: a reply somebody is still waiting for costs one
     # message to send, and the alternative to sending it is never sending it.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
+# dependencies = []
 # ///
 """Validate skill-reflect proposals against the evidence, render the digest, record state.
 

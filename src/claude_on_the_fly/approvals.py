@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -70,6 +71,13 @@ TOOL_RATE_WINDOW_SECONDS = 600.0
 # can still change their mind later in the run, long enough to absorb a retry
 # storm. Distinct from the rate limit, which bounds *distinct* subjects.
 _DENY_COOLDOWN_SECONDS = 120.0
+
+# Hard bounds on the in-memory maps. A hijacked agent can mint distinct
+# subjects faster than any TTL expires them; without a cap the maps are
+# a memory pin, and without a sweep the dead entries never leave.
+_MAX_GRANTS = 4096
+_MAX_DENIED = 4096
+_MAX_PENDING_ASKS = 128
 
 
 @dataclass(frozen=True)
@@ -158,20 +166,46 @@ class GrantStore:
         self._expiry: dict[str, float] = {}
 
     def grant(self, key: str, ttl_seconds: float) -> None:
+        if len(self._expiry) >= _MAX_GRANTS:
+            self.sweep()
         self._expiry[key] = self._clock() + ttl_seconds
 
     def allows(self, key: str) -> bool:
+        return self.remaining(key) is not None
+
+    def remaining(self, key: str) -> float | None:
+        """Seconds left on `key`'s grant, or None when there is no live grant.
+
+        Callers that open something under a grant (an egress tunnel) cap
+        that thing's lifetime at this, so it cannot outlive the decision
+        that authorised it merely because it started near the end.
+        """
         expires_at = self._expiry.get(key)
         if expires_at is None:
-            return False
-        if self._clock() >= expires_at:
+            return None
+        left = expires_at - self._clock()
+        if left <= 0:
             del self._expiry[key]
-            return False
-        return True
+            return None
+        return left
 
     def revoke(self, key: str) -> None:
         """Remove one live grant immediately, if it exists."""
         self._expiry.pop(key, None)
+
+    def sweep(self) -> int:
+        """Drop every expired grant now; return how many were dropped.
+
+        Expiry is otherwise lazy (checked on read), so a store nobody
+        reads again keeps dead entries forever. Sweeping is what bounds
+        the map in a long-lived daemon; `grant` sweeps opportunistically
+        once the map is large, and callers may sweep on a timer.
+        """
+        now = self._clock()
+        dead = [key for key, exp in self._expiry.items() if exp <= now]
+        for key in dead:
+            del self._expiry[key]
+        return len(dead)
 
     def active(self) -> list[str]:
         """Unexpired grant keys, for the startup summary and heartbeat."""
@@ -216,6 +250,133 @@ def tool_policy() -> ApprovalPolicy:
     )
 
 
+class GlobalApprovalBudget:
+    """One ask budget shared across every ApprovalBroker (all sessions/kinds).
+
+    Per-kind, per-session rate limits bound one conversation; they do
+    not bound the operator. N sessions each asking at their own limit
+    is N times the prompts, and prompt fatigue is the failure the rate
+    limit exists to prevent. The frontend wiring constructs ONE of
+    these and passes it as ``ApprovalBroker(global_budget=...)`` to
+    every broker it creates; brokers without one behave as before.
+    Thread-safe: brokers live on several event loops/threads.
+    """
+
+    def __init__(
+        self,
+        limit: int = 120,
+        window_seconds: float = 600.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if limit <= 0 or window_seconds <= 0:
+            raise ValueError("global approval budget needs a positive limit/window")
+        self._limit = limit
+        self._window = window_seconds
+        self._clock = clock
+        self._recent: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        """Charge one operator question; False when the window is full."""
+        now = self._clock()
+        with self._lock:
+            cutoff = now - self._window
+            while self._recent and self._recent[0] < cutoff:
+                self._recent.popleft()
+            if len(self._recent) >= self._limit:
+                return False
+            self._recent.append(now)
+            return True
+
+    def remaining(self) -> int:
+        now = self._clock()
+        with self._lock:
+            cutoff = now - self._window
+            while self._recent and self._recent[0] < cutoff:
+                self._recent.popleft()
+            return max(0, self._limit - len(self._recent))
+
+
+class _QuotaLike(Protocol):
+    """policy.Quota's shape, without importing policy (it imports us)."""
+
+    @property
+    def limit(self) -> int: ...
+
+    @property
+    def window_seconds(self) -> float | None: ...
+
+
+class QuotaTracker:
+    """Counts calls against a policy quota (policy.Quota) at the caller.
+
+    The policy engine reports the tightest quota on a decision and
+    deliberately does not count: only the caller knows what one call
+    is. This is that counter, shared by the egress proxy (one tunnel),
+    the credential broker (one request) and the command broker (one
+    execution). `window_seconds=None` counts for the tracker's whole
+    lifetime (a session proxy, a broker process); a window makes it a
+    rolling limit. Keys are bounded and swept so distinct subjects
+    cannot pin memory. Thread-safe.
+    """
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        max_keys: int = 4096,
+    ) -> None:
+        self._clock = clock
+        self._max_keys = max_keys
+        self._hits: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def charge(self, key: str, quota: _QuotaLike | None) -> bool:
+        """Record one call against `quota`; False when it would exceed it.
+
+        `quota` is a policy.Quota (duck-typed: .limit, .window_seconds)
+        or None, which always allows and records nothing.
+        """
+        if quota is None:
+            return True
+        limit = int(quota.limit)
+        window = quota.window_seconds
+        now = self._clock()
+        with self._lock:
+            hits = self._hits.get(key)
+            if hits is None:
+                if len(self._hits) >= self._max_keys:
+                    self._sweep_locked(now)
+                if len(self._hits) >= self._max_keys:
+                    # Cannot track a new key without unbounded growth;
+                    # fail closed rather than wave the call through.
+                    return False
+                hits = self._hits[key] = deque()
+            if window is not None:
+                cutoff = now - float(window)
+                while hits and hits[0] < cutoff:
+                    hits.popleft()
+            if len(hits) >= limit:
+                return False
+            hits.append(now)
+            return True
+
+    def _sweep_locked(self, now: float) -> None:
+        # Lifetime quotas (no window) never expire by time; only keys
+        # whose hits are all older than a day are dropped, which can
+        # only matter for windowed quotas shorter than that.
+        stale = [
+            key
+            for key, hits in self._hits.items()
+            if not hits or hits[-1] < now - 86400.0
+        ]
+        for key in stale:
+            del self._hits[key]
+
+    def sweep(self) -> None:
+        with self._lock:
+            self._sweep_locked(self._clock())
+
+
 class ApprovalBroker:
     """Wraps a gate with the grant store, the never-ask tier, and rate limiting.
 
@@ -239,6 +400,8 @@ class ApprovalBroker:
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         label: str = "",
+        global_budget: GlobalApprovalBudget | None = None,
+        max_pending: int = _MAX_PENDING_ASKS,
     ) -> None:
         self._gate = gate
         # `policy` stays the default for every kind, so the egress caller that
@@ -260,6 +423,8 @@ class ApprovalBroker:
         self._in_flight: dict[str, asyncio.Future[bool]] = {}
         # key -> when the operator's "no" stops suppressing the question.
         self._denied_until: dict[str, float] = {}
+        self._global_budget = global_budget
+        self._max_pending = max_pending
 
     @property
     def store(self) -> GrantStore:
@@ -278,25 +443,49 @@ class ApprovalBroker:
         """True if `key` is already granted. No question is asked."""
         return self._store.allows(key)
 
+    def remaining(self, key: str) -> float | None:
+        """Seconds left on `key`'s standing grant, or None. See GrantStore."""
+        return self._store.remaining(key)
+
     def update_timeout(self, timeout_seconds: float) -> None:
         """Apply a reloaded answer window to subsequent approval requests."""
         self._timeout = timeout_seconds
 
     async def check(self, req: ApprovalRequest) -> bool:
         """Grant `req` from the store, or ask the operator once and cache."""
+        policy = self.policy_for(req.kind)
+        # Never-ask outranks a standing grant. The tier exists for subjects
+        # no operator tap may authorise; checking the store first meant a
+        # grant minted before the subject entered the tier (or by a broker
+        # wired without it) kept authorising it until expiry, which is the
+        # one outcome the tier is defined to prevent. Revoke as well as
+        # refuse, so the dead grant cannot revive if the tier is edited.
+        if policy.refuses(req.subject):
+            self._store.revoke(req.key)
+            logger.warning(
+                "%s: refuse %s without asking (never-ask policy)", self._tag, req.key
+            )
+            return False
         if self._store.allows(req.key):
             # Reusing a grant used to be silent, which left the busiest outcome
             # in a long run with no record at all: after the first approval every
             # later request produced nothing here.
             logger.debug("%s: %s allowed by standing grant", self._tag, req.key)
             return True
-        policy = self.policy_for(req.kind)
-        if policy.refuses(req.subject):
-            logger.warning(
-                "%s: refuse %s without asking (never-ask policy)", self._tag, req.key
-            )
-            return False
         if self._in_deny_cooldown(req.key):
+            return False
+        if (
+            len(self._denied_until) > _MAX_DENIED
+            or len(self._store._expiry) > _MAX_GRANTS
+        ):
+            self.sweep()
+        if req.key not in self._in_flight and len(self._in_flight) >= self._max_pending:
+            logger.warning(
+                "%s: deny %s (%d approval questions already pending)",
+                self._tag,
+                req.key,
+                len(self._in_flight),
+            )
             return False
         if self._rate_limited(req.kind):
             logger.warning(
@@ -309,7 +498,31 @@ class ApprovalBroker:
                 self._store.active(),
             )
             return False
+        if (
+            self._global_budget is not None
+            and req.key not in self._in_flight
+            and not self._global_budget.try_acquire()
+        ):
+            logger.warning(
+                "%s: deny %s (global approval budget exhausted across sessions)",
+                self._tag,
+                req.key,
+            )
+            return False
         return await self._ask_once(req)
+
+    def sweep(self) -> None:
+        """Drop expired grants, deny-cooldowns and stale rate windows."""
+        self._store.sweep()
+        now = self._clock()
+        for key in [k for k, until in self._denied_until.items() if until <= now]:
+            del self._denied_until[key]
+        for kind, recent in list(self._recent.items()):
+            cutoff = now - self.policy_for(kind).window_seconds
+            while recent and recent[0] < cutoff:
+                recent.popleft()
+            if not recent:
+                del self._recent[kind]
 
     def policy_for(self, kind: str) -> ApprovalPolicy:
         """The policy governing `kind`, falling back to the shared default."""
@@ -364,6 +577,8 @@ class ApprovalBroker:
             logger.exception("%s: deny %s (gate raised)", self._tag, req.key)
             return False
         if not granted:
+            if len(self._denied_until) >= _MAX_DENIED:
+                self.sweep()
             self._denied_until[req.key] = (
                 self._clock() + self._policy.deny_cooldown_seconds
             )

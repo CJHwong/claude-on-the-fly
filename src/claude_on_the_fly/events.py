@@ -25,9 +25,11 @@ import logging
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from claude_on_the_fly import agent
+from claude_on_the_fly.logs import ensure_private_dir
+from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +48,29 @@ EVENT_WORKER_FAILED = "worker_failed"  # unhandled exception in worker
 EVENT_SESSION_COMPACTED = "session_compacted"
 
 
+def _masked(value: object) -> object:
+    """A record value with secret shapes masked, recursively.
+
+    Error strings are the usual carrier (`error=str(exc)` where the
+    exception quoted the credential it rejected), but identifier,
+    workspace and extras are agent-shaped too, and this file sits in
+    the state tree for as long as anyone keeps it. Strings are
+    stripped of controls and masked; containers recurse; numbers,
+    bools and None cannot carry a credential and pass through.
+    """
+    if isinstance(value, str):
+        return mask_secrets(strip_controls(value))[0]
+    if isinstance(value, dict):
+        return {str(key): _masked(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_masked(item) for item in value]
+    return value
+
+
 class EventLog:
     def __init__(self, path: Path = DEFAULT_PATH) -> None:
         self.path = path
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.path.parent)
 
     def append(
         self,
@@ -61,22 +82,30 @@ class EventLog:
     ) -> None:
         record: dict[str, Any] = {
             "ts": datetime.now(UTC).isoformat(timespec="seconds"),
-            "type": event_type,
-            "source": source,
-            "identifier": identifier,
+            "type": _masked(event_type),
+            "source": _masked(source),
+            "identifier": _masked(identifier),
         }
         for key, value in extra.items():
             if value is None:
                 continue
             # str() Path objects so the JSON is portable + diff-friendly.
             if isinstance(value, Path):
-                record[key] = str(value)
+                record[key] = _masked(str(value))
             else:
-                record[key] = value
+                record[key] = _masked(value)
         line = json.dumps(record, default=str, ensure_ascii=False) + "\n"
 
         try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            # 0600 + O_NOFOLLOW + fchmod: the audit log names
+            # workspaces, sessions and errors, and its path is
+            # predictable enough to plant a symlink at.
+            fd = os.open(
+                self.path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            os.fchmod(fd, 0o600)
         except OSError:
             logger.exception("events: open(%s) for append failed", self.path)
             return
@@ -95,13 +124,14 @@ class EventLog:
         are skipped silently — they typically come from a crashed write
         and the next clean line is what we want anyway.
         """
-        if n <= 0 or not self.path.exists():
+        if n <= 0 or self.path.is_symlink() or not self.path.exists():
             return []
 
         block = 8192
         data = bytearray()
         try:
-            with self.path.open("rb") as f:
+            fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as f:
                 f.seek(0, os.SEEK_END)
                 pos = f.tell()
                 # Read backward until we have enough newlines or reach start.
@@ -131,5 +161,7 @@ class EventLog:
             except json.JSONDecodeError:
                 continue
             if isinstance(record, dict):
-                out.append(record)
+                # Mask on read too: rows written before masking
+                # existed still sit in the file the TUI renders.
+                out.append(cast("dict[str, Any]", _masked(record)))
         return out[-n:]

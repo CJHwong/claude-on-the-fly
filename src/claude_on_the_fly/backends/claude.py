@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 from claude_on_the_fly import (
@@ -199,38 +200,33 @@ def _session_has_content(path: Path) -> bool:
 def _stage_system_prompt(workspace: Path, text: str) -> Path:
     """Write the system prompt where the CLI will read it, and return the path.
 
-    In the workspace because that is the one directory both jail profiles grant
-    the agent (`sandbox._readable_paths`), so it is the only place the CLI can
-    open reliably. mkstemp gives it 0600 and a name no second turn can collide
-    with; the caller discards it once the turn is over.
+    Not in the workspace (TOCTOU): the workspace is agent-writable,
+    so a concurrent or lingering turn could swap the staged file
+    between staging and the CLI reading it at startup, and the
+    replacement would become the system prompt. The sandbox stages
+    it in a private per-turn directory under DATA_DIR and grants
+    exactly that file read-only into the jail; the caller discards
+    it once the turn is over. `workspace` is kept for signature
+    compatibility with callers/tests that name the turn's tree.
 
     A file at all because this is the one argv element whose size cotf does not
     bound. One argv element is capped at MAX_ARG_STRLEN, and the system prompt
     grows with the deployment's own prompt template.
     """
-    fd, name = tempfile.mkstemp(prefix=SYSTEM_PROMPT_FILE_PREFIX, dir=workspace)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    return Path(name)
+    _ = workspace
+    return sandbox.stage_system_prompt(text)
 
 
 def _discard_system_prompt(path: Path) -> None:
     """Remove the staged prompt, and never let that failure outlive the turn.
 
-    The agent runs with bypassPermissions inside this workspace, so by the time
-    the turn ends the path can be a directory, or the mount can be read-only.
     An error raised from a `finally` would replace the turn's own result or its
     own exception, which is the one thing cleanup must not do.
 
-    A daemon killed mid-turn leaves the file behind. That is accepted: it is 0600
-    in the agent's own workspace, whose transcript already carries the same
-    prompt, and the name is unique per run so a later turn neither reads nor
-    needs it.
+    A daemon killed mid-turn leaves the file behind in its private
+    staging directory; the next stage sweeps day-old directories.
     """
-    try:
-        path.unlink(missing_ok=True)
-    except OSError as exc:
-        logger.warning("run: could not remove the staged system prompt: %s", exc)
+    sandbox.discard_staged_prompt(path)
 
 
 def resolve_pty_binary() -> str | None:
@@ -252,6 +248,61 @@ def resolve_pty_binary() -> str | None:
     return None
 
 
+def _probe_env() -> dict[str, str]:
+    """Environment for the skills probe: an allowlist, no credentials.
+
+    The probe spawns the CLI with bypassPermissions just to read its init
+    event; inheriting the daemon env handed it every API key and platform
+    token the daemon holds, for a listing. CLAUDE_CONFIG_DIR is NOT kept:
+    `_probe_skills` points it at an isolated directory holding only skill
+    discovery links, so the user's settings/hooks/MCP config never load.
+    Broker *_BASE_URL endpoints and proxy vars are kept; anything
+    credential-shaped is dropped by omission.
+    """
+    keep = {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "TERM",
+        "TMPDIR",
+        "SHELL",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key in keep or key.startswith(("LC_", "XDG_")) or key.endswith("_BASE_URL")
+    }
+
+
+def _isolated_probe_config(probe_root: Path) -> Path:
+    """A throwaway CLAUDE_CONFIG_DIR exposing only skill discovery.
+
+    The real config dir carries settings.json (hooks), .claude.json (MCP
+    servers) and credentials: a bypassPermissions probe pointed at it
+    would execute user hooks and spawn user MCP servers just to list
+    skills. The isolated dir symlinks only `skills/` and `plugins/` (the
+    two trees skill discovery reads) and nothing else, and the probe argv
+    additionally pins an empty strict MCP config and empty hooks, so no
+    user MCP server or hook can load even through a plugin.
+    """
+    config = probe_root / "config"
+    config.mkdir(parents=True)
+    real = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    for name in ("skills", "plugins"):
+        source = real / name
+        if source.is_dir():
+            (config / name).symlink_to(source, target_is_directory=True)
+    return config
+
+
 async def _probe_skills(
     prefix: list[str], binary: list[str]
 ) -> tuple[list[str], list[dict]]:
@@ -260,8 +311,10 @@ async def _probe_skills(
     The init line lists every resolvable skill (and the active plugins with
     their paths) and is emitted before the model turn runs, so we read that one
     line and reap the whole process tree before any tokens are spent. Probed
-    from $HOME so it reflects the user + plugin skills a workspace inherits
-    (workspaces carry no project-local .claude).
+    from a temp dir, not $HOME, and against an isolated config dir (see
+    `_isolated_probe_config`): user + plugin skills resolve through the
+    symlinked trees, while user settings/hooks/MCP never load into a
+    bypassPermissions probe.
     """
     cmd = [
         *prefix,
@@ -272,25 +325,34 @@ async def _probe_skills(
         "--verbose",
         "--permission-mode",
         "bypassPermissions",
+        "--strict-mcp-config",
+        "--mcp-config",
+        '{"mcpServers": {}}',
+        "--settings",
+        '{"hooks": {}}',
         "warm",
     ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=str(Path.home()),
-        limit=16 * 1024 * 1024,
-        start_new_session=True,
-    )
-    agent.track_agent_process(proc, cmd)
-    assert proc.stdout is not None
-    try:
-        line = await asyncio.wait_for(proc.stdout.readline(), timeout=30)
-    except TimeoutError:
-        logger.warning("list_skills: timed out waiting for init event")
-        return [], []
-    finally:
-        await agent._kill_process_tree(proc)
+    with tempfile.TemporaryDirectory(prefix="cotf-probe-") as probe_cwd:
+        env = _probe_env()
+        env["CLAUDE_CONFIG_DIR"] = str(_isolated_probe_config(Path(probe_cwd)))
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=probe_cwd,
+            env=env,
+            limit=16 * 1024 * 1024,
+            start_new_session=True,
+        )
+        agent.track_agent_process(proc, cmd)
+        assert proc.stdout is not None
+        try:
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout=30)
+        except TimeoutError:
+            logger.warning("list_skills: timed out waiting for init event")
+            return [], []
+        finally:
+            await agent._kill_process_tree(proc)
     try:
         event = json.loads(line)
     except (json.JSONDecodeError, TypeError, ValueError):
@@ -394,6 +456,7 @@ class ClaudeBackend:
         nudge_prompt: str | None = None,
         facts: dict[str, str] | None = None,
     ) -> Response:
+        turn_started = time.monotonic()
         logger.info(
             "session: id=%s platform=%s user=%s context=%s workspace=%s",
             session_uuid,
@@ -554,11 +617,35 @@ class ClaudeBackend:
             retry_argv = [*base, "--resume", session_uuid]
             if self.pty:
                 retry_argv.append(nudge)
+            # The nudge shares the turn's deadline: handing it a fresh
+            # full timeout would let one turn run (and bill) for twice
+            # the caller's budget.
+            remaining = (
+                None if timeout is None else timeout - (time.monotonic() - turn_started)
+            )
+            if remaining is not None and remaining <= 0:
+                logger.warning(
+                    "agent.run: deadline spent, skipping nudge session=%s",
+                    session_uuid,
+                )
+                body = agent.EMPTY_REPLY_NOTICE
+                tokens_in, tokens_out = self._extract_tokens(
+                    cli_output, workspace, session_uuid, usage_offset
+                )
+                return Response(
+                    body=body,
+                    cost=cli_output.get("total_cost_usd", 0),
+                    duration=cli_output.get("duration_ms", 0) / 1000,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    tool_counts=cli_output.get("tool_counts", {}),
+                    skill_counts=cli_output.get("skill_counts", {}),
+                )
             try:
                 retry_output = await executor(
                     workspace,
                     retry_argv,
-                    timeout=timeout,
+                    timeout=remaining,
                     stdin_text=None if self.pty else nudge,
                 )
             except quota.AccountExhaustedError as failure:

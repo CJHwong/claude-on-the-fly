@@ -729,8 +729,8 @@ def test_dispatch_fields_survive_enqueue_and_claim(tmp_path: Path) -> None:
 
 
 def test_a_job_without_dispatch_fields_is_an_unkeyed_one_shot(tmp_path: Path) -> None:
-    """A record written by a producer that does not care about any of them — or
-    before they existed — is ordinary work, not poison."""
+    """An unsigned record (pre-signing producer) is quarantined, not run:
+    the queue file is an authorization credential now (P0-6)."""
     queue = FileInboxQueue(tmp_path)
     (tmp_path / "new").mkdir(parents=True)
     (tmp_path / "new" / "1-a.json").write_text(
@@ -738,15 +738,8 @@ def test_a_job_without_dispatch_fields_is_an_unkeyed_one_shot(tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    claimed = queue.claim()
-
-    assert claimed is not None
-    assert claimed.key is None
-    assert claimed.session_key is None
-    assert claimed.timeout is None
-    assert claimed.platform == "jobs"
-    assert claimed.min_tool_calls == 0
-    assert claimed.success_marker is None
+    assert queue.claim() is None
+    assert list((tmp_path / "failed").glob("*.json"))
 
 
 def test_a_wrongly_typed_dispatch_field_is_poison(tmp_path: Path) -> None:
@@ -931,15 +924,21 @@ class TestRacesAndPermissionProblems:
         failing a job whose work is already done."""
         queue = FileInboxQueue(tmp_path)
 
-        def write_fails(self, *_args, **_kwargs):
+        # The marker is staged atomically (mkstemp + fsync + os.replace via
+        # _stage_and_replace) since the queue-signing hardening, so refusing
+        # Path.write_text no longer reaches the write at all -- the marker
+        # simply landed and nothing warned. Refuse the staging write, which
+        # is the operation that can actually fail on a read-only filesystem.
+        def write_fails(*_args, **_kwargs):
             raise OSError("read-only filesystem")
 
-        monkeypatch.setattr(Path, "write_text", write_fails)
+        monkeypatch.setattr(file_queue, "_stage_and_replace", write_fails)
         with caplog.at_level("WARNING", logger="claude_on_the_fly.jobs.file_queue"):
-            queue.mark_delivered("1")
+            queue.mark_delivered("1")  # must not raise
         assert "could not mark 1 delivered" in "\n".join(
             r.getMessage() for r in caplog.records
         )
+        assert not (tmp_path / "done" / "1.delivered.json").exists()
 
     def test_a_result_that_cannot_be_stated_is_skipped_by_undelivered(
         self, tmp_path: Path, monkeypatch
@@ -1246,8 +1245,8 @@ class TestAvailableAt:
         assert list((tmp_path / "jobs" / "failed").glob("*.json"))
 
     def test_an_old_worker_reads_as_immediately_due(self, tmp_path: Path) -> None:
-        """Mixed-version rollout: a worker older than the field ignores it and
-        runs the job now — the same downgrade direction as an unknown profile."""
+        """Editing a signed payload (as an old worker rewriting it would)
+        breaks the HMAC, so the job is quarantined instead of run."""
         q = FileInboxQueue(tmp_path / "jobs")
         self._enqueue_at(
             q, f"{time.time_ns()}-aaaaaaaa", datetime.now() + timedelta(hours=1)
@@ -1256,7 +1255,7 @@ class TestAvailableAt:
         payload = json.loads(queued.read_text())
         del payload["available_at"]
         queued.write_text(json.dumps(payload))
-        assert q.claim() is not None
+        assert q.claim() is None
 
     def test_the_listing_carries_available_at(self, tmp_path: Path) -> None:
         q = FileInboxQueue(tmp_path / "jobs")

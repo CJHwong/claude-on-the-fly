@@ -263,6 +263,36 @@ SLACK_MARKDOWN_LIMIT = 12000
 # as its markdown blocks.
 SLACK_MESSAGE_CHAR_LIMIT = 5500
 
+# Total bound on one reply (D09), shared by the Slack and Telegram senders.
+# Per-message caps alone let a runaway agent body become hundreds of posts:
+# 50 messages is far above a normal long reply (Slack: ~275k chars,
+# Telegram: ~200k) and far below a flood. Past it the body is truncated
+# with a visible notice rather than silently dropped or sent as an
+# attachment the reader did not ask for.
+MAX_REPLY_MESSAGES = 50
+
+
+def truncate_reply(text: str, max_chars: int) -> str:
+    """`text` capped at `max_chars`, with a truncation notice inside the cap.
+
+    The notice names how many characters were dropped, so the reader can
+    tell a capped reply from a complete one and ask for the rest as a file.
+    """
+    if len(text) <= max_chars:
+        return text
+    # Size the notice with the real dropped count: reserving room for the
+    # notice drops a few more characters than the headline number.
+    keep = max_chars
+    for _ in range(3):
+        notice = (
+            f"\n\n[reply truncated: {len(text) - keep} more characters "
+            f"were not sent (one reply is capped at {MAX_REPLY_MESSAGES} "
+            "messages); ask for the full text as a file if you need it]"
+        )
+        keep = max(0, max_chars - len(notice))
+    return text[:keep] + notice
+
+
 # Slack caps the `text` argument of `chat.update` at 4,000, and the count is
 # UTF-8 bytes rather than the characters the method reference names: this
 # install measured a 1,993-character (4,121-byte) CJK reply rejected with

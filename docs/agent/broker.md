@@ -20,6 +20,35 @@ The credential broker is daemon-wide because provider routes are operator policy
 and tool grants are per session because a CONNECT or tool request otherwise carries no
 reliable chat identity.
 
+## Privsep: brokerd is the default home
+
+`broker.privsep: enforce` is the default, existing installs included. Each
+frontend/jobs daemon spawns `cotf-brokerd` (`brokerd.py`) as a child;
+brokerd hosts the HTTP credential broker with the keychain/codex/env routes,
+executes `command_run`, and holds approval grant state, over a Unix socket
+(`<data dir>/brokerd/brokerd.sock`, dir 0700, socket 0600) with kernel peer
+credentials (Linux `SO_PEERCRED`, macOS `getpeereid` — written, untested on a
+Mac; if no uid mechanism works the caller is admitted on the token alone and
+that degradation is logged at WARNING per connection) plus a per-start bearer
+token. The frontend holds only a `RemoteBroker`: placeholder route templates
+that are not a usable capability, the client token, and per-turn URLs
+minted/revoked over the socket. Its broker-credential environment is scrubbed
+(`brokerd.is_credential_env`; Slack/Telegram tokens are the frontend's own and
+stay). The operator question itself (Slack/Telegram card) stays in the
+frontend, which records the answer back through `approval_decide`, so a grant
+is brokerd state, not frontend memory. Route-scope widening inside brokerd
+has no operator channel and fails closed (403) instead of asking — including
+for chat turns, where the legacy in-process broker could ask.
+
+`broker.privsep: legacy` is the explicit opt-out: brokers run in the frontend
+process, which then holds every broker credential in memory, with a startup
+WARNING. An unrecognised value enforces. Changing it needs a restart
+(`settings.RESTART_REQUIRED`). Same-uid separation is not a boundary against a
+same-uid process that can read the token file; the jail denying the data dir
+is what keeps a sandboxed agent away from the socket, so the socket must stay
+out of every sandbox allowlist. Killing brokerd revokes every capability at
+once.
+
 ## Named sandbox profiles
 
 The trusted channel ID or cron name selects the profile in `sandbox_routes`.
@@ -34,8 +63,9 @@ records fixed refusal categories in `sandbox_ops`. See the
 ## Credential broker
 
 `broker.py` strips caller authentication, injects the keychain credential on the
-upstream leg, and never forwards it across redirects. Routes can constrain methods and
-path tails. Its loopback URLs are paired with a per-turn token bound to the originating
+upstream leg, and never forwards it across redirects. Routes constrain methods,
+path tails and query keys by default (`broker.scope_enforce: enforce`; `warn`
+only logs scope misses and is a migration opt-in). Its loopback URLs are paired with a per-turn token bound to the originating
 workspace, so discovering a port does not by itself authorize a request or let a turn
 choose another cwd. `sandbox.agent_env` forwards provider base URLs but omits token-like
 daemon variables.
@@ -186,7 +216,12 @@ notification relay for pty.
 
 Claude pty requires an addressable tmux pane. Dialog option numbers are parsed rather
 than assumed, widen-scope choices are never selected, and an unreadable dialog is
-cancelled or left unanswered rather than guessed.
+cancelled or left unanswered rather than guessed. Under `jail` the shared tmux
+socket is not granted into the jail (one server is a command channel to every
+hosted turn, and `panes/` holds staged env files with broker tokens), so a
+jailed claude-pty turn degrades to its script backend: unmirrored, dialog
+unreadable, approvals undrivable. Codex pty keeps its pane because the daemon
+creates it and `sandbox.wrap` is applied to the argv inside the pane.
 
 Codex requires the hook trust bypass because inline hooks have no persisted trust entry.
 Every Codex launch carries that flag, including when tool approvals are off.
@@ -195,8 +230,9 @@ runtime paths measured as necessary.
 
 ## Per-workspace session grants
 
-`sandbox.scope_sessions` gates the whole boundary and is off by default
-(`sandbox.scoped_sessions()`). Off, the granted path resolves back onto the store it
+`sandbox.scope_sessions` gates the whole boundary and is **on by default**
+(`sandbox.scoped_sessions()`): unset and unrecognised values stay scoped, only
+an explicit `false` opts out. Off, the granted path resolves back onto the store it
 sits in: `_CLAUDE_PROJECT` becomes `_CLAUDE_PROJECTS`, and `_CODEX_HOME` becomes the
 shared `sessions` tree. SBPL is last-match-wins and the grant is written after the deny,
 so each deny is nullified by its own re-grant and no profile line has to change. On

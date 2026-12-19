@@ -13,11 +13,22 @@ Keyed producer output provides deduplication and progress detection. An unchange
 is parked after `max_fires`; a changed item skips failure backoff because it contains new
 information.
 
-## Two concurrency limits
+## Concurrency caps
 
-`max_concurrent` caps outstanding work from one cron entry. `jobs.concurrency` caps agent
-processes on the machine. Raising the first cannot exceed worker capacity; raising the
-second lets unrelated producers run together.
+Three caps stack, and the effective limit is the smallest that applies:
+
+1. A cron entry's `max_concurrent` caps outstanding work from that entry.
+2. `jobs.concurrency` caps agent processes the jobs worker runs at once.
+3. `limits.max_concurrent_turns` (default 4, bundled) is the cross-process
+   pool shared by chat daemons and the jobs worker on one data dir; excess
+   turns queue, bounded by the turn timeout, instead of spawning. There is no
+   "unlimited" spelling — raise the number if the machine can take it.
+
+Raising an outer cap cannot exceed an inner one: `max_concurrent: 10` on an
+entry still runs at most `jobs.concurrency` at a time, and chat plus jobs
+together still share the `limits` pool. Daemons on different data dirs share
+the pool only when every one sets `COTF_LIMITS_STATE_DIR` to the same absolute
+path.
 
 ## Delivery and recovery
 
@@ -25,5 +36,8 @@ The file queue claims by atomic rename. Completion and reply delivery are tracke
 separately, so a crash after the agent finishes retries only the reply, not the tool
 effects. In-flight work is at-least-once after a worker crash.
 
-Background agents do not receive interactive tool approvals. Their credentials and
-prompts must be scoped for unattended execution.
+Background agents do not receive interactive tool approvals — their turns run
+`bypassPermissions` — and their egress, command-broker and credential-route
+asks are refused without asking. Their credentials and prompts must be scoped
+for unattended execution, and anything a job needs must be pre-authorized in
+config.

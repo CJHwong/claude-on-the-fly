@@ -52,7 +52,7 @@ from claude_on_the_fly.agent import (
     strip_suggestions_blocks,
     workspace_path,
 )
-from claude_on_the_fly.approvals import ApprovalBroker
+from claude_on_the_fly.approvals import ApprovalBroker, GlobalApprovalBudget
 from claude_on_the_fly.events import (
     EVENT_DISPATCHED,
     EVENT_SESSION_COMPACTED,
@@ -65,11 +65,28 @@ from claude_on_the_fly.interim import InterimProgress, interim_progress_enabled
 from claude_on_the_fly.jobs.alerts import ALERT_COOLDOWN_S, build_alert_sink
 from claude_on_the_fly.jobs.core import Result
 from claude_on_the_fly.jobs.orphans import ProcessLedger
+from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
 from claude_on_the_fly.protocol import Frontend
 from claude_on_the_fly.source_event import SourceEvent, source_event_note
 from claude_on_the_fly.turns import PendingTurn, TurnJournal, new_turn_id
 
 logger = logging.getLogger(__name__)
+
+
+def _public_error(prefix: str, exc: object) -> str:
+    """An error message safe to post to the chat.
+
+    Exception text quotes whatever the failing layer saw -- a config
+    value, a credential a provider rejected, a path -- and the chat
+    is not the operator's log. Controls are stripped, secret shapes
+    masked, and the detail capped; the full text stays in the log
+    line beside this. `prefix` is ours and already public.
+    """
+    detail = mask_secrets(strip_controls(str(exc)))[0].strip()
+    if len(detail) > 500:
+        detail = detail[:500] + "…"
+    return f"{prefix}: {detail}" if detail else prefix
+
 
 # Percentage of the model's context window above which the next inbound message
 # is preceded by a compaction. Unset or 0 disables it, which is the default:
@@ -95,6 +112,17 @@ IDLE_COMPACT_TICK_S = 60.0
 # Per daemon. Each one is a full-context model pass, and a burst of chats going
 # idle together should not become a burst of spend.
 IDLE_COMPACT_MAX_RUNNING = 2
+
+# Queued turns per chat. A chat whose turn is running can accumulate
+# messages without bound -- each one journaled, each one a future model
+# pass -- so a flood (or a stuck turn) becomes unbounded memory and
+# spend. Twenty is far above a human typing ahead; past it, message
+# turns are refused with a notice (never journaled, so a restart does
+# not resurrect them) and compaction turns coalesce into the one
+# already queued. Replayed journal turns are exempt: they were
+# accepted before the restart and refusing them would lose work the
+# journal promised to resume.
+MAX_QUEUED_TURNS = 20
 
 # How long each provider keeps a prompt cached after the request that wrote it.
 # Claude's default is five minutes; `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` in the
@@ -406,8 +434,19 @@ class SessionEgress:
     the previous session's grants rather than inheriting them.
     """
 
-    def __init__(self, frontend: Frontend, *, ask: bool = True) -> None:
+    def __init__(
+        self,
+        frontend: Frontend,
+        *,
+        ask: bool = True,
+        global_budget: GlobalApprovalBudget | None = None,
+    ) -> None:
         self._frontend = frontend
+        # One ask budget for the whole daemon, shared with the route
+        # and permission brokers: per-session limits do not bound the
+        # operator. The composition root passes its single instance;
+        # a directly-built manager gets its own rather than none.
+        self._global_budget = global_budget or GlobalApprovalBudget()
         # False under `sandbox.egress: open`. Held here rather than read per
         # session because it is startup-fixed, like the decision to build this
         # object at all.
@@ -432,8 +471,17 @@ class SessionEgress:
             approvals_mod.gate_from_frontend(self._frontend, chat_id),
             policy=approvals_mod.ApprovalPolicy(never_ask=egress.never_ask_subjects()),
             label=label,
+            global_budget=self._global_budget,
         )
-        proxy = egress.EgressProxy(approvals, label=label, ask=self._ask)
+        tunnel_ttl, tunnel_max_bytes = egress.configured_tunnel_limits()
+        proxy = egress.EgressProxy(
+            approvals,
+            label=label,
+            ask=self._ask,
+            tunnel_ttl_seconds=tunnel_ttl,
+            tunnel_max_bytes=tunnel_max_bytes,
+            **egress.configured_session_limits(),
+        )
         await proxy.start()
         self._proxies[chat_id] = (session, proxy)
         logger.info(
@@ -443,6 +491,23 @@ class SessionEgress:
             session[:8],
         )
         return proxy.proxy_env()
+
+    def begin_turn(self, chat_id: int, session: str) -> None:
+        """Rotate this session's egress token for a new turn.
+
+        The previous turn's token -- the one in the agent's env,
+        transcript and any surviving child -- stops working, while the
+        proxy, its port and its grant store survive.
+        """
+        existing = self._proxies.get(chat_id)
+        if existing is not None and existing[0] == session:
+            existing[1].rotate_token()
+
+    def end_turn(self, chat_id: int, session: str) -> None:
+        """Revoke the turn's egress token; no valid token between turns."""
+        existing = self._proxies.get(chat_id)
+        if existing is not None and existing[0] == session:
+            existing[1].revoke_token()
 
     async def close_all(self) -> None:
         """Revoke every session's egress at once."""
@@ -461,9 +526,19 @@ class SessionPermissions:
     are `permissions.mode`, and neither implies the other.
     """
 
-    def __init__(self, frontend: Frontend, platform: str) -> None:
+    def __init__(
+        self,
+        frontend: Frontend,
+        platform: str,
+        brokerd_client: object = None,
+        global_budget: GlobalApprovalBudget | None = None,
+    ) -> None:
         self._frontend = frontend
         self._platform = platform
+        # Shared with the egress and route brokers (see SessionEgress).
+        self._global_budget = global_budget or GlobalApprovalBudget()
+        # Privsep: approval判定/grant state in brokerd; cards stay here.
+        self._brokerd_client = brokerd_client
         self._services: dict[int, tuple[str, permissions.PermissionService]] = {}
         # chat_id -> the service's request total as of the end of the last turn.
         # The guard needs a per-turn delta, not a lifetime count: a session that
@@ -472,7 +547,11 @@ class SessionPermissions:
         self._asked_before_turn: dict[int, int] = {}
 
     async def env_for(
-        self, chat_id: int, session: str, workspace: Path
+        self,
+        chat_id: int,
+        session: str,
+        workspace: Path,
+        sender_id: str = "",
     ) -> dict[str, str]:
         """Approval env for this session, starting a service the first time."""
         resolved = permissions.configured()
@@ -480,6 +559,9 @@ class SessionPermissions:
             return {}
         existing = self._services.get(chat_id)
         if existing is not None and existing[0] == session:
+            existing[1].session_id = session
+            existing[1].sender_id = sender_id
+            existing[1].workspace = workspace
             existing[1].update_timing(
                 ttl_seconds=resolved.ttl_seconds,
                 timeout_seconds=resolved.timeout_seconds,
@@ -498,6 +580,7 @@ class SessionPermissions:
                 policies={"tool": approvals_mod.tool_policy()},
                 timeout_seconds=resolved.timeout_seconds,
                 label=label,
+                global_budget=self._global_budget,
             ),
             workspace=workspace,
             ttl_seconds=resolved.ttl_seconds,
@@ -506,6 +589,9 @@ class SessionPermissions:
                 self._platform, chat_id, session
             ),
             notify=self._notifier(chat_id),
+            brokerd_client=self._brokerd_client,
+            session_id=session,
+            sender_id=sender_id,
         )
         await service.start()
         self._services[chat_id] = (session, service)
@@ -539,13 +625,29 @@ class SessionPermissions:
         The pane name is published too, because claude-pty picks its own otherwise
         and the daemon has to know where an approval keystroke goes.
         """
+        # agent_env shape: token-free endpoint URLs plus the session token
+        # as its own variable (COTF_APPROVE_TOKEN). The sandbox passthrough
+        # must name that variable or the shim inside the jail never sees it
+        # and every decision 403s -- loudly, by design.
         return {
-            cotf_approve.ENDPOINT_ENV: service.base_url + permissions.DECIDE_PATH,
-            cotf_approve.NOTIFY_ENV: service.base_url + permissions.NOTIFY_PATH,
+            **service.agent_env(),
             cotf_approve.REQUEST_TIMEOUT_ENV: str(service.broker.timeout_seconds + 5),
             permissions.TMUX_SESSION_ENV: service.tmux_session,
             **permissions.pty_env(),
         }
+
+    def begin_turn(self, chat_id: int, session: str) -> None:
+        """Rotate the permission token for a new turn (see
+        `PermissionService.rotate_token`)."""
+        existing = self._services.get(chat_id)
+        if existing is not None and existing[0] == session:
+            existing[1].rotate_token()
+
+    def end_turn(self, chat_id: int, session: str) -> None:
+        """Revoke the turn's permission token between turns."""
+        existing = self._services.get(chat_id)
+        if existing is not None and existing[0] == session:
+            existing[1].revoke_token()
 
     def check_turn(self, chat_id: int, response: Response, backend: str) -> None:
         """Report a turn that used tools without the gate ever being asked.
@@ -568,7 +670,11 @@ class SessionPermissions:
         asked_this_turn = total - self._asked_before_turn.get(chat_id, 0)
         self._asked_before_turn[chat_id] = total
         permissions.warn_if_ungated(
-            sum(response.tool_counts.values()),
+            permissions.gated_tool_calls(
+                response.tool_counts,
+                backend=backend,
+                claude_mode=permissions.configured().claude_mode,
+            ),
             asked_this_turn,
             backend=backend,
         )
@@ -616,6 +722,12 @@ class Orchestrator:
         # Either feeds session_uuid's `{chat_id}-{value}` tag.
         self._session_counters: dict[int, int | str] = {}
         self._queues: dict[int, asyncio.Queue[Turn]] = {}
+        # Chats with a compaction already queued, for coalescing: a
+        # second compaction behind the first compacts an already-short
+        # context at full price. Discarded when the queued compaction
+        # starts (a new one may then queue behind the running pass)
+        # and on abort.
+        self._queued_compacts: set[int] = set()
         # What a conversation pinned with `$model`: a field of `AgentProfile` to
         # its value, for the fields that differ from config.yaml. Empty means the
         # conversation runs on the configured agent. Read from disk on first use
@@ -736,6 +848,7 @@ class Orchestrator:
         subprocesses die together instead of orphaning. Returns whether a turn
         was actually running.
         """
+        self._queued_compacts.discard(chat_id)
         queue = self._queues.get(chat_id)
         if queue is not None:
             while not queue.empty():
@@ -821,7 +934,9 @@ class Orchestrator:
             channel, _ = self._frontend.account_subjects(chat_id)
             channel_profile = agent.channel_profile(self._platform, channel)
         except ValueError as exc:
-            return f"I cannot read the agent configuration, so I changed nothing: {exc}"
+            return _public_error(
+                "I cannot read the agent configuration, so I changed nothing", exc
+            )
 
         result = model_command.parse(tokens, profile)
         if isinstance(result, model_command.Refusal):
@@ -928,18 +1043,80 @@ class Orchestrator:
         self._journal.record(entry)
         return replace(turn, journal_id=entry.turn_id)
 
-    async def _enqueue(self, chat_id: int, turn: Turn, *, replays: int = 0) -> None:
+    async def _enqueue(self, chat_id: int, turn: Turn, *, replays: int = 0) -> bool:
+        """Queue one turn; False when refused/coalesced at the cap.
+
+        The cap is checked before journaling, so a refused message
+        leaves no journal record to resurrect after a restart, and the
+        sender is told rather than left watching a queue that will
+        never reach their message. Compactions coalesce instead of
+        refusing: the queued one already does the work. Replayed
+        turns bypass the cap (accepted before the restart) and wait
+        for room if the queue is full, with the drain ensured running
+        so the wait cannot deadlock.
+        """
+        queue = self._queues.get(chat_id)
+        if queue is None:
+            queue = self._queues[chat_id] = asyncio.Queue(maxsize=MAX_QUEUED_TURNS)
+        if turn.compact and not turn.replayed:
+            if chat_id in self._queued_compacts:
+                logger.info(
+                    "enqueue: chat_id=%s compaction already queued, coalescing",
+                    chat_id,
+                )
+                return False
+            if queue.qsize() >= MAX_QUEUED_TURNS:
+                # No room and nothing to coalesce into: dropping the
+                # compaction is safe (the on-return gate re-queues it),
+                # raising QueueFull into the caller is not.
+                logger.info(
+                    "enqueue: chat_id=%s queue full, dropping compaction",
+                    chat_id,
+                )
+                return False
+        elif not turn.replayed and queue.qsize() >= MAX_QUEUED_TURNS:
+            logger.warning(
+                "enqueue: chat_id=%s queue full (%d), refusing turn",
+                chat_id,
+                queue.qsize(),
+            )
+            try:
+                await self._frontend.send(
+                    chat_id,
+                    Response(
+                        body=(
+                            f"I already have {MAX_QUEUED_TURNS} messages "
+                            "queued for this chat, so I did not queue that "
+                            "one. Send it again once the queue drains, or "
+                            "$stop to clear it."
+                        )
+                    ),
+                )
+            except Exception:
+                logger.exception(
+                    "enqueue: could not tell chat_id=%s its turn was refused",
+                    chat_id,
+                )
+            return False
         turn = self._journal_turn(chat_id, turn, replays=replays)
-        if chat_id not in self._queues:
-            self._queues[chat_id] = asyncio.Queue()
-        self._queues[chat_id].put_nowait(turn)
+        if turn.compact:
+            self._queued_compacts.add(chat_id)
+        if queue.full():
+            # Only a replay can reach here (the cap above refused the
+            # rest). Make sure a drain is consuming before waiting.
+            if not self.is_busy(chat_id):
+                self._running[chat_id] = asyncio.create_task(self._drain(chat_id))
+            await queue.put(turn)
+        else:
+            queue.put_nowait(turn)
         if self.is_busy(chat_id):
-            queued = self._queues[chat_id].qsize()
+            queued = queue.qsize()
             logger.debug("enqueue: chat_id=%s busy, queued=%s", chat_id, queued)
             await self._frontend.notify_queued(chat_id, queued)
         else:
             logger.debug("enqueue: chat_id=%s starting drain", chat_id)
             self._running[chat_id] = asyncio.create_task(self._drain(chat_id))
+        return True
 
     def _due_for_compaction(self, chat_id: int) -> bool:
         """Whether this chat's last turn left the context over the threshold.
@@ -989,6 +1166,8 @@ class Orchestrator:
                     turn = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
+                if turn.compact:
+                    self._queued_compacts.discard(chat_id)
                 try:
                     await self._process(chat_id, turn)
                 except Exception:
@@ -1116,7 +1295,7 @@ class Orchestrator:
             logger.error("account selection failed: %s", exc)
             self._journal.forget(turn.journal_id)
             await self._frontend.send(
-                chat_id, Response(body=f"Account selection failed: {exc}")
+                chat_id, Response(body=_public_error("Account selection failed", exc))
             )
 
     async def _process_turn(
@@ -1153,11 +1332,15 @@ class Orchestrator:
         )
         self._fold_legacy_workspace(chat_id, workspace, session)
         workspace.mkdir(parents=True, exist_ok=True)
-        (workspace / WORKSPACE_MEMORY_DIRNAME).mkdir(exist_ok=True)
+        # Contained creation: memory/ and outbox/ live in the agent-writable
+        # workspace, so a planted symlink at either name must fail closed
+        # rather than redirect daemon writes outside the workspace.
+        agent.ensure_contained_dir(workspace, WORKSPACE_MEMORY_DIRNAME)
         outbox: Path | None = None
         if self._platform in agent.ATTACHMENT_PLATFORMS:
-            outbox = agent.session_outbox(workspace, session)
-            outbox.mkdir(parents=True, exist_ok=True)
+            outbox = agent.ensure_contained_dir(
+                workspace, agent.OUTBOX_DIRNAME, session
+            )
         agent.ensure_persona(workspace, self._frontend.persona_source(chat_id))
         identifier = self._frontend.workspace_name(chat_id)
         logger.debug(
@@ -1193,6 +1376,7 @@ class Orchestrator:
         # abort while it is in progress still clears the in-flight slot and
         # any partially-applied frontend status/reaction.
         typing_task: asyncio.Task | None = None
+        sender_token = None
         env_token = None
         relay: sandbox.SessionRelay | None = None
         command_token: str | None = None
@@ -1220,6 +1404,10 @@ class Orchestrator:
             # panes. Skipped entirely when tmux is absent — a turn then runs
             # unmirrored rather than not at all.
             if tmux.hosting_available():
+                # Socket directory private before tmux binds in it:
+                # the socket is a command channel to every pane.
+                logs.ensure_private_dir(tmux.panes_root())
+                logs.ensure_private_dir(tmux.socket_path().parent)
                 pane = tmux.pane_for(
                     permissions.tmux_session_name(self._platform, chat_id, session)
                 )
@@ -1235,11 +1423,28 @@ class Orchestrator:
                     "tmux is not on PATH, so this turn runs unmirrored; "
                     "install tmux to watch the agent's own terminal"
                 )
+            identity_fn = getattr(self._frontend, "sender_identity", None)
+            sender_id = ""
+            if callable(identity_fn):
+                try:
+                    sender_id = str(identity_fn(chat_id))
+                except Exception:
+                    logger.exception("sender_identity failed for chat %s", chat_id)
+            # Memory grant wiring: name this turn's sender so the jail
+            # grants memory/users/<sender>/ alone, not every sender's
+            # profile. Tolerated absent (older sandbox = wider grant).
+            session_sender = getattr(sandbox, "session_sender", None)
+            if callable(session_sender):
+                sender_token = session_sender(sender_id or None)
             if self._egress is not None and sandbox_routes.current() != "off":
+                self._egress.begin_turn(chat_id, session)
                 session_overrides.update(await self._egress.env_for(chat_id, session))
             if self._permissions is not None:
+                self._permissions.begin_turn(chat_id, session)
                 session_overrides.update(
-                    await self._permissions.env_for(chat_id, session, workspace)
+                    await self._permissions.env_for(
+                        chat_id, session, workspace, sender_id=sender_id
+                    )
                 )
             if self._commands is not None and sandbox_routes.current() != "off":
                 command_env = self._commands.agent_env(workspace)
@@ -1405,7 +1610,7 @@ class Orchestrator:
             if not turn.background:
                 await self._frontend.send(
                     chat_id,
-                    Response(body=f"Claude unavailable: {exc}"),
+                    Response(body=_public_error("Claude unavailable", exc)),
                 )
             self._event_log.append(
                 EVENT_WORKER_FAILED,
@@ -1421,19 +1626,23 @@ class Orchestrator:
             if sandbox.enabled():
                 sandbox_ops.failure(sandbox_ops.classify(exc), sandbox_routes.turn())
             logger.exception("Agent error for chat %s", chat_id)
-            public_message = (
-                exc.public_message
-                if isinstance(
-                    exc,
-                    (
-                        verified_reply.DeliveryError,
-                        AgentTurnError,
-                        account_fallback.AccountFallbackError,
-                        quota.AccountExhaustedError,
-                    ),
+            # Even a curated public_message is masked: it is built
+            # from provider/agent text and posted to the chat.
+            public_message = mask_secrets(
+                strip_controls(
+                    exc.public_message
+                    if isinstance(
+                        exc,
+                        (
+                            verified_reply.DeliveryError,
+                            AgentTurnError,
+                            account_fallback.AccountFallbackError,
+                            quota.AccountExhaustedError,
+                        ),
+                    )
+                    else AGENT_FAILURE_NOTICE
                 )
-                else AGENT_FAILURE_NOTICE
-            )
+            )[0][:1000]
             if not turn.background:
                 await self._frontend.send(
                     chat_id,
@@ -1469,6 +1678,8 @@ class Orchestrator:
                 await self._frontend.end_progress(chat_id, succeeded=answered)
             if env_token is not None:
                 sandbox.reset_session_env(env_token)
+            if sender_token is not None:
+                sandbox.reset_session_sender(sender_token)
             if pane is not None:
                 # Ends the server, so a backend that left its pane running past
                 # the deadline is reaped here too. A process-group kill cannot
@@ -1482,6 +1693,13 @@ class Orchestrator:
                 await relay.close()
             if command_token is not None and self._commands is not None:
                 self._commands.revoke_token(command_token)
+            # Per-turn revocation, mirroring the command broker above: the
+            # permission and egress tokens this turn's agent held stop
+            # working when the turn ends, on every exit path.
+            if self._permissions is not None:
+                self._permissions.end_turn(chat_id, session)
+            if self._egress is not None:
+                self._egress.end_turn(chat_id, session)
             if turn.background:
                 self._background.discard(chat_id)
 
@@ -1570,7 +1788,12 @@ class Orchestrator:
             result = "compacted" if outcome.ok else "failed"
         started = self._in_flight.get(chat_id, {}).get("started_at_monotonic")
         duration = time.monotonic() - started if started is not None else 0.0
-        logger.info("idle-compact: chat_id=%s %s: %s", chat_id, result, response.body)
+        logger.info(
+            "idle-compact: chat_id=%s %s: %s",
+            chat_id,
+            result,
+            logs.redact(response.body),
+        )
         self._event_log.append(
             EVENT_SESSION_COMPACTED,
             source=self._platform,
@@ -2081,16 +2304,20 @@ def _log_settings_summary(platform: str, frontend: Frontend) -> None:
         logger.info("  %-15s = %s", label, value)
 
 
-def _route_approvals(frontend: Frontend) -> ApprovalBroker:
+def _route_approvals(
+    frontend: Frontend, global_budget: GlobalApprovalBudget | None = None
+) -> ApprovalBroker:
     """Who answers when a turn reaches past a broker route's scope."""
     return ApprovalBroker(
         approvals_mod.gate_from_frontend(frontend),
         policy=approvals_mod.ApprovalPolicy(never_ask=egress.never_ask_subjects()),
+        global_budget=global_budget or GlobalApprovalBudget(),
     )
 
 
 async def _start_sandbox(
     frontend: Frontend,
+    global_budget: GlobalApprovalBudget | None = None,
 ) -> tuple[broker.Broker | None, SessionEgress | None, commands.CommandBroker | None]:
     """Bring up the credential broker, per-session egress, and command broker.
 
@@ -2116,7 +2343,7 @@ async def _start_sandbox(
         if not codex_auth.enabled():
             return None, None, None
         only = await broker.start_default_broker(
-            approvals=_route_approvals(frontend), keychain=False
+            approvals=_route_approvals(frontend, global_budget), keychain=False
         )
         logger.info("sandbox: off, broker=on for the codex ChatGPT login only")
         return only, None, None
@@ -2129,13 +2356,21 @@ async def _start_sandbox(
         # The broker is shared: its routes are operator config, not something a
         # session earns, so one credential-holding proxy for the daemon is right.
         # Egress is the opposite -- see SessionEgress for why it is per-session.
+        # Privsep: that proxy lives in brokerd; tool definitions ride
+        # along at spawn so the same brokerd executes command_run, and
+        # the command broker below only forwards through its client.
+        tools = commands.load_tools()
         broker_instance = await broker.start_default_broker(
-            approvals=_route_approvals(frontend)
+            approvals=_route_approvals(frontend, global_budget), tools=tools
         )
         # The broker is daemon-wide, but its bearer token is per turn so the
         # request can be bound to the originating workspace. Publish only the
         # harmless endpoint here; the session token is layered by _process().
-        command_broker = commands.CommandBroker(sandbox.shim_dir())
+        command_broker = commands.CommandBroker(
+            sandbox.shim_dir(),
+            tools,
+            brokerd_client=getattr(broker_instance, "client", None),
+        )
         await command_broker.start()
         if sandbox_routes.current() is None:
             command_broker.publish_endpoint()
@@ -2148,7 +2383,7 @@ async def _start_sandbox(
         raise
     # Built before the log line so the line reports what was actually started.
     session_egress = (
-        SessionEgress(frontend, ask=sandbox.egress_asks())
+        SessionEgress(frontend, ask=sandbox.egress_asks(), global_budget=global_budget)
         if sandbox.egress_proxy_enabled()
         else None
     )
@@ -2171,13 +2406,30 @@ async def _start_sandbox(
     return broker_instance, session_egress, command_broker
 
 
+def _ensure_memory_dirs() -> Path:
+    """Create memory/users and memory/knowledge under the resolved memory tree.
+
+    The memory tree itself may be an operator symlink to a notes repository (a
+    supported layout; the sandbox grants use its realpath). Resolve that one
+    operator-owned component, then create the jail-writable subdirectories
+    segment-checked so a planted users/ or knowledge/ symlink is refused.
+    """
+    memory_root = Path(os.path.realpath(DATA_DIR / "memory"))
+    agent.ensure_contained_dir(memory_root, "users")
+    agent.ensure_contained_dir(memory_root, "knowledge")
+    return memory_root
+
+
 async def run(frontend: Frontend, platform: str) -> None:
     """Start the orchestrator with the given frontend. Blocks until SIGINT/SIGTERM."""
     from claude_on_the_fly import logs
 
+    logs.disable_core_dumps()
     logs.configure(platform)
-    (DATA_DIR / "memory" / "users").mkdir(parents=True, exist_ok=True)
-    (DATA_DIR / "memory" / "knowledge").mkdir(parents=True, exist_ok=True)
+    # memory/ is jail-writable, so its subdirectories are created
+    # segment-checked: a planted memory/users symlink must not redirect
+    # daemon writes outside DATA_DIR/memory.
+    _ensure_memory_dirs()
 
     _log_settings_summary(platform, frontend)
 
@@ -2225,15 +2477,27 @@ async def run(frontend: Frontend, platform: str) -> None:
         # HTTPS by destination host and, via the approval broker, can ask the
         # operator to grant an unknown one mid-run instead of failing the task.
         policy = sandbox_routes.policy()
+        # One operator ask budget across route, egress and permission
+        # brokers: per-session rate limits bound a conversation, this
+        # bounds the human being asked.
+        global_budget = GlobalApprovalBudget()
         with sandbox_routes.use(policy.chat_mode(platform)) as sandbox_urls:
             broker_instance, session_egress, command_broker = await _start_sandbox(
-                frontend
+                frontend, global_budget
             )
 
         # Approvals are independent of COTF_SANDBOX, so this is built whenever the
         # config asks for it rather than only inside the sandbox branch.
+        brokerd_client = getattr(broker_instance, "client", None) or getattr(
+            command_broker, "brokerd_client", None
+        )
         session_permissions = (
-            SessionPermissions(frontend, platform)
+            SessionPermissions(
+                frontend,
+                platform,
+                brokerd_client=brokerd_client,
+                global_budget=global_budget,
+            )
             if permissions.configured().enabled
             else None
         )

@@ -1,6 +1,6 @@
 # Enable sandboxing
 
-Use `env` on every platform to keep credentials out of the agent process. Use `jail`
+Use `env` on every platform to keep *broker-covered* credentials out of the agent process (a backend that cannot be brokered still carries its own; see the [authentication boundaries](../explanation/security-model.md#authentication-boundaries)). Use `jail`
 to add filesystem and network restrictions: Seatbelt on macOS, bubblewrap plus a
 network namespace on Linux.
 
@@ -61,7 +61,9 @@ The credential broker reads supported API keys from the host keychain. For Claud
 security add-generic-password -a "$USER" -s cotf-anthropic -w "<key>" -U
 ```
 
-OAuth credentials cannot always be injected by the broker; check the
+Claude subscription OAuth is not a supported credential for this project and
+cannot be injected by the broker — use an Anthropic API key (see README).
+Codex's ChatGPT login is a separate arrangement; check the
 [authentication boundaries](../explanation/security-model.md#authentication-boundaries).
 
 ## 2. Select a mode
@@ -181,9 +183,15 @@ path that reaches a credential store are logged at ERROR and dropped, and the re
 entries are still granted. If the agent then reports a blocked read, grant the narrowest
 directory that unblocks it.
 
-To also stop a turn reading other conversations' transcripts, add `scope_sessions: true`.
-The boundary is the conversation's directory, so the threads of one DM, group DM or
-channel still see each other's. It moves the session stores, so the first turn of each
+A jailed turn already cannot read other conversations' transcripts:
+`scope_sessions` is on by default, and only an explicit `scope_sessions: false`
+restores the shared store. The boundary is the conversation's directory, so the
+threads of one DM, group DM or channel still see each other's. Note the pty
+trade under `jail`: the shared tmux socket is not granted into the jail, so
+claude-pty falls back to its script backend, unmirrored, and its approval
+dialog cannot be driven — use the native backend when approvals must work
+jailed. Codex pty keeps its pane, because the daemon creates it and the jail
+wraps the argv inside. It moves the session stores, so the first turn of each
 existing chat thread has to find its history in the new place. A codex thread carries its rollout across and keeps
 its memory. A claude thread keeps its session where it already is, and a rollout that
 no longer exists anywhere starts the thread again rather than failing the turn.
@@ -194,7 +202,13 @@ equivalent), and note two differences the daemon logs at startup:
 - `fs` has no effect. A mount namespace cannot express "readable except for these
   files", so `deny-most` is the only available shape and `allow-reads` resolves to it.
 - `broker_only_loopback` has no effect either. The namespace contains only the
-  brokered services, so there is never a wider set of host ports to narrow.
+  brokered services, so there is never a wider set of host ports to narrow. On
+  macOS it is on by default via the bundled template; only an explicit
+  `false` re-opens every host loopback service to a jailed turn.
+- `strict_namespaces` (on by default) additionally unshares PID/IPC/UTS/cgroup.
+  On a host whose AppArmor policy refuses that, the jail fails to start loudly
+  rather than degrading; set it `false` only as a deliberate, doctor-warned
+  opt-out.
 
 Linux is at or above the macOS posture under either value of either setting.
 

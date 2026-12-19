@@ -8,9 +8,22 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # Nightly live CLI contract smoke (see the live-cli-contract job).
+  # The schedule exists to catch upstream CLI drift — a claude/codex/
+  # ollama release changing an output shape cotf parses — within a day
+  # of it shipping, instead of on an operator's next upgrade. 03:17 UTC
+  # is off the hour so it does not queue behind every other repo's
+  # midnight cron. The PR/push jobs below opt out of schedule events;
+  # re-running the whole suite nightly would only re-prove main.
+  schedule:
+    - cron: "17 3 * * *"
+  # Manual dispatch runs everything, including the live contract job,
+  # so the smoke can be exercised on demand before trusting the cron.
+  workflow_dispatch:
 
 jobs:
   lint:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -21,7 +34,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # version pinned to the uv pyproject's [tool.uv] required-version
+      # admits, so CI never resolves the lockfile with a different uv
+      # than a contributor's. Bump both together.
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.16"
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
@@ -34,7 +52,10 @@ jobs:
 
       - name: prek
         run: |
-          uv tool install prek
+          # Pinned exact: prek executes every hook in
+          # .pre-commit-config.yaml, so a floating install would run
+          # whatever prek shipped that morning with this job's checkout.
+          uv tool install prek==0.6.1
           prek run --all-files || (git --no-pager diff && false)
 
   # The other half of the boundary suite. tests/test_sandbox.py holds 32 cases
@@ -46,6 +67,7 @@ jobs:
   # Run boundary probes and account simulations here. The remaining suite runs
   # on Linux.
   macos-seatbelt:
+    if: github.event_name != 'schedule'
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -55,7 +77,12 @@ jobs:
           fetch-depth: 0 # hatch-vcs derives the version from git tags
           persist-credentials: false
 
+      # version pinned to the uv pyproject's [tool.uv] required-version
+      # admits, so CI never resolves the lockfile with a different uv
+      # than a contributor's. Bump both together.
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.16"
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
@@ -126,6 +153,7 @@ jobs:
   # produces, so gating on it only added lint's wall clock to the front of every
   # run. The two jobs now start together and the slower one sets the total.
   test:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -135,7 +163,12 @@ jobs:
           fetch-depth: 0 # hatch-vcs derives the version from git tags
           persist-credentials: false
 
+      # version pinned to the uv pyproject's [tool.uv] required-version
+      # admits, so CI never resolves the lockfile with a different uv
+      # than a contributor's. Bump both together.
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.16"
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
@@ -209,9 +242,10 @@ jobs:
       #
       # Coverage rides on the runs that already happen rather than repeating the
       # suite: instrumenting costs seconds, a second full run costs minutes.
-      # `--cov-fail-under=0` overrides the 100 in pyproject on purpose. The
-      # number is reported, not enforced, so a drop is visible without a red
-      # tick blocking work that is otherwise fine.
+      # `--cov-fail-under=0` overrides the 100 in pyproject on purpose: no
+      # single step sees the whole suite, so each would fail against a
+      # partial measurement. Enforcement happens once, on the combined
+      # data, in the coverage step at the end of this job.
       #
       # Every pytest step appends, including the first. Whichever runs first has
       # no data to append to, and making one of them authoritative would mean a
@@ -239,22 +273,25 @@ jobs:
             --cov=claude_on_the_fly --cov-append --cov-report= --cov-fail-under=0 \
             -o faulthandler_timeout=60
 
-      # Reports, never blocks. The repo claims 100% of statements and enforces it
-      # in pyproject, but nothing ran that gate in CI, so `main` could fall below
-      # it silently -- and did read as covered while two tests were dying at the
-      # call, because coverage counts lines, not whether the test asserting them
-      # got that far. Saying the number out loud is what makes a drop visible.
+      # Reports, and now also enforces a floor. The repo claims 100% of
+      # statements and enforces it in pyproject, but nothing ran that gate in
+      # CI, so `main` could fall below it silently -- and did read as covered
+      # while two tests were dying at the call, because coverage counts lines,
+      # not whether the test asserting them got that far. Saying the number
+      # out loud made a drop visible; the floor makes a big one blocking.
       #
-      # It reports the number and does NOT compare it to 100. This runner is
-      # Linux and the suite's macOS-only seatbelt cases skip here, so the ceiling
-      # reachable on this platform is below 100 by construction. Warning against
-      # 100 fired on every single run, and a warning that always fires is one
-      # nobody reads within a fortnight. The figure to watch is `missed`: it is
+      # The floor is NOT 100. This runner is Linux and the suite's macOS-only
+      # seatbelt cases skip here, so the ceiling reachable on this platform is
+      # below 100 by construction, and a gate set at the ceiling would fire on
+      # platform noise rather than regressions. 95 is a deliberately
+      # conservative ratchet: far enough under the expected Linux ceiling
+      # that it only trips on a real coverage loss, high enough that losing
+      # a whole module's tests cannot slip through. Raise it toward the
+      # measured total in steps as green runs establish that total (the
+      # summary below prints it every run); never raise it past the ceiling
+      # the platform can reach. The figure to watch remains `missed`: it is
       # stable for a given platform, so a diff in it is a real change.
-      #
-      # `continue-on-error` is deliberately not used: it would still paint the
-      # run with a red tick. The step exits 0 itself.
-      - name: Coverage (report only, does not fail the build)
+      - name: Coverage (report, enforce floor)
         run: |
           uv run --no-sync coverage report --fail-under=0 \
             --show-missing --skip-covered > coverage.txt || true
@@ -276,4 +313,367 @@ jobs:
             head -40 coverage.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          exit 0
+          # The ratchet described above. An unreadable total fails too:
+          # "unknown" means the measurement itself broke, and passing on
+          # a broken measurement is the silent-drop failure this step
+          # exists to end.
+          floor=95
+          if [ "$total" = "unknown" ] || [ "$total" -lt "$floor" ]; then
+            echo "::error::coverage ${total}% is below the ${floor}% floor (Linux ceiling is below 100; see the comment above this step before touching the floor)"
+            exit 1
+          fi
+          echo "coverage ${total}% >= ${floor}% floor"
+
+  # Live contract smoke against the real, latest claude/codex/ollama
+  # CLIs. Everything else in CI runs against fixtures — shapes captured
+  # from some past release — so a CLI upgrade that changes a shape is
+  # invisible until an operator upgrades and a turn breaks. This job
+  # installs whatever upstream ships today and runs cli_contract.py's
+  # shape check against it: version inside the verified range, plus
+  # the output shapes that can be probed without credentials
+  # (--version/--help text, the `ollama list` table). A version newer
+  # than `verified_through`, or a drifted shape, fails here on
+  # purpose. That red tick is the prompt to measure the new release,
+  # fix any shape drift, and bump the range — not a bug in the job.
+  #
+  # What this job cannot verify, stated plainly: the model-call
+  # shapes (claude stream-json, codex rollout JSONL) need an
+  # authenticated turn to produce, and this job holds no agent
+  # credentials. Those shapes are checked against the recorded
+  # samples in cli_contract.RECORDED_SAMPLES, which proves spec and
+  # sample still agree — not that today's CLI still emits them. The
+  # version-range failure is the tripwire for that half: a new
+  # release goes red here until a human measures it.
+  #
+  # Split in two on purpose. The probe job runs the freshly downloaded
+  # third-party CLIs, so it is read-only (contents: read, checkout
+  # credentials dropped, no GH_TOKEN in any step env, setup-uv cache
+  # disabled so nothing a less-trusted run cached is restored into it
+  # and nothing it downloads is saved back). The issue job below holds
+  # issues: write and runs no third-party code and no checkout; the
+  # only data crossing from probe to issue job is the result word and
+  # three version strings, each regex-validated in the probe and
+  # re-validated in the issue job before interpolation. A compromised
+  # CLI release therefore gets a disposable read-only runner, not a
+  # token that can write to the repo.
+  #
+  # The probe steps are continue-on-error and the verdict travels as
+  # the `result` output: a failed job's outputs are not reliably
+  # delivered to `needs` dependents, so the probe must finish green
+  # for the issue job to receive the versions. Redness is restored by
+  # the issue job exiting 1 after filing (or immediately, on manual
+  # dispatch). If the probe itself crashes before writing `result`,
+  # it goes red on its own and no issue is filed — the Actions tab is
+  # the fallback signal for that shape of failure.
+  live-cli-contract:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.result.outputs.result }}
+      claude_version: ${{ steps.versions.outputs.claude_version }}
+      codex_version: ${{ steps.versions.outputs.codex_version }}
+      ollama_version: ${{ steps.versions.outputs.ollama_version }}
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          fetch-depth: 0 # hatch-vcs derives the version from git tags
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.16"
+          # No cache restore/save in the job that executes freshly
+          # downloaded third-party binaries: a poisoned cache entry
+          # must not reach it, and its downloads must not enter the
+          # cache other jobs restore.
+          enable-cache: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Sync dev env
+        run: uv sync --locked
+
+      # Latest, deliberately unpinned: pinning would test the versions
+      # already verified and defeat the job. The runner image ships
+      # Node, which both npm-distributed CLIs need. No credentials are
+      # configured for any of them — the smoke only reads
+      # --version/--help, which need no auth, and a job holding real
+      # agent credentials to test output shapes would be a liability.
+      #
+      # Ollama is NOT installed via `curl https://ollama.com/install.sh
+      # | sh`: that executes an unversioned script whose content is
+      # whatever the server returns that night. Instead the latest
+      # GitHub release asset is downloaded and verified before anything
+      # from it runs:
+      #   - release metadata from the GitHub API, unauthenticated (this
+      #     job holds no token), HTTPS-only including redirects;
+      #   - tag, asset name, and download URL each shape-checked, the
+      #     URL required to be exactly the canonical
+      #     github.com/ollama/ollama/releases/download/<tag>/<asset>;
+      #   - SHA-256 taken from the release asset's `digest` field
+      #     (GitHub API shape: "sha256:<64 hex>", computed by GitHub at
+      #     upload) and cross-checked against the release's
+      #     sha256sum.txt when present; if neither source yields a
+      #     well-formed digest, the install fails closed;
+      #   - the archive's sha256sum is verified before extraction.
+      # Honest limit: digest and sha256sum.txt share the release as
+      # trust root, so this proves the bytes are the ones GitHub
+      # recorded for that release (transit/CDN tampering is caught),
+      # not that the release itself is benign. That residual risk is
+      # why this job is read-only and tokenless.
+      - name: Install the real CLIs (latest)
+        id: install
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          node --version
+          npm install -g --registry=https://registry.npmjs.org/ \
+            @anthropic-ai/claude-code @openai/codex
+
+          tmp="$(mktemp -d "$RUNNER_TEMP/ollama.XXXXXX")"
+          curl --proto '=https' --proto-redir '=https' -fsSL \
+            -H 'Accept: application/vnd.github+json' \
+            https://api.github.com/repos/ollama/ollama/releases/latest \
+            -o "$tmp/release.json"
+          tag="$(jq -er '.tag_name' "$tmp/release.json")"
+          if ! printf '%s' "$tag" | grep -Eq \
+              '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::unexpected ollama release tag shape: $tag"
+            exit 1
+          fi
+          # Prefer .tar.zst (current asset shape); .tgz is the older one.
+          IFS="$(printf '\t')" read -r asset digest url <<EOF
+          $(jq -er '[.assets[]
+              | select(.name == "ollama-linux-amd64.tar.zst"
+                    or .name == "ollama-linux-amd64.tgz")]
+              | sort_by(.name) | .[0]
+              | [.name, (.digest // ""), .browser_download_url] | @tsv' \
+              "$tmp/release.json")
+          EOF
+          case "$asset" in
+            ollama-linux-amd64.tar.zst|ollama-linux-amd64.tgz) ;;
+            *) echo "::error::unexpected ollama asset: $asset"; exit 1 ;;
+          esac
+          expected_url="https://github.com/ollama/ollama/releases/download/$tag/$asset"
+          if [ "$url" != "$expected_url" ]; then
+            echo "::error::ollama asset URL is not canonical: $url"
+            exit 1
+          fi
+          hex=""
+          if printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            hex="${digest#sha256:}"
+          fi
+          sums_url="$(jq -r '[.assets[] | select(.name == "sha256sum.txt")]
+            | .[0].browser_download_url // empty' "$tmp/release.json")"
+          if [ -n "$sums_url" ]; then
+            if [ "$sums_url" != \
+                "https://github.com/ollama/ollama/releases/download/$tag/sha256sum.txt" ]; then
+              echo "::error::ollama sha256sum.txt URL is not canonical: $sums_url"
+              exit 1
+            fi
+            curl --proto '=https' --proto-redir '=https' -fsSL \
+              "$sums_url" -o "$tmp/sha256sum.txt"
+            sums_hex="$(awk -v a="$asset" \
+              '$2 == a || $2 == "./" a {print $1}' "$tmp/sha256sum.txt" \
+              | head -n 1)"
+            if ! printf '%s' "$sums_hex" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "::error::no well-formed sha256 for $asset in sha256sum.txt"
+              exit 1
+            fi
+            if [ -n "$hex" ] && [ "$hex" != "$sums_hex" ]; then
+              echo "::error::asset digest and sha256sum.txt disagree for $asset"
+              exit 1
+            fi
+            hex="$sums_hex"
+          fi
+          if [ -z "$hex" ]; then
+            echo "::error::no sha256 digest available for $asset; refusing unverified download"
+            exit 1
+          fi
+          curl --proto '=https' --proto-redir '=https' -fsSL \
+            "$url" -o "$tmp/$asset"
+          printf '%s  %s\n' "$hex" "$tmp/$asset" | sha256sum -c -
+          mkdir -p "$tmp/extracted"
+          case "$asset" in
+            *.tar.zst) tar --zstd --no-same-owner -xf "$tmp/$asset" -C "$tmp/extracted" ;;
+            *.tgz) tar --no-same-owner -xzf "$tmp/$asset" -C "$tmp/extracted" ;;
+          esac
+          test -x "$tmp/extracted/bin/ollama"
+          echo "$tmp/extracted/bin" >> "$GITHUB_PATH"
+          "$tmp/extracted/bin/ollama" --version
+          claude --version
+          codex --version
+
+      # Capture the three version strings for the issue job. Each is
+      # reduced to a bare semver-shaped token or empty — never raw
+      # --version output, which is third-party-controlled text crossing
+      # into a job that holds a write token. Runs even if install
+      # failed, so the issue can name what did install.
+      - name: Capture validated CLI versions
+        id: versions
+        if: always()
+        run: |
+          set -u
+          capture() {
+            raw="$("$1" --version 2>/dev/null || true)"
+            v="$(printf '%s' "$raw" \
+              | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?' \
+              | head -n 1 || true)"
+            if printf '%s' "$v" | grep -Eq \
+                '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+              printf '%s' "$v"
+            fi
+          }
+          {
+            echo "claude_version=$(capture claude)"
+            echo "codex_version=$(capture codex)"
+            echo "ollama_version=$(capture ollama)"
+          } >> "$GITHUB_OUTPUT"
+
+      # `ollama list` needs a server answering; the release archive
+      # cannot start one on a runner without systemd. Start one here
+      # and wait for the table to answer, so the shape check below
+      # probes the real table (header-only is fine — no models are
+      # pulled) instead of reporting the shape unavailable. If a
+      # server is already running, the extra `serve` exits and `list`
+      # still answers, which is the condition the loop actually waits
+      # on. Logs go under RUNNER_TEMP, not a predictable /tmp path.
+      - name: Start ollama server for the list shape probe
+        id: ollama-server
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          log="$(mktemp "$RUNNER_TEMP/ollama-serve.XXXXXX.log")"
+          list="$(mktemp "$RUNNER_TEMP/ollama-list.XXXXXX.txt")"
+          ollama serve > "$log" 2>&1 &
+          for _ in $(seq 1 30); do
+            if ollama list > "$list" 2>/dev/null; then
+              cat "$list"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::ollama list never answered; serve log follows"
+          cat "$log"
+          exit 1
+
+      # One command, shared with local runs: recorded-sample shapes
+      # for all three CLIs, plus live probes of the installed ones
+      # (--version shape and verified range, --help tokens cotf
+      # invokes, codex exec --help, the ollama list table).
+      # --require-live makes an unavailable probe a failure rather
+      # than a skip: the CLIs were just installed above, so
+      # unavailable means the install or the probe broke. The output
+      # prints either way, so the log names the exact versions and
+      # shapes upstream shipped. Ollama's version range is still open
+      # (no version recorded yet), so it fails only on a
+      # missing/unparseable version or a drifted help/list shape while
+      # its printout accumulates the evidence to pin a range.
+      - name: Live contract smoke (version range + output shapes)
+        id: smoke
+        continue-on-error: true
+        run: |
+          uv run --no-sync python -m claude_on_the_fly.cli_contract \
+            check-shapes --live --require-live
+
+      - name: Report probe result
+        id: result
+        if: always()
+        env:
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          SERVER_OUTCOME: ${{ steps.ollama-server.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          set -euo pipefail
+          echo "install=$INSTALL_OUTCOME server=$SERVER_OUTCOME smoke=$SMOKE_OUTCOME"
+          if [ "$INSTALL_OUTCOME" = "success" ] \
+              && [ "$SERVER_OUTCOME" = "success" ] \
+              && [ "$SMOKE_OUTCOME" = "success" ]; then
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Files the tracking issue for a failed nightly probe and restores
+  # the red tick. Holds issues: write and nothing else: no checkout,
+  # no third-party code, and the only probe data it reads is the
+  # result word plus three version strings, re-validated below before
+  # they reach the issue body (passed via env, never interpolated
+  # into the script). Schedule only for filing: a manual dispatch is
+  # somebody already looking, and filing an issue at them helps
+  # nobody — but the exit 1 still applies so dispatch stays honest.
+  # Deduplicated by title search so a week of drift is one issue with
+  # a thread, not seven issues. No label is attached — `gh issue
+  # create --label` fails outright if the label does not exist, and a
+  # notification step that can fail on repo metadata is a second
+  # silent failure stacked on the first.
+  live-cli-contract-issue:
+    needs: live-cli-contract
+    if: always() && needs.live-cli-contract.outputs.result == 'fail'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open a tracking issue on nightly failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          CLAUDE_VERSION: ${{ needs.live-cli-contract.outputs.claude_version }}
+          CODEX_VERSION: ${{ needs.live-cli-contract.outputs.codex_version }}
+          OLLAMA_VERSION: ${{ needs.live-cli-contract.outputs.ollama_version }}
+        run: |
+          set -euo pipefail
+          # Re-validate: only a bare semver-shaped string may reach the
+          # issue body; anything else (empty, or a shape the probe
+          # should never have emitted) becomes "unknown".
+          valid() {
+            if printf '%s' "$1" | grep -Eq \
+                '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+              printf '%s' "$1"
+            else
+              printf 'unknown'
+            fi
+          }
+          claude_version="$(valid "$CLAUDE_VERSION")"
+          codex_version="$(valid "$CODEX_VERSION")"
+          ollama_version="$(valid "$OLLAMA_VERSION")"
+          echo "probe failed: claude=$claude_version codex=$codex_version ollama=$ollama_version"
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "manual dispatch: not filing an issue"
+            exit 1
+          fi
+          title="Nightly live CLI contract smoke is failing"
+          existing="$(gh issue list --state open --search "in:title $title" \
+            --json number --jq 'length')"
+          if [ "$existing" != "0" ]; then
+            echo "tracking issue already open; not filing another"
+            exit 1
+          fi
+          gh issue create --title "$title" --body "$(cat <<EOF
+          The nightly live CLI contract smoke failed: a real claude/codex/ollama
+          release is outside the verified range in
+          \`src/claude_on_the_fly/cli_contract.py\`, its --version/--help/
+          \`ollama list\` output shape drifted from SHAPE_SPECS, or a probe
+          was unavailable. The run log names the exact field/token and the
+          expected vs actual shape. Note the stream-json/rollout shapes are
+          only checked against recorded samples (no credentials in CI), so
+          a version-range failure still needs a human to measure the new
+          release's model-call output.
+
+          Versions probed: claude $claude_version, codex $codex_version, ollama $ollama_version
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          Measure the new release, fix any output-shape drift, then bump
+          \`verified_through\` (and the evidence note) in CLI_CONTRACTS.
+          Close this issue once a nightly run is green again.
+          EOF
+          )"
+          exit 1

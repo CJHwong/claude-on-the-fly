@@ -45,6 +45,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -58,15 +59,20 @@ logger = logging.getLogger(__name__)
 # Where a run's socket directory lives. Under DATA_DIR because a socket under
 # TMPDIR would be swept by the OS while a long turn is still running.
 #
-# The jail grants this subtree for reading and writing, and grants the socket
-# inside it as a single `network-outbound` literal. Both halves are needed and
-# neither is sufficient: tmux is a unix-socket client, so with the files alone
-# `tmux new-session` still answers "error connecting to ... (Operation not
-# permitted)", and with the socket alone it has nowhere to put the server's
-# directory. With both, a jailed turn reaches this server and gets a real pane.
-# An earlier note here said the opposite, on the profile's own claim that a unix
-# socket allow cannot be scoped to a path. It can -- see the note above
-# `(deny network-outbound)` in jail.sb for the measurement.
+# The jail grants neither this subtree nor the socket inside it. It used to
+# grant both, so a jailed `claude-pty` could create its session here -- but
+# one server holds every hosted turn, so the socket is a full command channel
+# to all of them (capture, send-keys, kill, and new sessions whose pane
+# processes sit outside the jail), and the subtree holds each turn's staged
+# env file, broker token included. The daemon and the TUI address the server
+# from outside the jail and are unaffected; a codex pane is created by the
+# daemon and its pane shell runs unjailed until it execs the jailed argv. The
+# cost lands on jailed `claude-pty`, which can no longer create its session
+# and falls back to its script backend: the turn runs unmirrored, and an
+# approval dialog under it has no pane to be read from. See
+# `sandbox._pane_socket` for the full reasoning, including why a per-session
+# server -- the shape that would restore the pane without sharing the socket
+# -- waits on changing every caller that assumes this one address.
 PANES_DIRNAME = "panes"
 
 # Session name for a background job's pane. Chat turns are named by
@@ -209,10 +215,49 @@ def turn_file(session: str, suffix: str) -> Path:
     have clobbered one another. For `pane-env` that is a turn sourcing another
     turn's environment, `COTF_CMD_TOKEN` included.
 
-    Under the panes root because the jail already grants that subtree, so a
-    jailed pane can read the file with no profile change.
+    Under the panes root because the jail denies that subtree: the pane shell
+    that sources the env file and runs the script is a child of the tmux
+    server, outside the jail, while the jailed agent it execs cannot read a
+    sibling turn's staged files -- or its own, which it no longer needs once
+    the shell has sourced them.
     """
     return panes_root() / f"{session}.{suffix}"
+
+
+def write_turn_file(path: Path, body: str) -> Path:
+    """Stage a per-turn pane file (env/script/output) at `path`, 0600.
+
+    `O_NOFOLLOW` so a symlink pre-planted at the predictable per-session
+    name refuses instead of redirecting the daemon's write (the env file
+    carries `COTF_CMD_TOKEN`); `fchmod` on the held fd so a pre-existing
+    file with loose modes is tightened before any bytes land, which the
+    creation mode alone cannot do. A hard-linked file is refused too:
+    truncating it would write through its other name. Raises OSError.
+    """
+    fd = os.open(
+        path,
+        # No O_TRUNC at open: truncation must wait until the hard-link
+        # check below has passed, or refusing still destroys the victim.
+        os.O_WRONLY
+        | os.O_CREAT
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"refusing non-regular or hard-linked pane file: {path}")
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        data = body.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+    finally:
+        os.close(fd)
+    return path
 
 
 def attach_command(pane: Pane) -> str:
@@ -295,6 +340,13 @@ def session_env(session: str) -> dict[str, str]:
     a failure: claude-pty then puts its session on the default server, and a
     caller that forced `TMUX_TMPDIR` at an address with no server would look for
     it somewhere it is not.
+
+    Still published to a jailed turn, where the socket behind it is denied (see
+    `PANES_DIRNAME`): the codex backend reads the presence of `TMUX_TMPDIR` as
+    "this turn is hosted" and creates its pane from the daemon side, and
+    claude-pty's failed connect is what drops it to its script backend. With-
+    holding the variable instead would send an unjailed claude-pty to the
+    operator's server and tell codex the turn is unhosted.
     """
     if not hosting_available() or not ensure_root():
         return {}

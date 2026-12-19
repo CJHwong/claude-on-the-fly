@@ -24,13 +24,16 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import shutil
 import sys
+import tempfile
 import time
 import unicodedata
 from collections.abc import Iterable
 from contextvars import ContextVar, Token
 from pathlib import Path
+from typing import TypedDict
 
 from claude_on_the_fly import sandbox_linux, sandbox_macos, sandbox_routes, settings
 
@@ -55,7 +58,21 @@ _PASSTHROUGH = frozenset(
         "VISUAL",
     }
 )
-_PASSTHROUGH_PREFIXES = ("XDG_", "LC_")
+# XDG_* was a prefix passthrough, which forwarded XDG_RUNTIME_DIR (the
+# D-Bus / keyring socket directory the Linux jail tmpfs /run exists to
+# hide), XDG_SESSION_* and anything else a desktop session exports. The
+# four directory variables tools actually resolve config/cache through
+# are named instead; LC_* stays a prefix because locale names are an
+# open set and carry no paths or endpoints.
+_PASSTHROUGH_XDG = frozenset(
+    {
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+    }
+)
+_PASSTHROUGH_PREFIXES = ("LC_",)
 # base-urls route the agent's SDK at the broker; keys are never passed.
 _PASSTHROUGH_SUFFIXES = ("_BASE_URL",)
 # Locates the command broker for the generated shims. Not a secret: it is a
@@ -70,6 +87,11 @@ _PASSTHROUGH_ENDPOINTS = frozenset(
         "COTF_CMD_TOKEN",
         "COTF_APPROVE_URL",
         "COTF_APPROVE_NOTIFY_URL",
+        # The approval shim's bearer for the approve endpoint (permissions
+        # hook). Scoped to that endpoint like COTF_CMD_TOKEN; without the
+        # passthrough the shim cannot authenticate and every gated call
+        # fails closed as if denied.
+        "COTF_APPROVE_TOKEN",
     }
 )
 # claude-pty reads this for its tmux session name. The daemon sets it so it knows
@@ -165,10 +187,15 @@ def _claude_credential_text() -> str | None:
         account.backend != "claude" or account.mode == "ollama"
     ):
         return None
+    # Only a claude turn gets claude's credential, and only under the
+    # jail: under `env`/`off` the CLI reads and refreshes its own store,
+    # and an env token would shadow a refreshing credential with an
+    # expiring one. This check used to exist on the Linux branch only,
+    # so a macOS `env` turn still had the keychain read for it.
+    if mode() != "jail" or _configured_backend() != "claude":
+        return None
     platform = _platform()
     if platform == "linux":
-        if mode() != "jail":
-            return None
         try:
             return (envfile.claude_config_dir() / _CLAUDE_CREDENTIALS_FILE).read_text()
         except OSError:
@@ -229,6 +256,7 @@ _PROXY_VARS = frozenset(
 
 _MODES = ("off", "env", "jail")
 
+
 # Per-session env layered over the allowlist by agent_env(). A ContextVar rather
 # than a parameter because the spawn happens deep inside a backend, several calls
 # below the orchestrator that knows which session this is; threading it through
@@ -252,6 +280,85 @@ _SESSION_ENV: ContextVar[dict[str, str] | None] = ContextVar(
 _SESSION_SOCKETS: ContextVar[dict[int, Path] | None] = ContextVar(
     "cotf_session_sockets", default=None
 )
+
+# System-prompt files staged for this turn (see stage_system_prompt).
+# A ContextVar for the same reason as _SESSION_SOCKETS: the grant
+# computation happens deep below the backend that staged the file,
+# and one turn's prompt must not be granted into another's jail.
+_STAGED_PROMPTS: ContextVar[tuple[Path, ...]] = ContextVar(
+    "cotf_staged_prompts", default=()
+)
+
+
+def _staged_prompt_root() -> Path:
+    from claude_on_the_fly.agent import DATA_DIR
+
+    return Path(DATA_DIR) / "jail" / "prompts"
+
+
+def stage_system_prompt(text: str) -> Path:
+    """Stage a system prompt in a private per-turn directory.
+
+    The workspace is agent-writable, so a prompt file staged there
+    can be swapped by a concurrent or lingering turn between
+    staging and the CLI reading it at startup -- the replacement
+    becomes the system prompt. Here the file lives under DATA_DIR
+    (opaque in the jail, granted back read-only for exactly this
+    file via _STAGED_PROMPTS) in a fresh 0700 directory under an
+    unpredictable name, created mkstemp/O_EXCL at 0600. The caller
+    discards it with discard_staged_prompt after the turn.
+    """
+    root = _staged_prompt_root()
+    root.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        root.chmod(0o700)
+    # Sweep staging dirs a killed daemon left behind (a day old is
+    # no live turn's prompt); bounded, best-effort.
+    cutoff = time.time() - 24 * 60 * 60
+    with contextlib.suppress(OSError):
+        for stale in root.iterdir():
+            with contextlib.suppress(OSError):
+                if (
+                    stale.is_dir()
+                    and not stale.is_symlink()
+                    and (stale.stat().st_mtime < cutoff)
+                ):
+                    shutil.rmtree(stale, ignore_errors=True)
+    directory = root / secrets.token_hex(16)
+    directory.mkdir(mode=0o700)
+    fd, name = tempfile.mkstemp(prefix=".cotf-system-prompt-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            directory.rmdir()
+        raise
+    path = Path(name)
+    _STAGED_PROMPTS.set((*_STAGED_PROMPTS.get(), path))
+    return path
+
+
+def discard_staged_prompt(path: Path) -> None:
+    """Remove a staged prompt and its private directory. Never raises."""
+    _STAGED_PROMPTS.set(
+        tuple(staged for staged in _STAGED_PROMPTS.get() if staged != path)
+    )
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning(
+            "sandbox: could not remove the staged system prompt %s: %s", path, exc
+        )
+        return
+    # Only the private staging directory this module made: a path
+    # staged by an older build (in the workspace) loses just the file.
+    with contextlib.suppress(OSError):
+        if path.parent.parent == _staged_prompt_root():
+            path.parent.rmdir()
 
 
 def session_env(values: dict[str, str]) -> Token[dict[str, str] | None]:
@@ -324,6 +431,112 @@ def reset_session_env(token: Token[dict[str, str] | None]) -> None:
     _SESSION_ENV.reset(token)
 
 
+# The sender whose memory directory this turn may write. The memory grant
+# used to be the whole MEMORY_DIR tree, so any turn could read and rewrite
+# every other sender's profile. It is now `knowledge/` plus
+# `users/<sender>/` for the running turn's sender alone.
+#
+# Wiring contract for the orchestrator (the spawn is several frames below
+# the code that knows the sender, the same reason _SESSION_ENV is a
+# ContextVar): call `session_sender(sender_id)` before the turn's spawn
+# and `reset_session_sender(token)` after, or pass `sender=` to `wrap`.
+# Until a caller does either, the grant fails closed to `knowledge/`
+# alone -- narrower than before, never wider.
+_SESSION_SENDER: ContextVar[str | None] = ContextVar(
+    "cotf_session_sender", default=None
+)
+
+
+def session_sender(sender: str | None) -> Token[str | None]:
+    """Name this turn's sender for the memory grant. Reset with the token."""
+    return _SESSION_SENDER.set(sender)
+
+
+def reset_session_sender(token: Token[str | None]) -> None:
+    _SESSION_SENDER.reset(token)
+
+
+def _memory_sender(sender: str | None = None) -> str | None:
+    """The sender id reduced to one safe path component, or None.
+
+    A sender id is frontend-supplied (a Slack/Telegram user id today,
+    but the shape is not this module's to trust): anything with a path
+    separator, a dot component, or a control character names no
+    directory, and the grant falls back to `knowledge/` alone.
+    """
+    raw = sender if sender is not None else _SESSION_SENDER.get()
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in cleaned)
+    ):
+        logger.error(
+            "sandbox: sender id %r is not a single path component; "
+            "granting knowledge/ memory only",
+            raw,
+        )
+        return None
+    return cleaned
+
+
+def root_jail_error(mode_value: str | None = None) -> str | None:
+    """Why a jail must not run as root, or None when it may.
+
+    As euid 0 the shape inverts: bubblewrap's cap handling is the
+    privileged path, seatbelt still applies but every file the agent
+    writes is root-owned, and a jail escape is a root escape. The daemon
+    has no legitimate root deployment -- it holds the operator's
+    credentials and spawns an autonomous agent -- so `wrap` and
+    `preflight` refuse rather than warn. Doctor surfaces this string as
+    an ERROR through the same function. `mode_value` lets doctor judge
+    the mode in the env mapping it was handed rather than the live
+    settings, which can differ (a TUI modelling a daemon child's env).
+    """
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None and geteuid() == 0 and (mode_value or mode()) == "jail":
+        return (
+            "sandbox.mode is jail but the daemon runs as root (euid 0); "
+            "refusing to spawn a jailed agent as root. Run the daemon as "
+            "the operator's own user."
+        )
+    return None
+
+
+def doctor_warnings(
+    mode_value: str | None = None,
+    *,
+    broker_only: bool | None = None,
+    platform: str | None = None,
+) -> list[str]:
+    """Sandbox posture warnings for doctor, in operator language.
+
+    The checks layer owns rendering; this owns the facts, so the two
+    cannot disagree about what the posture is. Root-in-jail is an error
+    (`root_jail_error`), not a warning, and is not repeated here. The
+    keyword overrides let doctor judge the env mapping it was handed
+    (mode and broker-only value) instead of the live settings.
+    """
+    warnings: list[str] = []
+    if (
+        (mode_value or mode()) == "jail"
+        and (platform or _platform()) == "darwin"
+        and not (broker_only_loopback() if broker_only is None else broker_only)
+    ):
+        warnings.append(
+            "sandbox.broker_only_loopback is off: a jailed turn on macOS "
+            "can reach every loopback service on this host, not only the "
+            "broker and egress proxy it was handed. New installs seed it "
+            "on; set sandbox.broker_only_loopback: true in "
+            f"{settings.operator_settings()}."
+        )
+    return warnings
+
+
 # Re-exported from sandbox_macos so the seatbelt profile paths and the SBPL slot
 # caps have one home. They stay reachable under their old names here because the
 # shared layer still reports them: the startup log names the profile in force and
@@ -385,6 +598,11 @@ Common blocked scenarios and the remedy to relay to the user:
 adds the path to `sandbox.write_paths`.
 - {net_scenario} Say which host you needed and why, then carry on with what you \
 can. Do not retry in a loop, and do not look for another route to the same host.
+- The tmux server hosting this turn's pane is not reachable from inside the \
+sandbox, and neither are its socket or the staged pane files beside it. That \
+is deliberate: the socket controls every hosted session, not just yours. Do \
+not try to list, capture, type into or kill tmux sessions; the mirror is the \
+operator's view, run outside the sandbox, and needs nothing from you.
 {keychain}
 - {brokered} A credentialed CLI that is not on that list will fail on its own \
 config or token file, because the sandbox denies credential stores. That is \
@@ -475,6 +693,69 @@ broker."""
 
 class SandboxModeError(RuntimeError):
     """`sandbox.mode` holds a value this build does not implement."""
+
+
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+
+def _bool_setting(env_name: str, *, strict_value: bool) -> bool:
+    """A boolean sandbox setting, fail-closed on a typo.
+
+    `scope_sessions: treu` used to read as off (not in the truthy set),
+    silently un-scoping every session store; `broker_only_loopback: treu`
+    read as off, silently leaving all loopback open. An unrecognised value
+    now takes the strict reading and logs at ERROR naming the fix.
+    """
+    raw = settings.lookup(env_name)
+    if raw is None or not raw.strip():
+        return strict_value
+    value = raw.strip().lower()
+    if value in _TRUTHY:
+        return True
+    if value in _FALSY:
+        return False
+    logger.error(
+        "sandbox: %s=%r is not a boolean; taking the strict reading (%s). "
+        "Set it to true or false.",
+        env_name,
+        raw,
+        strict_value,
+    )
+    return strict_value
+
+
+def broker_only_loopback() -> bool:
+    """`sandbox.broker_only_loopback`, strict (on) when unrecognised.
+
+    Unset is off -- that is the documented default posture, not a typo --
+    so only a present-but-unparseable value narrows.
+    """
+    raw = settings.lookup("COTF_SANDBOX_BROKER_ONLY_LOOPBACK")
+    if raw is None or not raw.strip():
+        return False
+    return _bool_setting("COTF_SANDBOX_BROKER_ONLY_LOOPBACK", strict_value=True)
+
+
+def validated_tmpdir() -> Path:
+    """The operator TMPDIR, refused when granting it would grant more.
+
+    Both jails grant writes to TMPDIR. `TMPDIR=/` or a TMPDIR that is $HOME
+    or an ancestor of it turns that scratch grant into a home grant. Only an
+    explicitly set TMPDIR is validated: the default /tmp is a private tmpfs
+    on Linux and /private/tmp on macOS, neither an ancestor of a real home.
+    """
+    raw = os.environ.get("TMPDIR")
+    if not raw:
+        return Path(os.path.realpath("/tmp"))
+    tmpdir = Path(os.path.realpath(raw))
+    home = Path(os.path.realpath(Path.home()))
+    if tmpdir == Path("/") or tmpdir == home or home.is_relative_to(tmpdir):
+        raise SandboxModeError(
+            f"TMPDIR={raw!r} resolves to {tmpdir}, which is / or contains "
+            f"the home directory {home}; granting it as scratch space would "
+            "grant the home. Point TMPDIR at a dedicated temp directory."
+        )
+    return tmpdir
 
 
 def mode() -> str:
@@ -595,12 +876,100 @@ def egress_asks() -> bool:
 def _is_passthrough(key: str) -> bool:
     return (
         key in _PASSTHROUGH
+        or key in _PASSTHROUGH_XDG
         or key in _PROXY_VARS
         or key in _PASSTHROUGH_ENDPOINTS
         or key in _PASSTHROUGH_PTY
         or key.startswith(_PASSTHROUGH_PREFIXES)
         or key.endswith(_PASSTHROUGH_SUFFIXES)
     )
+
+
+def _base_url_has_userinfo(value: str) -> bool:
+    """Whether a *_BASE_URL carries credentials in its userinfo.
+
+    The broker publishes base URLs with the session token in the *path*;
+    a userinfo form (`https://user:pass@host`) is a real credential
+    riding a variable name the allowlist waves through by suffix. Those
+    are dropped rather than forwarded. (The egress proxy's HTTPS_PROXY
+    userinfo is a different variable, published per session by the
+    daemon, and is not filtered here.)
+    """
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return True
+    return parsed.username is not None or parsed.password is not None
+
+
+# Which backend a spawn belongs to, for the cross-backend credential
+# rules. `wrap` knows from argv; `agent_env` does not get an argv, so it
+# resolves from the selected account, then the configured backend. An
+# unknown backend (a shell command, a probe) is neither: both backends'
+# credentials are withheld, which is the fail-closed reading.
+_BACKENDS = ("claude", "codex")
+_BACKEND_BASE_URLS = {
+    "claude": frozenset({"ANTHROPIC_BASE_URL"}),
+    "codex": frozenset({"OPENAI_BASE_URL", "COTF_CHATGPT_BASE_URL"}),
+}
+
+
+def _configured_backend() -> str | None:
+    """The backend this turn runs, or None when it cannot be named.
+
+    A shell route is explicitly neither. Otherwise the selected account
+    wins (it is per-turn), then `agent.backend` (default claude, the
+    documented default). An unrecognised configured value is None --
+    withholding both credentials beats guessing one.
+    """
+    if sandbox_routes.is_shell():
+        return None
+    from claude_on_the_fly import accounts
+
+    account = accounts.current()
+    if account is not None:
+        return account.backend if account.backend in _BACKENDS else None
+    configured = str(settings.startup_value("agent.backend", "claude") or "claude")
+    configured = configured.strip().lower()
+    return configured if configured in _BACKENDS else None
+
+
+def _argv_backend(argv: list[str]) -> str | None:
+    """The backend an argv names, or None for anything else.
+
+    `ollama launch claude|codex` names its backend as an argument; a
+    bare `ollama` is neither. Probes (`/bin/cat`, `/bin/sh`) are neither,
+    so both credential sets stay masked for them.
+    """
+    if not argv:
+        return None
+    name = Path(argv[0]).name
+    if name in ("claude", "claude-pty"):
+        return "claude"
+    if name == "codex":
+        return "codex"
+    if name == "ollama":
+        for arg in argv[1:]:
+            if arg in _BACKENDS:
+                return arg
+    return None
+
+
+def _spawn_backend(argv: list[str] | None = None) -> str | None:
+    """Backend for a spawn: argv first (it is what actually runs), then config.
+
+    A shell route overrides both: the operator's `$` command is not a
+    backend turn even when the daemon's configured backend is one.
+    """
+    if sandbox_routes.is_shell():
+        return None
+    if argv:
+        named = _argv_backend(argv)
+        if named is not None:
+            return named
+    return _configured_backend()
 
 
 def _account_env(env: dict[str, str]) -> dict[str, str]:
@@ -669,6 +1038,25 @@ def agent_env() -> dict[str, str] | None:
         )
         return {**_account_env(dict(os.environ)), **overrides}
     env = {key: value for key, value in os.environ.items() if _is_passthrough(key)}
+    # A *_BASE_URL with userinfo is a credential wearing an allowlisted
+    # name; the broker's own URLs carry their token in the path. Dropped
+    # by name, logged by name, never by value.
+    for key in sorted(env):
+        if key.endswith("_BASE_URL") and _base_url_has_userinfo(env[key]):
+            logger.error(
+                "sandbox: dropping %s from the agent env: its value carries "
+                "userinfo credentials. Publish a broker base URL instead.",
+                key,
+            )
+            del env[key]
+    # Cross-backend model endpoints: a codex turn has no business holding
+    # the anthropic broker URL (or claude's token, below), and vice versa.
+    # An unnamed backend (shell route, unrecognised config) holds neither.
+    backend = _configured_backend()
+    for other, names in _BACKEND_BASE_URLS.items():
+        if other != backend:
+            for name in names:
+                env.pop(name, None)
     dropped = len(os.environ) - len(env)
     # The jail grants the claude session directory by name, derived from the
     # config dir the *daemon* resolves. CLAUDE_CONFIG_DIR is not a passthrough
@@ -697,6 +1085,14 @@ def agent_env() -> dict[str, str] | None:
     # resolves the operator's cache and the write deny costs capability instead of
     # buying isolation.
     env["UV_CACHE_DIR"] = str(uv_cache_dir())
+    if mode() == "jail":
+        # Validate an explicit TMPDIR wherever the jail grants it (macOS),
+        # and on Linux point it at the private tmpfs /tmp: the host TMPDIR
+        # is not bound in, so naming it would send scratch writes to a path
+        # that either does not exist inside or is the shared host tree.
+        validated_tmpdir()
+        if _platform().startswith("linux"):
+            env["TMPDIR"] = "/tmp"
     # setdefault, not assignment: the key is a passthrough one, so an operator who
     # set it in the daemon environment has already said what they want.
     env.setdefault("CLAUDE_PTY_LOCK_WAIT_SEC", _PTY_LOCK_WAIT_SECONDS)
@@ -800,11 +1196,23 @@ def _with_shims_on_path(env: dict[str, str]) -> dict[str, str]:
 
 
 def _port_from_url(value: str) -> str | None:
-    """Loopback port out of a http://127.0.0.1:<port>... URL, or None."""
-    if not value.startswith("http://127.0.0.1:"):
+    """Loopback port out of a http://127.0.0.1:<port>... URL, or None.
+
+    Parsed, not prefix-matched: the egress proxy URL carries its session
+    token as userinfo (`http://cotf:<token>@127.0.0.1:<port>`), and a
+    prefix check silently dropped that port from the relay/seatbelt
+    loopback set, leaving a jailed agent unable to reach its own proxy.
+    """
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError:
         return None
-    port = value[len("http://127.0.0.1:") :].split("/", 1)[0]
-    return port if port.isdigit() else None
+    if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or port is None:
+        return None
+    return str(port)
 
 
 _OLLAMA_PORT = "11434"
@@ -858,9 +1266,24 @@ def _loopback_ports() -> list[str]:
     collapsed.
     """
     env = _spawn_env()
+    # The other backend's model endpoint is not bridged, matching the env
+    # curation that strips it: bridging the port while dropping the URL
+    # would leave the capability reachable by guessing the path. A
+    # userinfo base URL is likewise not bridged (agent_env drops it).
+    backend = _configured_backend()
+    withheld = {
+        name
+        for other, names in _BACKEND_BASE_URLS.items()
+        if other != backend
+        for name in names
+    }
     found: list[str] = []
     for key in sorted(env):
-        if key.endswith("_BASE_URL"):
+        if (
+            key.endswith("_BASE_URL")
+            and key not in withheld
+            and not _base_url_has_userinfo(env[key])
+        ):
             port = _port_from_url(env[key])
             if port is not None:
                 found.append(port)
@@ -1314,12 +1737,12 @@ def _deny_most_in_force() -> bool:
     own error section, since it also tells the agent not to read "No such file"
     as proof a file is absent.
     """
+    # Validate even on Linux, where the value is inert: a typo the operator
+    # wrote must surface here rather than silently widen reads on macOS.
+    fs = sandbox_macos.fs_mode()
     if _platform().startswith("linux"):
         return True
-    return (
-        sandbox_routes.profile() is not None
-        or settings.get("COTF_SANDBOX_FS").lower() == "deny-most"
-    )
+    return sandbox_routes.profile() is not None or fs == "deny-most"
 
 
 def _readable_paths(workspace: Path | str) -> list[str]:
@@ -1330,17 +1753,20 @@ def _readable_paths(workspace: Path | str) -> list[str]:
     not harmless: the note tells the agent not to narrow its reads, so a path
     missing here is one it will decline to try.
     """
-    from claude_on_the_fly.agent import MEMORY_DIR
 
     if _platform().startswith("linux"):
         grants = _linux_grants(Path(workspace))
-        readable = [*grants["read_only"], *grants["read_write"]]
+        readable = [
+            *grants["read_only"],
+            *grants["read_write"],
+            *(grants.get("bind_map") or {}),
+        ]
         masked = {str(path) for path in grants["masked"]}
         return [str(path) for path in readable if str(path) not in masked]
     home = Path.home()
     return [
         str(workspace),
-        str(MEMORY_DIR),
+        *(str(path) for path in _memory_grants()),
         f"{home}/.claude",
         f"{home}/.claude.json",
         f"{home}/.codex",
@@ -1384,7 +1810,9 @@ def agent_guidance(workspace: Path | None = None) -> str:
     linux = _platform().startswith("linux")
     granted = _extra_write_paths(cap=None) if linux else _extra_write_paths()
     writes = (
-        f"the workspace ({project}), your memory ({MEMORY_DIR}), "
+        f"the workspace ({project}), your memory ({MEMORY_DIR}/knowledge "
+        f"and your own {MEMORY_DIR}/users/<sender> directory; other "
+        "senders' memory is not reachable), "
         + "".join(f"{path}, " for path in granted)
         + "and your temp dir."
     )
@@ -1411,7 +1839,7 @@ def agent_guidance(workspace: Path | None = None) -> str:
             f"port on the host is reachable. {external} Ports you bind yourself are "
             "private to this session and work normally."
         )
-    elif settings.get("COTF_SANDBOX_BROKER_ONLY_LOOPBACK").lower() in _TRUTHY:
+    elif broker_only_loopback():
         # Local ports only. The proxy is one of the broker services, so external
         # hosts still work through it: measured, a public host answered 200.
         net = (
@@ -1584,16 +2012,15 @@ def _linked_dirs(path: Path) -> list[Path]:
 
 
 def scoped_sessions() -> bool:
-    """Whether one chat thread gets a session store of its own. Opt-in, default off.
+    """Whether one chat thread gets a session store of its own. Default on.
 
-    On, a jailed turn reads and writes only the running thread's transcripts: the
-    claude grant narrows to `projects/<workspace hash>` and codex gets a
-    `CODEX_HOME` per workspace (`codex_state.home_dir`).
+    On (unset, true, or an unrecognised value), a jailed turn reads and writes
+    only the running thread's transcripts: the claude grant narrows to
+    `projects/<workspace hash>` and codex gets a `CODEX_HOME` per workspace
+    (`codex_state.home_dir`). Only an explicit false opts out.
 
-    Off is what every deployment did before the setting existed, and what it keeps
-    doing after an upgrade. One shared store per backend, so a codex thread started
-    without the setting stays resumable and a claude `--continue` still finds its
-    session. Both profiles express the boundary as a deny on the store followed by
+    Off is the legacy shared store: one store per backend, so every thread can
+    read every other thread's transcripts. Both profiles express the boundary as a deny on the store followed by
     a grant on the running thread's path inside it, and SBPL is last-match-wins, so
     off resolves the granted path back onto the store itself and the deny is
     nullified by its own re-grant. The Linux jail drops the two masks instead.
@@ -1602,10 +2029,12 @@ def scoped_sessions() -> bool:
     next turn, and turning it on mid-conversation is what `codex_state.adopt_rollout`
     exists to survive.
     """
-    return (
-        sandbox_routes.current() != "off"
-        and settings.get("COTF_SANDBOX_SCOPE_SESSIONS").lower() in _TRUTHY
-    )
+    # Default flipped on (P1-2): cross-thread transcript reads are the hole
+    # this closes, so unset means scoped; only an explicit false opts out.
+    # An unrecognised value (a typo for true *or* false) also stays scoped:
+    # guessing "off" would silently un-scope every session store.
+    scoped = _bool_setting("COTF_SANDBOX_SCOPE_SESSIONS", strict_value=True)
+    return sandbox_routes.current() != "off" and scoped
 
 
 def _claude_session_paths(workspace: Path) -> tuple[Path, Path, Path]:
@@ -1653,9 +2082,14 @@ def _codex_auth_denied() -> Path | None:
     """
     from claude_on_the_fly import codex_auth
 
+    # Keyed on the operator's brokered-login opt-in as well as the
+    # published URL: published_url() only answers inside a turn scope
+    # now (no daemon-env fallback), but jail grants are also built
+    # outside one, and the file must stay hidden in both.
     if (
         not sandbox_routes.profile()
         and not sandbox_routes.is_shell()
+        and not codex_auth.enabled()
         and codex_auth.published_url() is None
     ):
         return None
@@ -1688,26 +2122,75 @@ def _codex_operator_home() -> Path:
 
 
 def _pane_socket() -> Path:
-    """cotf's tmux socket, as one literal path the jail may connect to.
+    """The `_PANE_SOCKET` profile parameter: deliberately a path nothing uses.
 
-    A jailed `claude-pty` hosts its turn in a tmux session, and tmux reaches its
-    server over a unix socket. The profile denies network-outbound, which on macOS
-    covers AF_UNIX connect, so without this every jailed pty turn lost its pane.
+    jail.sb still carries `(allow network-outbound (literal (param
+    "_PANE_SOCKET")))`, and sandbox-exec refuses a profile whose parameters are
+    not all filled, so the slot has to be given a value. The value must not be
+    cotf's tmux socket. That socket is one server for every hosted turn, so
+    connecting to it is not "reach my own pane" -- it is a full command channel
+    to every session on it: list them, capture another turn's screen, type into
+    it, kill it, or open a new session whose pane process is a child of the
+    server and therefore outside this jail entirely. Granting it to a jailed
+    turn handed the turn the control plane the jail exists to withhold.
 
-    The comment this replaces said unix sockets could not be scoped to a path and
-    that only `(remote unix)` worked, which would have meant opening the Docker
-    socket and ssh-agent to get a pane. That is wrong, and was measured: a profile
-    carrying `(allow network-outbound (literal <socket>))` loads and lets tmux
-    connect, while the same profile without the line answers "Operation not
-    permitted" on the same socket. One literal path, so no other socket is opened.
+    Nothing a jailed turn legitimately does needs it. The daemon and the TUI
+    run outside the jail and keep addressing the server exactly as before. A
+    codex pane is created by the daemon, and its `tmux wait-for` runs in the
+    pane shell before that shell execs the jailed argv, so hosted codex turns
+    are unaffected. The one real dependency was `claude-pty`, which is itself
+    the jailed spawn and used the socket to create its own session; without
+    the grant it cannot, and falls back to its script backend -- the turn
+    still runs, unmirrored, and under `permissions.mode: ask` its dialog has
+    no pane to be read from and is refused. That degrade is the price of not
+    sharing the socket, and it is stated here rather than discovered.
 
-    Resolved, like every other param: seatbelt matches the resolved path, and a
-    data dir behind a symlink would otherwise leave this matching nothing while
-    the profile still loaded.
+    The alternative, a server per session with only that session's socket
+    granted, is not a parameter change: `tmux.Pane` identity, the dashboard's
+    one-server aggregation, the approval path's addressing and the codex
+    backend's `argv_prefix` all assume the single shared address, so it needs
+    those callers changed together. Until then the shared socket stays out.
+    """
+    return Path("/.cotf-unused-pane-socket")
+
+
+def _panes_root() -> Path:
+    """cotf's tmux panes directory, resolved. Deferred import: tmux reaches
+    agent for DATA_DIR, and agent imports this module."""
+    from claude_on_the_fly import tmux
+
+    return Path(os.path.realpath(tmux.panes_root()))
+
+
+def _panes_deny_rules() -> str:
+    """Seatbelt rules taking the panes subtree back out of the jail.
+
+    The vendored bases grant `file-read*`/`file-write*` on `_DATA_DIR/panes`
+    so a jailed tmux client could reach the socket file. With the socket
+    itself no longer granted (see `_pane_socket`) that subtree grant is pure
+    exposure: it holds every hosted turn's staged files (`tmux.turn_file`),
+    including another turn's pane env file with its `COTF_CMD_TOKEN` -- the
+    bearer token for the broker that runs credentialed CLIs outside the jail.
+    Reading a sibling turn's env file is the same escape as connecting to the
+    socket, one step removed.
+
+    Appended after the imported profile, where SBPL last-match-wins makes the
+    deny override both bases' allows. The network deny names the real socket
+    as well, so the boundary does not rest on `_PANE_SOCKET` staying inert: if
+    a future profile edit re-points the parameter at the real path, this deny
+    still wins. Resolved paths, like every other rule here, because seatbelt
+    matches the path the kernel arrives at.
     """
     from claude_on_the_fly import tmux
 
-    return Path(os.path.realpath(tmux.socket_path()))
+    panes = json.dumps(str(_panes_root()), ensure_ascii=False)
+    socket = json.dumps(os.path.realpath(tmux.socket_path()), ensure_ascii=False)
+    return "\n".join(
+        [
+            f"(deny file-read* file-write* (subpath {panes}))",
+            f"(deny network-outbound (literal {socket}))",
+        ]
+    )
 
 
 def _codex_session_paths(workspace: Path) -> tuple[Path, Path]:
@@ -1801,22 +2284,21 @@ _CLAUDE_RUNTIME_WRITES = (
 _CLAUDE_READ_DENIED = ("history.jsonl", _CLAUDE_CREDENTIALS_FILE)
 
 
-# ~/.codex is writable on Linux, with the dangerous entries mounted read-only back
-# over it. That inverts the seatbelt profile, which denies the directory and
-# re-grants a measured list, and the inversion is forced rather than chosen.
+# The operator codex home is read-only on Linux now, narrowed to the
+# measured write set (`_CODEX_RUNTIME_WRITE_*`) the way the seatbelt
+# profile always was. It used to be bound read-write whole, with these
+# entries mounted back read-only, because codex created state files it
+# named itself (`state_5.sqlite` with O_CREAT on a fresh install) and a
+# mount namespace cannot placeholder a schema-versioned name. Per-thread
+# homes moved that state out of the operator tree, so the inversion is
+# no longer forced; unscoped sessions keep existing sqlite files
+# writable and lose first-creation, which is documented in
+# `_linux_grants`.
 #
-# Seatbelt can write `(deny file-write* (regex ".../[^/]*\\.sqlite(-wal|-shm)?$"))`
-# and have it cover a file that does not exist yet. A mount namespace has nothing
-# to mount over an absent path, so the re-grant list cannot. Measured under a live
-# jail: codex opens `~/.codex/state_5.sqlite` with O_CREAT on a fresh install and
-# exits with "failed to initialize in-process app-server client: Read-only file
-# system" when it cannot. The `5` is a schema version, so pre-creating the file by
-# name is a race against the next codex release.
-#
-# What must NOT become writable is anything deciding what codex executes or is
-# told, because those outlive the session. Each is mounted read-only whether or
-# not it exists (an absent one gets a placeholder), so a jailed turn cannot create
-# an AGENTS.md to leave itself standing orders for the next run.
+# These entries stay named write-denies as well: anything deciding what
+# codex executes or is told outlives the session, and the deny (with a
+# placeholder for an absent entry) holds even if a grant above them
+# widens.
 _CODEX_PROTECTED = (
     "config.toml",
     "hooks.json",
@@ -1858,13 +2340,43 @@ _PROJECT_WRITE_DENIES = (
     ".bashrc",
     ".zshrc",
     ".gitconfig",
+    # Project-level agent configuration: settings carry hooks and MCP
+    # servers, skills/agents/commands are instructions and code the next
+    # run loads, and .codex/ is the same class for the other backend.
+    # `.claude/settings*.json` beyond the two canonical names is caught
+    # by the nested scan on Linux and by regex on macOS.
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/skills",
+    ".claude/agents",
+    ".claude/commands",
+    ".codex",
+    ".agents/skills",
+    # direnv and pre-commit both execute on the operator's next command
+    # in the tree, outside any jail.
+    ".envrc",
+    # A workspace `.env` is loaded by the operator's next host command in
+    # the tree (and by tooling that auto-loads it): planting one persists
+    # credentials/overrides outside the jail the same way .envrc does.
+    ".env",
+    ".pre-commit-config.yaml",
+    ".pre-commit-config.yml",
 )
 
 # Same distinction as _CODEX_PROTECTED_DIRS. `.vscode` and `.bashrc` are both
 # extension-less and only one of them is a directory, so guessing from the name
 # put a directory called `.bashrc` in the operator's workspace and a directory at
 # `.git/config`, which makes `git init` there fail outright.
-_PROJECT_WRITE_DENY_DIRS = (".git/hooks", ".vscode", ".idea")
+_PROJECT_WRITE_DENY_DIRS = (
+    ".git/hooks",
+    ".vscode",
+    ".idea",
+    ".claude/skills",
+    ".claude/agents",
+    ".claude/commands",
+    ".codex",
+    ".agents/skills",
+)
 
 
 def _project_write_denies(project: Path, names: tuple[str, ...]) -> list[Path]:
@@ -1878,10 +2390,15 @@ def _project_write_denies(project: Path, names: tuple[str, ...]) -> list[Path]:
     dot_git = project / ".git"
     if dot_git.exists() and not dot_git.is_dir():
         names = tuple(name for name in names if not name.startswith(".git/"))
+        # The gitdir pointer file itself: rewriting it repoints git at a
+        # gitdir the agent controls, hooks and config included.
+        return [dot_git, *(project / name for name in names)]
     return [project / name for name in names]
 
 
-def _session_mount_sources(workspace: Path) -> tuple[list[Path], list[Path]]:
+def _session_mount_sources(
+    workspace: Path, sender: str | None = None
+) -> tuple[list[Path], list[Path]]:
     """(directories, files) bubblewrap binds read-write, which must exist first.
 
     Named separately from the grants so the Linux wrap can create them without
@@ -1890,6 +2407,7 @@ def _session_mount_sources(workspace: Path) -> tuple[list[Path], list[Path]]:
     """
     claude_config, _, claude_project = _claude_session_paths(workspace)
     codex_sessions, codex_home = _codex_session_paths(workspace)
+    codex = _codex_operator_home()
     directories = [
         claude_project,
         codex_home,
@@ -1899,18 +2417,28 @@ def _session_mount_sources(workspace: Path) -> tuple[list[Path], list[Path]]:
         codex_home / "sessions",
         # Not writable, and created for exactly that reason: the shared rollout
         # tree is masked with a tmpfs, and a mask can only be mounted over a path
-        # that exists. Absent, it was left unmasked, and because Linux binds
-        # ~/.codex read-write a jailed turn could then create the tree itself and
-        # write into it -- working but unisolated, where macOS refuses outright.
+        # that exists. Absent, it was left unmasked, and a jailed turn could
+        # then create the tree itself under a granted parent and write into
+        # it -- working but unisolated, where macOS refuses outright.
         # Measured on a host that had never run codex.
         codex_sessions,
         *(claude_config / name for name in _CLAUDE_RUNTIME_WRITE_DIRS),
+        # The narrowed codex operator-home write set: each entry is bound
+        # individually now, so each must exist first, the same reason the
+        # claude runtime dirs are created here.
+        *(codex / name for name in _CODEX_RUNTIME_WRITE_DIRS),
+        # knowledge/ and this sender's memory directory, granted under
+        # the opaque data dir.
+        *_memory_grants(sender),
     ]
-    files = [claude_config / name for name in _CLAUDE_RUNTIME_WRITE_FILES]
+    files = [
+        *(claude_config / name for name in _CLAUDE_RUNTIME_WRITE_FILES),
+        *(codex / name for name in _CODEX_RUNTIME_WRITE_FILES),
+    ]
     return directories, files
 
 
-def _ensure_session_mount_sources(workspace: Path) -> None:
+def _ensure_session_mount_sources(workspace: Path, sender: str | None = None) -> None:
     """Materialise every per-thread mount source, before the grants are computed.
 
     Two reasons a source has to exist, and they pull in opposite directions, which
@@ -1919,10 +2447,10 @@ def _ensure_session_mount_sources(workspace: Path) -> None:
       - A read-write bind needs something to bind, or bwrap fails the whole spawn
         with "Can't mkdir parents ... Read-only file system".
       - A mask needs something to mount over. An absent one is silently left
-        unmasked, and for the shared codex tree that is a real hole, because Linux
-        binds ~/.codex read-write.
+        unmasked, and for the shared codex tree that is a real hole wherever a
+        grant reaches it.
     """
-    directories, files = _session_mount_sources(workspace)
+    directories, files = _session_mount_sources(workspace, sender)
     # The agent's uv cache is daemon-wide rather than per-thread, so it is not one
     # of the session sources, but it needs creating here for both of the reasons
     # above: on Linux `--bind-try` skips an absent source, leaving the grant
@@ -1987,13 +2515,14 @@ def _safe_children(directory: Path) -> list[Path]:
 # and honours the config (`core.hooksPath`, `core.fsmonitor`, aliases) on the
 # operator's next command there. The workspace denies the same two; a write
 # grant needs them too, because it is the operator's own tree.
-_GRANT_PROTECTED_NAMES = (".git/hooks", ".git/config")
+_GRANT_PROTECTED_NAMES = (".git/hooks", ".git/config", *_PROJECT_WRITE_DENIES)
 
 
 def _data_dir_link_targets() -> list[Path]:
-    """Where the data dir's `cron.yaml` and `config.yaml` live, when they are links.
+    """Where the data dir's policy files live, when they are links.
 
-    The cron daemon runs `cron.yaml` unjailed and the broker obeys `config.yaml`,
+    The cron daemon runs `cron.yaml` unjailed, the broker obeys `config.yaml`,
+    and every daemon loads `.env` credentials,
     so a write grant over the tree they point into would let a turn edit either.
     The data dir itself is refused as a grant; its links are how the files end up
     inside one. A plain file adds nothing: it is still under the refused data dir.
@@ -2001,7 +2530,12 @@ def _data_dir_link_targets() -> list[Path]:
     from claude_on_the_fly.agent import DATA_DIR
 
     targets: list[Path] = []
-    for name in ("cron.yaml", settings.FILENAME):
+    # `.env` and the legacy `schedule.yaml` included (J9): a write grant
+    # over the tree a linked `.env` points into would let a turn rewrite
+    # the credentials every daemon loads. `memory` likewise: the shared
+    # memory tree behind a link must not become writable through a grant
+    # over its target (other senders' profiles live there).
+    for name in ("cron.yaml", "schedule.yaml", settings.FILENAME, ".env", "memory"):
         path = Path(DATA_DIR) / name
         if path.is_symlink():
             targets.append(Path(os.path.realpath(path)))
@@ -2011,19 +2545,44 @@ def _data_dir_link_targets() -> list[Path]:
 def _write_grant_protected(granted: list[str]) -> list[Path]:
     """The existing protected paths inside `granted`, minus any the operator named.
 
-    A repository at the grant or one level below it is checked; git has no
-    registry of the repositories under a tree, and a full walk per spawn is a
-    cost every turn would pay. Only paths that exist are returned: the workspace
-    gets placeholders for absent denies, and an operator's own tree must not.
-    Naming a protected path itself in `sandbox.write_paths` is the consent that
-    leaves it writable.
+    The whole granted tree is walked (bounded like the workspace scan):
+    a repository two levels down was writable, hooks and all, while the
+    root one was protected. Only paths that exist are returned: the
+    workspace gets placeholders for absent denies, and an operator's own
+    tree must not. Naming a protected path itself in
+    `sandbox.write_paths` is the consent that leaves it writable.
     """
     roots = [Path(path) for path in granted]
     candidates = _data_dir_link_targets()
     for root in roots:
-        children = [c for c in _safe_children(root) if not c.is_symlink()]
-        for repo in (root, *(c for c in children if c.is_dir())):
-            candidates += [repo / name for name in _GRANT_PROTECTED_NAMES]
+        if not root.is_dir():
+            candidates += [root / name for name in _GRANT_PROTECTED_NAMES]
+            continue
+        for visited, (parent, dirnames, _filenames) in enumerate(
+            os.walk(root, followlinks=False), start=1
+        ):
+            if visited > _NESTED_SCAN_MAX_DIRS:
+                raise SandboxBoundaryError(
+                    f"sandbox: write grant {root} has more than "
+                    f"{_NESTED_SCAN_MAX_DIRS} directories; refusing to "
+                    "protect a prefix of it. Narrow sandbox.write_paths."
+                )
+            here = Path(parent)
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if name not in _NESTED_SCAN_PRUNED
+                and name != ".git"
+                and not (here / name).is_symlink()
+            ]
+            candidates += [here / name for name in _GRANT_PROTECTED_NAMES]
+            claude_dir = here / ".claude"
+            if claude_dir.is_dir() and not claude_dir.is_symlink():
+                candidates += sorted(
+                    path
+                    for path in claude_dir.glob("settings*.json")
+                    if not path.is_symlink()
+                )
     protected: list[Path] = []
     for path in candidates:
         if path in roots or path in protected or not path.exists():
@@ -2053,6 +2612,206 @@ def _rename_pins(protected: list[Path], granted: list[str]) -> list[Path]:
             if parent not in pins:
                 pins.append(parent)
     return pins
+
+
+# Bounds for the nested-repository scan. A workspace is agent-writable,
+# so the walk itself is an attack surface (a tree planted to make every
+# spawn crawl); past the bound the spawn refuses rather than protecting
+# a prefix and claiming the whole.
+_NESTED_SCAN_MAX_DIRS = 4096
+_NESTED_SCAN_MAX_REPOS = 256
+_NESTED_SCAN_PRUNED = frozenset(
+    {"node_modules", ".venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
+)
+
+
+def _nested_project_denies(
+    project: Path,
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """(write_denied, write_denied_dirs, rename pins) below the project root.
+
+    The root denies are named in `_PROJECT_WRITE_DENIES`; a nested
+    repository (`sub/.git/hooks`) was writable, and the operator's next
+    git command in that subrepo runs those hooks outside the jail. This
+    walks the workspace (bounded, no symlink following) and protects
+    every nested `.git` the way the root one is protected: hooks/config
+    read-only placeholders, the `.git` node itself pinned as a mount
+    point so it cannot be renamed away and back. Existing project-deny
+    names at depth (a nested `.claude/settings.json`, `.envrc`, ...) are
+    denied too; absent ones are not materialised at depth, because
+    placeholdering every directory would litter the tree -- macOS's
+    regex covers the absent case there, and on Linux a nested config
+    the agent creates from nothing remains a known residual, bounded by
+    the root deny and the nested `.git` protection.
+    """
+    denied: list[Path] = []
+    denied_dirs: list[Path] = []
+    pins: list[Path] = []
+    # Root-level settings variants beyond the two canonical names.
+    claude_dir = project / ".claude"
+    if claude_dir.is_dir() and not claude_dir.is_symlink():
+        denied += sorted(
+            path
+            for path in claude_dir.glob("settings*.json")
+            if path.name not in ("settings.json", "settings.local.json")
+            and not path.is_symlink()
+        )
+    visited = 0
+    repos = 0
+    for parent, dirnames, _filenames in os.walk(project, followlinks=False):
+        visited += 1
+        if visited > _NESTED_SCAN_MAX_DIRS:
+            raise SandboxBoundaryError(
+                f"sandbox: workspace {project} has more than "
+                f"{_NESTED_SCAN_MAX_DIRS} directories; refusing to jail a "
+                "tree too large to scan for nested repositories. Narrow "
+                "the workspace or remove generated trees."
+            )
+        here = Path(parent)
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name not in _NESTED_SCAN_PRUNED
+            and name != ".git"
+            and not (here / name).is_symlink()
+        ]
+        if here == project:
+            continue
+        dot_git = here / ".git"
+        if dot_git.is_dir() and not dot_git.is_symlink():
+            repos += 1
+            if repos > _NESTED_SCAN_MAX_REPOS:
+                raise SandboxBoundaryError(
+                    f"sandbox: workspace {project} holds more than "
+                    f"{_NESTED_SCAN_MAX_REPOS} nested repositories; "
+                    "refusing to protect a prefix of them."
+                )
+            denied += [dot_git / "hooks", dot_git / "config"]
+            denied_dirs.append(dot_git / "hooks")
+            pins.append(dot_git)
+        elif dot_git.exists():
+            denied.append(dot_git)
+        for name in _PROJECT_WRITE_DENIES:
+            if name.startswith(".git/"):
+                continue
+            candidate = here / name
+            if candidate.exists() and not candidate.is_symlink():
+                denied.append(candidate)
+                if name in _PROJECT_WRITE_DENY_DIRS:
+                    denied_dirs.append(candidate)
+        nested_claude = here / ".claude"
+        if nested_claude.is_dir() and not nested_claude.is_symlink():
+            denied += sorted(
+                path
+                for path in nested_claude.glob("settings*.json")
+                if not path.is_symlink() and path not in denied
+            )
+    return denied, denied_dirs, pins
+
+
+# Existing entries protected inside shared runtime directories. The cap
+# is per directory: past it the whole directory goes read-only, because
+# naming a prefix of the entries and claiming the rest is the failure
+# shape this boundary keeps refusing.
+_PROTECTED_EXISTING_CAP = 128
+
+
+def _protected_existing(
+    directories: Iterable[Path],
+) -> tuple[list[Path], list[Path]]:
+    """(existing entries to write-deny, directories over the cap).
+
+    Shared runtime scratch (shell-snapshots, session-env, plugins/cache,
+    codex shell_snapshots/skills) is writable so the running turn can
+    create its own entries, but the entries already there belong to
+    other sessions or to the operator's installs: a turn rewriting
+    another session's shell snapshot, or a cached plugin payload the
+    next run loads, persists past its own boundary. Each existing
+    non-symlink entry is write-denied individually; new entries stay
+    creatable. Symlinks are skipped on Linux because bwrap cannot mount
+    over one -- the target is governed by its own grant, and replacing
+    the link itself remains a documented residual.
+    """
+    denied: list[Path] = []
+    overflow: list[Path] = []
+    for directory in directories:
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        children = [
+            child for child in _safe_children(directory) if not child.is_symlink()
+        ]
+        if len(children) > _PROTECTED_EXISTING_CAP:
+            overflow.append(directory)
+        else:
+            denied += sorted(children)
+    return denied, overflow
+
+
+def _memory_grants(sender: str | None = None) -> list[Path]:
+    """The memory directories this turn may read and write.
+
+    `knowledge/` (shared, agent-maintained) plus `users/<sender>/` for
+    the running turn's sender when one is named (see `session_sender`).
+    Never the whole MEMORY_DIR: that tree holds every sender's profile.
+    """
+    from claude_on_the_fly.agent import MEMORY_DIR
+
+    root = Path(os.path.realpath(MEMORY_DIR))
+    grants = [root / "knowledge"]
+    cleaned = _memory_sender(sender)
+    if cleaned is not None:
+        grants.append(root / "users" / cleaned)
+    return grants
+
+
+def _other_sender_memory(sender: str | None = None) -> list[Path]:
+    """Every `users/<other>` memory directory, for masking."""
+    from claude_on_the_fly.agent import MEMORY_DIR
+
+    users = Path(os.path.realpath(MEMORY_DIR)) / "users"
+    cleaned = _memory_sender(sender)
+    return [
+        child
+        for child in _safe_children(users)
+        if child.is_dir() and child.name != cleaned
+    ]
+
+
+# What codex writes under the *operator's* home, mirroring the measured
+# macOS re-grant list. Linux used to bind the whole operator home
+# read-write and mount the dangerous entries back read-only; that
+# inversion is gone now that per-thread homes hold the rollouts and
+# sqlite state. `log` is absent on purpose (masked, F11); `skills` is
+# absent because the per-thread home links the operator's skills in
+# read-only. SQLite files are granted only when they already exist and
+# sessions are unscoped -- scoped, they live in the per-thread home.
+_CODEX_RUNTIME_WRITE_DIRS = (
+    "tmp",
+    "cache",
+    "shell_snapshots",
+    "thread-writer-locks",
+    "plugins/cache",
+    "plugins/.remote-plugin-install-staging",
+)
+_CODEX_RUNTIME_WRITE_FILES = (
+    "models_cache.json",
+    # `ollama launch codex` rewrites this catalog on every launch, at
+    # $HOME/.codex whatever CODEX_HOME says, and hands it to codex as
+    # model_catalog_json. Shared by every thread: see security-findings.md.
+    "model.json",
+    "version.json",
+    "installation_id",
+)
+
+
+def _codex_sqlite_files(codex: Path) -> list[Path]:
+    if not codex.is_dir():
+        return []
+    return sorted(
+        path
+        for path in codex.glob("*.sqlite*")
+        if path.is_file() and not path.is_symlink()
+    )
 
 
 def _macos_write_protection(granted: list[str]) -> tuple[list[str], list[str]]:
@@ -2147,7 +2906,19 @@ def _account_config_reads() -> list[Path]:
     ]
 
 
-def _protect_account_mounts(grants: dict[str, list[Path]], workspace: Path) -> None:
+class LinuxGrants(TypedDict):
+    """Mount lists for the Linux jail; `bind_map` is dest -> source."""
+
+    opaque: list[Path]
+    read_only: list[Path]
+    read_write: list[Path]
+    write_denied: list[Path]
+    write_denied_dirs: list[Path]
+    masked: list[Path]
+    bind_map: dict[Path, Path]
+
+
+def _protect_account_mounts(grants: LinuxGrants, workspace: Path) -> None:
     from claude_on_the_fly import accounts, envfile
 
     if not _account_policy_active():
@@ -2228,65 +2999,216 @@ def _account_seatbelt_rules(workspace: Path) -> str:
     return "\n".join(rules)
 
 
-def _linux_grants(workspace: Path) -> dict[str, list[Path]]:
-    """The deny-most contract as mount lists. Mirrors fs-deny-most.sb."""
-    from claude_on_the_fly import codex_state
-    from claude_on_the_fly.agent import DATA_DIR, MEMORY_DIR
+def _claude_json_copy(workspace: Path) -> Path:
+    """Where this workspace's per-session `~/.claude.json` copy lives."""
+    from claude_on_the_fly.agent import DATA_DIR
+
+    digest = hashlib.sha256(os.path.realpath(workspace).encode("utf-8")).hexdigest()[
+        :16
+    ]
+    return Path(DATA_DIR) / "jail" / "claude-json" / f"{digest}.json"
+
+
+def _prepare_claude_json_copy(workspace: Path) -> Path:
+    """Seed the per-session `~/.claude.json` copy from the real file.
+
+    `~/.claude.json` holds global MCP server definitions, so a jailed
+    turn writing it directly could register a tool server every later
+    run -- jailed or not -- loads. It was bound read-write for exactly
+    that reason's opposite: the CLI writes it constantly (project
+    trust, onboarding, history), and a read-only file is a write failure
+    on the CLI's hot path. The copy is the shape that breaks neither:
+    reseeded from the real file at every spawn (so operator MCP changes
+    are picked up), bound read-write over the real path inside the jail
+    (so CLI writes succeed), and discarded with the turn (so nothing a
+    turn writes there outlives it). Each prepare mints a unique
+    per-turn path (mkstemp), so a concurrent turn's reseed can never
+    replace the copy this turn is about to bind. macOS cannot redirect
+    a path, so there the file is simply write-denied (jail.sb); the CLI
+    still reads the operator's MCP definitions.
+    """
+    from claude_on_the_fly import envfile
+
+    base = _claude_json_copy(workspace)
+    base.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        base.parent.chmod(0o700)
+    source = Path.home() / ".claude.json"
+    if not source.is_file():
+        source = envfile.claude_config_dir() / ".claude.json"
+    try:
+        body = source.read_bytes() if source.is_file() else b"{}\n"
+    except OSError:
+        body = b"{}\n"
+    # Per-turn unique path via mkstemp (O_EXCL, 0600): the old
+    # deterministic per-workspace path was reseeded by rename at
+    # every spawn, so two concurrent turns on one workspace raced
+    # -- turn B's reseed could land between turn A's prepare and
+    # its bwrap mount, and A bound B's copy (or a half-seeded one
+    # via the predictable pid temp name). A unique name per prepare
+    # means each turn binds exactly the inode it seeded. Stale
+    # copies from killed turns are swept by age, never by name, so
+    # a live turn's copy is never unlinked under it.
+    cutoff = time.time() - 24 * 60 * 60
+    with contextlib.suppress(OSError):
+        for stale in base.parent.glob(f"{base.stem}-*.json"):
+            with contextlib.suppress(OSError):
+                if not stale.is_symlink() and stale.stat().st_mtime < cutoff:
+                    stale.unlink()
+    fd, name = tempfile.mkstemp(prefix=f"{base.stem}-", suffix=".json", dir=base.parent)
+    copy = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        copy.unlink(missing_ok=True)
+        raise
+    return copy
+
+
+_RESOLVE_BACKEND = object()
+
+
+def _linux_grants(
+    workspace: Path,
+    *,
+    backend: str | object | None = _RESOLVE_BACKEND,
+    sender: str | None = None,
+) -> LinuxGrants:
+    """The deny-most contract as mount lists. Mirrors fs-deny-most.sb.
+
+    `backend` names the spawning backend for the cross-backend credential
+    rules; the default resolves it from the account/config, and an
+    explicit None (a shell route, a probe) withholds both backends'
+    credentials. `sender` narrows the memory grant (see
+    `session_sender`).
+    """
+    from claude_on_the_fly import accounts, codex_state
+    from claude_on_the_fly.agent import DATA_DIR
 
     home = Path(os.path.realpath(Path.home()))
     data_dir = Path(os.path.realpath(DATA_DIR))
     project = Path(os.path.realpath(workspace))
-    tmpdir = Path(os.path.realpath(os.environ.get("TMPDIR", "/tmp")))
+    # Validated (an explicit TMPDIR of / or a $HOME ancestor refuses), but
+    # deliberately NOT granted below: /tmp inside the jail is a private
+    # tmpfs (sandbox_linux.jail_argv), so the host temp tree -- and the
+    # operator's tmux socket in it -- stays unreachable.
+    validated_tmpdir()
     # CODEX_HOME can move the tree; `$HOME/.codex` then names nothing codex uses.
     codex = _codex_operator_home()
     claude_config, claude_projects, claude_project = _claude_session_paths(workspace)
     codex_sessions, codex_home = _codex_session_paths(workspace)
     codex_auth = _codex_auth_denied()
+    if backend is _RESOLVE_BACKEND:
+        backend = _configured_backend()
+    elif backend not in _BACKENDS:
+        backend = None
     granted_writes = _extra_write_paths(cap=None)
     protected = _write_grant_protected(granted_writes)
+    nested_denied, nested_denied_dirs, nested_pins = _nested_project_denies(project)
+    scoped = scoped_sessions()
+    selected = accounts.current()
+    account_codex = selected is not None and selected.backend == "codex"
+    # Mirror the macOS codex_write choice: scoped, the per-thread home is
+    # granted whole; unscoped, the home *is* the operator's ~/.codex and
+    # only sessions/ is granted, or the narrowing below is nullified.
+    codex_write_home = codex_home if scoped or account_codex else codex_sessions
+    # Shared runtime directories stay writable for new entries; the
+    # entries already there (other sessions', the operator's plugin
+    # payloads) are write-denied individually, and a directory with too
+    # many entries goes read-only whole. See _protected_existing.
+    runtime_shared = [
+        *(claude_config / name for name in _CLAUDE_RUNTIME_WRITE_DIRS),
+        codex / "shell_snapshots",
+        codex / "plugins/cache",
+        codex_home / "skills",
+    ]
+    existing_denied, runtime_overflow = _protected_existing(runtime_shared)
     read_write = [
         project,
-        Path(os.path.realpath(MEMORY_DIR)),
+        # knowledge/ plus this sender's directory, never the whole
+        # memory tree (every sender's profile lives there).
+        *_memory_grants(sender),
         # The running thread's claude session directory. Deeper than the opaque
-        # projects/ tmpfs below, so depth ordering restores exactly this one --
-        # the same trade the plugins/cache entry makes further down. Without it
-        # the CLI cannot write the session file resume reads, and the turn still
-        # succeeds, so the loss is silent.
+        # projects/ tmpfs below, so depth ordering restores exactly this one.
+        # Without it the CLI cannot write the session file resume reads, and
+        # the turn still succeeds, so the loss is silent.
         claude_project,
         # The measured runtime scratch. Deeper than the read-only ~/.claude mount,
         # so depth ordering restores exactly these. They are created on the host
         # before the wrap for the same reason the session dirs are: bwrap cannot
         # make a mount point under a read-only root.
         *(claude_config / name for name in _CLAUDE_RUNTIME_WRITES),
-        tmpdir,
-        home / ".claude.json",
         # The agent's own uv cache, not the operator's, which is bound read-only
         # below. See uv_cache_dir(). Deeper than the opaque data dir, so depth
         # ordering restores exactly this one.
         Path(os.path.realpath(uv_cache_dir())),
         home / ".ollama",
         home / ".Trash",
-        # Writable so codex can create new state files it names itself; the
-        # entries below take the dangerous parts back. plugins/cache is deeper
-        # than the read-only plugins/ mount, so depth ordering restores it.
-        codex,
-        codex / "plugins/cache",
-        codex / "plugins/.remote-plugin-install-staging",
-        # This thread's codex home, where its rollouts and sqlite state go. Under
-        # the data dir, which is opaque, so without this the directory the backend
-        # just pointed the child at would not exist inside the namespace.
-        codex_home,
+        # The operator codex home, narrowed to the measured write set the
+        # macOS profile grants, instead of the whole tree read-write with
+        # the dangerous entries mounted back. config.toml, AGENTS.md,
+        # hooks, rules, agents, prompts, plugins/ and skills/ stay
+        # read-only under the read-only mount below; history, sqlite and
+        # log are masked further down.
+        *(codex / name for name in _CODEX_RUNTIME_WRITE_DIRS),
+        *(codex / name for name in _CODEX_RUNTIME_WRITE_FILES),
+        # The codex login, writable for token refresh only on a codex
+        # turn the broker is not holding it for. Any other backend gets
+        # it masked below.
+        *([codex / "auth.json"] if backend == "codex" and codex_auth is None else []),
+        # Unscoped codex keeps its sqlite state in the operator home;
+        # scoped, it lives in the per-thread home and the operator files
+        # are masked instead. Existing files only: a schema-versioned
+        # name cannot be placeholdered, and a fresh unscoped install
+        # creating its first sqlite under a read-only parent is the
+        # documented cost of the narrowing.
+        *(_codex_sqlite_files(codex) if not scoped and backend == "codex" else []),
+        # This thread's codex home (or sessions/ alone, unscoped), where
+        # its rollouts go. Under the data dir, which is opaque, so
+        # without this the directory the backend just pointed the child
+        # at would not exist inside the namespace.
+        codex_write_home,
         Path(os.path.realpath(codex_home / "sessions")),
         # Operator write grants. Last so a narrower entry cannot be shadowed by
         # one of the fixed grants above; bwrap applies these by depth, not by
         # argv order, so position here is for the reader rather than the kernel.
         *(Path(p) for p in granted_writes),
         *_rename_pins(protected, granted_writes),
+        # Rename pins: a read-only bind moves with its parent, so
+        # `mv .git moved` used to carry the hooks/config denies away and
+        # a fresh .git/hooks became the one git runs. Binding .git over
+        # itself makes it a mount point, and the kernel refuses to
+        # rename a mount point (EBUSY). Writes inside are unchanged
+        # except the deeper hooks/config denies. `--bind-try` in the
+        # mount layer skips it while .git does not exist; the write-deny
+        # placeholders materialise it before the mounts are built.
+        *([project / ".git"] if not (project / ".git").is_file() else []),
+        *nested_pins,
     ]
-    grants = {
+    read_write = [path for path in read_write if path not in runtime_overflow]
+    # ~/.claude.json is a per-session copy on a claude turn (see
+    # _prepare_claude_json_copy), never the real file read-write. On any
+    # other backend it is masked below: it can carry MCP server env.
+    bind_map: dict[Path, Path] = {}
+    if backend == "claude":
+        copy = _claude_json_copy(workspace)
+        bind_map[home / ".claude.json"] = copy
+        config_json = claude_config / ".claude.json"
+        if config_json.exists() and config_json != home / ".claude.json":
+            bind_map[config_json] = copy
+    grants: LinuxGrants = {
         # $HOME opaque, and the data dir too so a redirected COTF_DATA_DIR outside
-        # $HOME gets the same treatment. memory/ and shims/ are granted back below
-        # at greater depth, so the sibling .env and logs/ stay hidden either way.
+        # $HOME gets the same treatment. memory/knowledge, the sender's memory
+        # directory and shims/ are granted back below at greater depth, so the
+        # sibling .env, logs/ and other senders' memory stay hidden either way.
+        # panes/ is deliberately not granted back: it holds the shared tmux
+        # socket -- a full command channel to every hosted session -- and each
+        # turn's staged env/script/output files. The daemon and TUI address the
+        # server from outside the namespace; a jailed turn has no business
+        # there. See `_pane_socket` for the macOS half of the same decision.
         # projects/ is opaque rather than merely read-only: the read-only mount of
         # ~/.claude below would otherwise expose every other thread's verbatim
         # turns, which is worse in kind than the credentials this profile denies.
@@ -2303,13 +3225,18 @@ def _linux_grants(workspace: Path) -> dict[str, list[Path]]:
         "opaque": [
             home,
             data_dir,
+            *(
+                [panes]
+                if (panes := Path(os.path.realpath(_panes_root()))).is_dir()
+                else []
+            ),
             # Both masks belong to the session boundary, so both go when it is off:
             # the read-write binds below would otherwise have to fight a tmpfs over
             # the same path, and which one won would depend on argv order.
             *(
                 path
                 for path in (claude_projects, codex_sessions)
-                if scoped_sessions() and path.is_dir()
+                if scoped and path.is_dir()
             ),
         ],
         "read_only": [
@@ -2319,6 +3246,10 @@ def _linux_grants(workspace: Path) -> dict[str, list[Path]]:
             # codex then reports a missing file rather than a hidden one.
             *codex_state.shared_link_targets(),
             *([home / ".claude"] if not _account_policy_active() else []),
+            # This turn's staged system prompt, read-only, exactly
+            # the one file (see stage_system_prompt). Deeper than
+            # the opaque data dir, so depth ordering restores it.
+            *_STAGED_PROMPTS.get(),
             claude_config,
             *_claude_link_targets(),
             codex,
@@ -2331,29 +3262,61 @@ def _linux_grants(workspace: Path) -> dict[str, list[Path]]:
         "read_write": read_write,
         "write_denied": [
             *_project_write_denies(project, _PROJECT_WRITE_DENIES),
+            *nested_denied,
             *(path for path in _codex_protected(codex) if path != codex_auth),
             *protected,
+            *existing_denied,
         ],
         "write_denied_dirs": [
             *_project_write_denies(project, _PROJECT_WRITE_DENY_DIRS),
+            *nested_denied_dirs,
             *(codex / name for name in _CODEX_PROTECTED_DIRS),
+            *(path for path in existing_denied if path.is_dir()),
         ],
-        # history.jsonl joins the ssh-agent socket and the stray .env files: a file
-        # a coarser grant exposes, named individually. ~/.claude is a read-only
-        # mount here rather than a global read allow, so hiding one file inside it
-        # needs a mount over that file, which is what masked does.
+        # Masked: a file a coarser grant exposes, named individually.
+        # Cross-backend credentials join the broker-held codex login:
+        # a claude (or shell, or probe) turn never reads codex's
+        # auth.json, and a non-claude turn never reads ~/.claude.json.
+        # Codex history is every prompt in every project; its sqlite
+        # state and log directory are the same cross-thread class, and
+        # are masked whenever the running turn's state lives in its
+        # per-thread home instead.
         "masked": [
             *_linux_masked(data_dir),
-            # Hidden rather than read-only when the broker holds the login. Not
-            # in write_denied too: two mounts on one path leave argv order
-            # deciding which wins.
-            *([codex_auth] if codex_auth is not None and codex_auth.exists() else []),
+            *(
+                [codex / "auth.json"]
+                if (codex_auth is not None or backend != "codex")
+                and (codex / "auth.json").exists()
+                else []
+            ),
             *(
                 path
                 for name in _CLAUDE_READ_DENIED
                 if (path := claude_config / name).exists()
             ),
+            *([codex / "history.jsonl"] if (codex / "history.jsonl").exists() else []),
+            *(_codex_sqlite_files(codex) if scoped or backend != "codex" else []),
+            *(
+                [codex / "log"]
+                if (scoped or backend != "codex") and (codex / "log").exists()
+                else []
+            ),
+            *(
+                path
+                for path in (home / ".claude.json", claude_config / ".claude.json")
+                if backend != "claude" and path.exists()
+            ),
+            # Other senders' memory, named individually: the narrowed
+            # grant above hides them only while MEMORY_DIR sits under
+            # the opaque data dir. A memory tree symlinked into a repo
+            # outside $HOME is readable through the `--ro-bind / /`
+            # base, so each other sender's directory is masked at its
+            # real path.
+            *_other_sender_memory(sender),
         ],
+        # Destination -> source binds (the ~/.claude.json copy). Not a
+        # path list like its siblings; _linux_wrap passes it through.
+        "bind_map": bind_map,
     }
 
     _protect_account_mounts(grants, workspace)
@@ -2448,8 +3411,8 @@ def _linux_masked(data_dir: Path) -> list[Path]:
 
 # Directories worth never descending into during the operator sweep. A grant is an
 # arbitrary tree rather than one cotf owns, so the walk has to be bounded or a spawn
-# pays for it: `.git` alone can hold tens of thousands of objects, and neither of
-# these ever holds a dotenv the operator meant to protect.
+# pays for it: `.git` alone can hold tens of thousands of objects. Their immediate
+# `.env*` files are still checked (see _dotenvs_under); only the descent is pruned.
 _SWEEP_PRUNED = frozenset({".git", "node_modules", ".venv", "__pycache__"})
 
 # Enough to name every real token file in a config tree, small enough that a grant
@@ -2511,6 +3474,20 @@ def _dotenvs_under(
                 dirnames[:] = []
                 continue
             visited.add(real)
+            # Pruned directories are not descended into, but their
+            # immediate `.env*` files are still named: pruning was a
+            # cost bound, and it doubled as a hiding place -- a token
+            # file dropped in `.git/` or `node_modules/` of a granted
+            # tree stayed readable while the sweep reported the tree
+            # covered. One directory listing per pruned dir, no descent.
+            for name in dirnames:
+                if name in _SWEEP_PRUNED:
+                    pruned = Path(parent) / name
+                    found += [
+                        Path(os.path.realpath(child))
+                        for child in _safe_children(pruned)
+                        if child.name.startswith(".env") and child.is_file()
+                    ]
             dirnames[:] = [name for name in dirnames if name not in _SWEEP_PRUNED]
             # The realpath, not the walked path. A mask is a bind mount over a
             # path, so covering `~/.claude/skills/x/.env` does nothing for the
@@ -2568,7 +3545,111 @@ def _codex_protected(codex: Path) -> list[Path]:
     return [codex / name for name in _CODEX_PROTECTED]
 
 
-def _linux_wrap(argv: list[str], workspace: Path) -> list[str]:
+def _jail_taint_paths() -> list[Path]:
+    """Taint roots the jail must make non-executable, fail-closed.
+
+    A corrupt registry in enforce mode refuses the spawn: building the
+    jail from a guessed-empty taint set would run fetched content with
+    the boundary claiming otherwise. Warn/off return no paths (see
+    taint.jail_taint_paths for why warn does not build the layer).
+    """
+    from claude_on_the_fly import taint
+
+    try:
+        return taint.jail_taint_paths()
+    except taint.TaintRegistryCorrupt as exc:
+        raise SandboxBoundaryError(
+            f"execution-risk taint: {exc}; refusing to start the jail "
+            "until the registry is repaired, or set security.taint to "
+            "warn/off deliberately in "
+            f"{settings.operator_settings()}."
+        ) from exc
+
+
+def _noexec_mounts(
+    grants: LinuxGrants, taint_paths: Iterable[Path]
+) -> dict[Path, bool]:
+    """Which taint roots get a noexec mount, and whether they stay writable.
+
+    The deepest grant containing the root decides, mirroring the mount
+    depth ordering in sandbox_linux: an opaque or masked root is not
+    visible inside the jail at all, so it needs no exec deny and must
+    not be bound back in; a read-write root stays writable (editing a
+    clone is the point, executing it is not); read-only and
+    write-denied roots stay read-only. A root under no grant is
+    readable through the `--ro-bind / /` base and stays read-only --
+    except under /tmp and /run, which the jail replaces with private
+    tmpfs mounts: binding a host path from there back in would
+    re-expose exactly what the private tmpfs hides.
+    """
+    # Rank breaks same-depth ties the way the mount table does: the
+    # deeper rule wins, and at equal depth masked > write-denied >
+    # read-write > read-only > opaque.
+    ranked = (
+        ("opaque", 0),
+        ("read_only", 1),
+        ("read_write", 2),
+        ("write_denied", 3),
+        ("masked", 4),
+    )
+    mounts: dict[Path, bool] = {}
+    for path in taint_paths:
+        if path == Path("/"):
+            logger.error(
+                "sandbox: taint root is / itself; not applying a noexec "
+                "mount to the whole filesystem. The broker taint gate "
+                "still refuses execution; clear or repair that registry "
+                "entry."
+            )
+            continue
+        if not path.exists():
+            # Nothing there to execute. If the agent creates content at
+            # this path later in the turn, the broker gate is the layer
+            # that sees it; a mount cannot be made over an absent path
+            # without materialising it on the host.
+            logger.info(
+                "sandbox: tainted path %s does not exist; no noexec mount", path
+            )
+            continue
+        best: tuple[int, int, str] | None = None
+        for kind, rank in ranked:
+            for root in grants.get(kind, []):
+                root = Path(root)
+                if path == root or path.is_relative_to(root):
+                    candidate = (len(root.parts), rank, kind)
+                    if best is None or candidate[:2] > best[:2]:
+                        best = candidate
+        if best is None:
+            if path.is_relative_to("/tmp") or path.is_relative_to("/run"):
+                logger.info(
+                    "sandbox: tainted path %s is under the jail's private "
+                    "tmpfs and not granted back; no noexec mount needed",
+                    path,
+                )
+                continue
+            mounts[path] = False
+            continue
+        kind = best[2]
+        if kind in ("opaque", "masked"):
+            logger.info(
+                "sandbox: tainted path %s is %s inside the jail; no "
+                "noexec mount needed",
+                path,
+                kind,
+            )
+            continue
+        mounts[path] = kind == "read_write"
+    return mounts
+
+
+def _linux_wrap(
+    argv: list[str],
+    workspace: Path,
+    taint_paths: Iterable[Path] = (),
+    *,
+    backend: str | None = None,
+    sender: str | None = None,
+) -> list[str]:
     """Wrap argv in a bubblewrap jail. Raises if bwrap is not installed."""
     from claude_on_the_fly.agent import DATA_DIR
 
@@ -2578,7 +3659,22 @@ def _linux_wrap(argv: list[str], workspace: Path) -> list[str]:
             "jail to run in. Install it (apt install bubblewrap) or set "
             f"sandbox.mode to env or off in {settings.operator_settings()}."
         )
-    grants = _linux_grants(workspace)
+    # Materialise the panes directory so `_linux_grants` can mask it by name:
+    # an opaque mount over an absent path fails the whole spawn, and a data
+    # dir redirected under TMPDIR or the workspace would otherwise leave the
+    # shared tmux socket reachable through those grants. `ensure_root` also
+    # sets the 0700 the socket directory needs.
+    from claude_on_the_fly import tmux
+
+    if not tmux.panes_root().is_dir():
+        tmux.ensure_root()
+    grants = _linux_grants(workspace, backend=backend, sender=sender)
+    if grants.get("bind_map"):
+        # Seed the per-turn ~/.claude.json copy the bind_map mounts;
+        # the prepared path is unique to this turn, so point every
+        # destination at the copy this wrap actually seeded.
+        prepared = _prepare_claude_json_copy(workspace)
+        grants["bind_map"] = {dest: prepared for dest in grants["bind_map"]}
     # The jail has to be able to read the thing it is jailing. $HOME is an opaque
     # tmpfs here, so a backend installed under it -- an npm global into
     # ~/.local/bin, a release binary dropped in ~/bin -- disappears, and the spawn
@@ -2616,6 +3712,30 @@ def _linux_wrap(argv: list[str], workspace: Path) -> list[str]:
     # codex home and vice versa, which costs one directory and keeps the wrap
     # independent of which backend is running.
     placeholders = sandbox_linux.prepare_placeholders(DATA_DIR / "jail")
+    # Pin every grant path's inode identity now that grant
+    # computation is done, and re-verify after jail_argv is built
+    # (below): a path swapped for a symlink in between would have
+    # its mount land on the link target -- a read-write grant
+    # repointed at ~/.ssh is the shape. Write-deny placeholders
+    # materialised by the next call are the one legitimate
+    # absent -> present transition.
+    bind_map = grants.get("bind_map") or {}
+    grant_snapshot = sandbox_linux.snapshot_grant_identities(
+        [
+            *grants["opaque"],
+            *grants["read_only"],
+            *grants["read_write"],
+            *grants["write_denied"],
+            *grants["masked"],
+            *bind_map,
+            *bind_map.values(),
+            *(
+                getattr(placeholders, field)
+                for field in ("empty", "json", "directory", "unreadable")
+                if hasattr(placeholders, field)
+            ),
+        ]
+    )
     sandbox_linux.ensure_write_deny_targets(
         grants["write_denied"], placeholders, grants["write_denied_dirs"]
     )
@@ -2644,6 +3764,21 @@ def _linux_wrap(argv: list[str], workspace: Path) -> list[str]:
             "spawn did not.",
             argv[0] if argv else "?",
         )
+    # Tainted roots that are visible under these grants get a noexec
+    # mount (sandbox_linux.jail_argv); the rest are already unreachable
+    # or absent, which _noexec_mounts logs rather than dropping silently.
+    noexec = _noexec_mounts(grants, taint_paths)
+    if noexec:
+        logger.info(
+            "sandbox: taint noexec mounts %s",
+            {
+                str(path): writable
+                for path, writable in sorted(
+                    noexec.items(), key=lambda item: str(item[0])
+                )
+            },
+        )
+    grant_snapshot.update(sandbox_linux.snapshot_grant_identities(noexec))
     jailed = sandbox_linux.jail_argv(
         argv,
         opaque=grants["opaque"],
@@ -2652,10 +3787,31 @@ def _linux_wrap(argv: list[str], workspace: Path) -> list[str]:
         write_denied=grants["write_denied"],
         write_denied_dirs=grants["write_denied_dirs"],
         masked=grants["masked"],
+        bind_map=grants["bind_map"],
         sockets=sockets,
         placeholders=placeholders,
         links=links,
+        noexec=noexec,
+        strict_namespaces=sandbox_linux.strict_namespaces_enabled(),
     )
+    # Write-deny materialisation may also create the deny's parent
+    # chain (`.git` for `.git/hooks`): absent -> present is
+    # legitimate for the denies and their ancestors, as a real
+    # file/directory only (verify rejects a symlink there).
+    may_appear = {
+        path
+        for deny in (*grants["write_denied"], *grants["write_denied_dirs"])
+        for path in (deny, *deny.parents)
+    }
+    changed = sandbox_linux.verify_grant_identities(
+        grant_snapshot, may_appear=may_appear
+    )
+    if changed:
+        raise SandboxBoundaryError(
+            "sandbox: grant path(s) changed identity while the jail "
+            f"was being built: {sorted(changed)}; refusing to spawn "
+            "on swapped grants. Retry the turn."
+        )
     logger.info(
         "sandbox: jailed %s under bubblewrap (project=%s, brokered ports=%s)",
         Path(argv[0]).name if argv else "?",
@@ -2665,7 +3821,100 @@ def _linux_wrap(argv: list[str], workspace: Path) -> list[str]:
     return jailed
 
 
-def wrap(argv: list[str], workspace: Path) -> list[str]:
+def _sbpl_path(path: Path | str) -> str:
+    """A path as an SBPL string literal, refusing control characters."""
+    text = str(path)
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in text):
+        raise SandboxBoundaryError(
+            f"sandbox: path {text!r} contains a control character and "
+            "cannot be expressed in a seatbelt profile; refusing to "
+            "start the jail without its deny"
+        )
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _macos_hardening_rules(
+    workspace: Path, backend: str | None, sender: str | None
+) -> str:
+    """Seatbelt rules appended after the imported jail profile.
+
+    The dynamic half of the round-1 hardening, mirroring `_linux_grants`:
+    memory narrowed to knowledge/ + this sender, existing entries in
+    shared runtime directories write-denied, the other backend's
+    credential denied, and codex history/sqlite/log denied whenever the
+    turn's state lives in its per-thread home. Appended after the
+    profile import, where last-match-wins puts them over both bases'
+    grants; the static half (file-link, .claude.json write, brokerd /
+    workspaces, project config regexes) lives in jail.sb and the bases.
+
+    NOT live-tested: no Mac in the development environment.
+    scripts/verify-macos.sh exercises the jail under sandbox-exec.
+    """
+    from claude_on_the_fly.agent import MEMORY_DIR
+
+    rules: list[str] = []
+    memory_root = Path(os.path.realpath(MEMORY_DIR))
+    rules.append(f"(deny file-read* file-write* (subpath {_sbpl_path(memory_root)}))")
+    for grant in _memory_grants(sender):
+        rules.append(f"(allow file-read* file-write* (subpath {_sbpl_path(grant)}))")
+    claude_config, _, _ = _claude_session_paths(workspace)
+    codex = _codex_operator_home()
+    _, codex_home = _codex_session_paths(workspace)
+    runtime_shared = [
+        *(claude_config / name for name in _CLAUDE_RUNTIME_WRITE_DIRS),
+        codex / "shell_snapshots",
+        codex / "plugins/cache",
+        codex_home / "skills",
+    ]
+    existing_denied, overflow = _protected_existing(runtime_shared)
+    for path in existing_denied:
+        kind = "subpath" if path.is_dir() else "literal"
+        rules.append(f"(deny file-write* ({kind} {_sbpl_path(path)}))")
+    for directory in overflow:
+        rules.append(f"(deny file-write* (subpath {_sbpl_path(directory)}))")
+    if backend != "codex":
+        auth = _sbpl_path(codex / "auth.json")
+        rules.append(
+            f'(deny file-read* file-write* (regex (string-append "^" (regex-quote {auth}))))'
+        )
+    if backend != "claude":
+        home = Path(os.path.realpath(Path.home()))
+        for path in (home / ".claude.json", claude_config / ".claude.json"):
+            rules.append(f"(deny file-read* file-write* (literal {_sbpl_path(path)}))")
+    rules.append(
+        f"(deny file-read* file-write* (literal {_sbpl_path(codex / 'history.jsonl')}))"
+    )
+    for staged in _STAGED_PROMPTS.get():
+        # The one staged prompt file, readable by the CLI at
+        # startup and writable by nobody in the jail.
+        rules.append(f"(allow file-read* (literal {_sbpl_path(staged)}))")
+    if scoped_sessions() or backend != "codex":
+        rules.append(
+            '(deny file-read* file-write* (regex (string-append "^" '
+            f"(regex-quote {_sbpl_path(codex)}) "
+            '"/[^/]*\\\\.sqlite(-wal|-shm|-journal)?$")))'
+        )
+        rules.append(
+            f"(deny file-read* file-write* (subpath {_sbpl_path(codex / 'log')}))"
+        )
+    # Existing repositories: nested ones get the same hooks/config deny and
+    # .git rename pin Linux applies as mounts. The scan runs at spawn, so
+    # `git init` still works in the workspace and the new repo is protected
+    # from the next wrap on.
+    nested_denied, _nested_dirs, nested_pins = _nested_project_denies(workspace)
+    for path in nested_denied:
+        kind = "subpath" if path.is_dir() else "literal"
+        rules.append(f"(deny file-write* ({kind} {_sbpl_path(path)}))")
+    root_git = workspace / ".git"
+    pins = list(nested_pins)
+    if root_git.is_dir() and not root_git.is_symlink():
+        pins.insert(0, root_git)
+    for pin in pins:
+        rules.append(f"(deny file-write-unlink (literal {_sbpl_path(pin)}))")
+    return "\n".join(rules)
+
+
+def wrap(argv: list[str], workspace: Path, *, sender: str | None = None) -> list[str]:
     """Wrap argv in the platform's jail when `sandbox.mode: jail`, else return it
     unchanged.
 
@@ -2690,11 +3939,20 @@ def wrap(argv: list[str], workspace: Path) -> list[str]:
     """
     if mode() != "jail":
         return argv
+    root_error = root_jail_error()
+    if root_error is not None:
+        raise SandboxBoundaryError(root_error)
+    backend = _spawn_backend(argv)
+    # Fail closed on a typo'd fs enum / dangerous TMPDIR before any spawn,
+    # on either platform (on Linux fs is inert, which is exactly how a typo
+    # would otherwise survive until the config reaches a Mac).
+    sandbox_macos.fs_mode()
+    validated_tmpdir()
     # Before either platform branch, and before `_linux_grants` in particular, which
     # decides whether to mask a session store by whether it exists: creating these
-    # afterwards left the shared codex tree unmasked and then created it, and since
-    # Linux binds ~/.codex read-write a jailed turn could write a rollout straight
-    # into it. Measured at rc 0 with the file landing on the host.
+    # afterwards left the shared codex tree unmasked and then created it, and a
+    # jailed turn could write a rollout straight into it. Measured at rc 0 with
+    # the file landing on the host.
     #
     # Both platforms, not only the one that needs mount sources. A jailed process
     # creating its own directory chain hits the same wall the probes kept finding: a
@@ -2702,9 +3960,12 @@ def wrap(argv: list[str], workspace: Path) -> list[str]:
     # which under an opaque $HOME fails at the home directory itself. Creating the
     # chain here means the CLI only ever writes files into a directory that is
     # already there.
-    _ensure_session_mount_sources(workspace)
+    _ensure_session_mount_sources(workspace, sender)
+    # Fail-closed on a corrupt taint registry in enforce mode, on either
+    # platform, before any spawn: see _jail_taint_paths.
+    taint_paths = _jail_taint_paths()
     if _platform().startswith("linux"):
-        return _linux_wrap(argv, workspace)
+        return _linux_wrap(argv, workspace, taint_paths, backend=backend, sender=sender)
     if not shutil.which("sandbox-exec"):
         # Used to warn and hand back the bare argv, which on a Mac missing
         # sandbox-exec meant "run this turn unjailed" and said so only in a log
@@ -2734,9 +3995,8 @@ def wrap(argv: list[str], workspace: Path) -> list[str]:
     # `sessions/`: the one subtree a rollout written before the boundary needs,
     # and exactly what the profile granted before the boundary existed.
     #
-    # Linux needs no equivalent. `_linux_grants` puts `_codex_protected` under
-    # `write_denied` whatever the setting says, so the shared tree keeps its
-    # instruction files read-only there either way.
+    # Linux makes the same choice in `_linux_grants` (codex_write_home),
+    # so the shared tree keeps its instruction files read-only there too.
     from claude_on_the_fly import accounts
 
     selected = accounts.current()
@@ -2777,14 +4037,44 @@ def wrap(argv: list[str], workspace: Path) -> list[str]:
         ),
     )
 
-    rules = _account_seatbelt_rules(workspace)
-    if rules:
+    # The panes deny is unconditional, so the profile is always imported with
+    # rules appended rather than loaded bare with `-f`. The account rules, when
+    # they exist, come after it; none of them re-allows anything under panes/.
+    # The taint process-exec denies come last: SBPL is last-match-wins, and
+    # nothing appended before them may re-allow executing tainted content.
+    try:
+        taint_rules = sandbox_macos.taint_exec_deny_rules(taint_paths)
+    except ValueError as exc:
+        raise SandboxBoundaryError(
+            f"execution-risk taint: {exc}; refusing to start the jail "
+            "without the process-exec deny."
+        ) from exc
+    rules = "\n".join(
+        part
+        for part in (
+            _panes_deny_rules(),
+            _macos_hardening_rules(workspace, backend, sender),
+            _account_seatbelt_rules(workspace),
+            taint_rules,
+        )
+        if part
+    )
+    if rules and "-f" in wrapped:
         profile_index = wrapped.index("-f")
         profile = wrapped[profile_index + 1]
         wrapped[profile_index : profile_index + 2] = [
             "-p",
             f"(import {json.dumps(profile, ensure_ascii=False)})\n{rules}",
         ]
+    elif rules:
+        # `sandbox_macos.jail_argv` always emits `-f <profile>`; an argv
+        # without it is not a seatbelt invocation at all (a test double
+        # capturing the builder's parameters), so there is no profile to
+        # append the deny to. Said out loud rather than dropped in silence.
+        logger.warning(
+            "sandbox: seatbelt argv carries no -f profile; appended deny "
+            "rules were not applied"
+        )
     return wrapped
 
 
@@ -3118,6 +4408,11 @@ async def preflight() -> None:
     """
     if mode() != "jail":
         return
+    root_error = root_jail_error()
+    if root_error is not None:
+        raise SandboxBoundaryError(root_error)
+    for warning in doctor_warnings():
+        logger.warning("sandbox: %s", warning)
     _log_inert_settings()
     # First: on Linux this is a layout problem the mount namespace refuses, and it
     # answers without spawning anything, so the turn fails before the jail probes

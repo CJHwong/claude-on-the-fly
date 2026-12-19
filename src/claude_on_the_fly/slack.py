@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import logging
 import math
 import random
@@ -13,10 +14,11 @@ import re
 import time
 from collections import OrderedDict, deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urljoin, urlparse
 from uuid import uuid4
 
 import aiohttp
@@ -40,6 +42,7 @@ from claude_on_the_fly.agent import (
     inbox_path,
     persona_for,
     read_attachment,
+    release_inbox_placeholder,
     sender_marker,
     workspace_path,
     write_attachment,
@@ -49,13 +52,16 @@ from claude_on_the_fly.event_dedupe import ProcessedEvents
 from claude_on_the_fly.heartbeat import live_pid
 from claude_on_the_fly.jobs.core import Job, JobQueue, QueueRow
 from claude_on_the_fly.jobs.registry import make_queue
+from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
 from claude_on_the_fly.protocol import Frontend, IncomingMessageHandler, LegacyWorkspace
 from claude_on_the_fly.slack_failed_events import FailedSlackEvents
 from claude_on_the_fly.slack_mrkdwn import (
+    MAX_REPLY_MESSAGES,
     SLACK_MESSAGE_CHAR_LIMIT,
     SLACK_TEXT_FIELD_BYTES,
     fit_text_field,
     to_mrkdwn,
+    truncate_reply,
 )
 from claude_on_the_fly.slack_mrkdwn import split_blocks as _split_blocks
 from claude_on_the_fly.slack_watermarks import (
@@ -100,6 +106,14 @@ REPLY_LIMIT_NOTICE_MAX_HOLD = 30.0
 # Channel kinds where a message only reaches the bot if it tags it. The one
 # source of truth for the mention gate and for the reminder below.
 TAG_REQUIRED_CHANNEL_TYPES = frozenset({"channel", "group"})
+# Every channel kind a Slack message event can carry. Anything else -- a
+# missing field, a kind Slack adds later, a value some replay path invented --
+# is not a DM by default: the mention gate and the bot-DM check both key off
+# this field, so an unrecognised value used to fall between them and reach the
+# agent with neither check applied. Unknown kinds are resolved against Slack
+# (catch-up history carries no channel_type of its own) and dropped if they
+# still cannot be named.
+KNOWN_CHANNEL_TYPES = frozenset({"channel", "group", "im", "mpim"})
 # How long an untagged channel message sits unanswered before the bot says why.
 # 0, the default, turns the notice off entirely -- nothing is scheduled and no
 # per-thread state is recorded, so an install that does not want the bot speaking
@@ -471,6 +485,36 @@ GATED_EMOJI = "lock"
 
 _DOWNLOAD_CHUNK = 64 * 1024
 
+# Per-sender turn quota for the button/slash/picker entry points, which can
+# mint a fresh thread (and therefore a fresh per-thread reply budget) on
+# every press. Conservative for a human, a hard stop for a script: twenty
+# dispatched turns in ten minutes, then those entry points refuse until the
+# window slides. Typed messages are charged to the same ledger (see
+# `_charge_turn`) but not gated by it -- the per-thread soft limit already
+# bounds them, and a person mid-conversation should not lose the keyboard
+# because a button quota tripped.
+PER_SENDER_TURN_LIMIT = 20
+PER_SENDER_TURN_WINDOW_SECONDS = 600.0
+# How long a gated/untagged backlog may sit before its replay button stops
+# honouring it. A backlog is other people's words held for a later press;
+# executing them a day later, in a thread whose context has moved on, is a
+# stale instruction, not a resume. Matches the catch-up watermark window.
+BACKLOG_MAX_AGE_SECONDS = 24 * 3600.0
+# Suggestion menus remembered server-side (channel, ts, block_id) -> labels.
+# The cap mirrors the spent-menu cap: a menu nobody taps is evicted, and an
+# evicted scoped menu then fails closed on tap rather than trusting the
+# label in the payload.
+SUGGESTION_LABEL_CAP = 500
+# Trigger ids (slash/shortcut/picker-open) already honoured. Slack trigger
+# ids are single-use and short-lived; remembering them briefly turns a
+# redelivered interaction into a no-op instead of a second modal or turn.
+TRIGGER_DEDUPE_CAP = 500
+TRIGGER_DEDUPE_TTL_SECONDS = 300.0
+# Redirect hops a file download may take. Slack serves private files from
+# its own hosts and may hand off to a signed CDN URL; a chain longer than
+# this is not a file download any more.
+DOWNLOAD_MAX_REDIRECTS = 5
+
 # `thread_broadcast` is a thread reply sent with "Also send to channel": the same
 # message with the parent attached as `root`, which nothing here reads. It was
 # missing until 2026-09-30, when a colleague's reply sent that way was dropped at
@@ -507,6 +551,31 @@ class _BotPolicy:
     process_if: tuple[_BotRule, ...]
     drop_before_ai: tuple[_BotRule, ...]
     audit_dropped_events: bool
+    # Control prefixes ($job/$stop/$model/$compact/$continue) are a human
+    # privilege: a trusted bot's message that happens to start with one is
+    # an ordinary turn unless the operator explicitly grants commands to
+    # this bot here. Default off, and only an explicit `true` turns it on.
+    allow_commands: bool = False
+
+
+# What a present-but-unparseable policy parses to. Fail-closed: the operator
+# wrote a restriction and got its spelling wrong, so the bot's messages drop
+# until the spelling is fixed. The old reading -- ignore the policy, keep the
+# trusted-bot bypass -- turned a typo in a narrowing rule into the widest
+# possible grant, silently. `invalid` is not an operator mode; it only ever
+# comes from this constant, and the decision function names it in the audit
+# line so a drop caused by a typo reads differently from a deliberate `drop`.
+_INVALID_BOT_POLICY = _BotPolicy(
+    mode="invalid",
+    mentions_agent=False,
+    process_if=(),
+    drop_before_ai=(),
+    audit_dropped_events=True,
+)
+_BOT_POLICY_KEYS = frozenset(
+    {"mode", "process_if", "drop_before_ai", "audit_dropped_events", "allow_commands"}
+)
+_BOT_RULE_KEYS = frozenset({"name", "match"})
 
 
 def _bot_rules(
@@ -529,7 +598,9 @@ def _bot_rules(
         return False, ()
     if not isinstance(value, list):
         logger.error(
-            "slack: ignoring bot policy for %s: %s must be a list", bot_id, field
+            "slack: invalid bot policy for %s, dropping its messages: %s must be a list",
+            bot_id,
+            field,
         )
         return None
 
@@ -541,7 +612,7 @@ def _bot_rules(
                 mentions_agent = True
                 continue
             logger.error(
-                "slack: ignoring bot policy for %s: %s entry %r must be a "
+                "slack: invalid bot policy for %s, dropping its messages: %s entry %r must be a "
                 "{name, match} mapping%s",
                 bot_id,
                 field,
@@ -551,7 +622,7 @@ def _bot_rules(
             return None
         if not isinstance(item, Mapping):
             logger.error(
-                "slack: ignoring bot policy for %s: %s entry must be a mapping, got %s",
+                "slack: invalid bot policy for %s, dropping its messages: %s entry must be a mapping, got %s",
                 bot_id,
                 field,
                 type(item).__name__,
@@ -563,11 +634,21 @@ def _bot_rules(
         # match an overload, and a plain assignment cannot fix it because Mapping
         # is invariant in its key type. The check above is the runtime guarantee.
         entry = cast("Mapping[str, Any]", item)
+        unknown = set(entry) - _BOT_RULE_KEYS
+        if unknown:
+            logger.error(
+                "slack: invalid bot policy for %s, dropping its messages: "
+                "%s entry has unknown keys %s (expected name and match)",
+                bot_id,
+                field,
+                sorted(str(key) for key in unknown),
+            )
+            return None
         name = str(entry.get("name", "")).strip()
         expression = entry.get("match")
         if not name or not isinstance(expression, str) or not expression.strip():
             logger.error(
-                "slack: ignoring bot policy for %s: %s entry needs a non-empty "
+                "slack: invalid bot policy for %s, dropping its messages: %s entry needs a non-empty "
                 "`name` and `match`",
                 bot_id,
                 field,
@@ -577,7 +658,7 @@ def _bot_rules(
             pattern = re.compile(expression, re.IGNORECASE)
         except re.error as exc:
             logger.error(
-                "slack: ignoring bot policy for %s: %s entry %r has an invalid "
+                "slack: invalid bot policy for %s, dropping its messages: %s entry %r has an invalid "
                 "regular expression: %s",
                 bot_id,
                 field,
@@ -593,30 +674,45 @@ def _bot_rules(
 def _parse_bot_policy(bot_id: str, raw: object) -> _BotPolicy | None:
     """Parse a single ``slack.bot_policies.<B...>`` block.
 
-    None means no usable policy, so the existing trusted-bot behaviour remains in
-    force. That fallback is deliberately fail-visible rather than fail-drop: a
-    malformed optimization must not discard work.
+    None means the bot has no policy at all (``raw`` absent), so the existing
+    trusted-bot behaviour remains in force. A policy that is present but does
+    not parse returns `_INVALID_BOT_POLICY`, which drops the bot's messages:
+    the operator asked for a restriction, and a spelling mistake in it must
+    not widen back into the unrestricted bypass. Every rejection logs ERROR
+    with the reason, so the drop is never silent either.
     """
     if raw is None:
         return None
     if not isinstance(raw, Mapping):
         logger.error(
-            "slack: ignoring bot policy for %s: expected a mapping, got %s",
+            "slack: invalid bot policy for %s, dropping its messages: expected a mapping, got %s",
             bot_id,
             type(raw).__name__,
         )
-        return None
+        return _INVALID_BOT_POLICY
     # See `_bot_rules` for why this is a cast.
     policy = cast("Mapping[str, Any]", raw)
+    unknown = set(policy) - _BOT_POLICY_KEYS
+    if unknown:
+        # A misspelled key (`proces_if:`) used to be silently dropped, leaving
+        # mode=all behind -- the restriction vanished and the bypass stayed.
+        logger.error(
+            "slack: invalid bot policy for %s, dropping its messages: "
+            "unknown keys %s (expected one of %s)",
+            bot_id,
+            sorted(str(key) for key in unknown),
+            sorted(_BOT_POLICY_KEYS),
+        )
+        return _INVALID_BOT_POLICY
     mode = str(policy.get("mode", "all")).strip()
     if mode not in _BOT_POLICY_MODES:
         logger.error(
-            "slack: ignoring bot policy for %s: unknown mode %r (expected one of %s)",
+            "slack: invalid bot policy for %s, dropping its messages: unknown mode %r (expected one of %s)",
             bot_id,
             mode,
             sorted(_BOT_POLICY_MODES),
         )
-        return None
+        return _INVALID_BOT_POLICY
 
     processed = _bot_rules(
         policy.get("process_if"), field="process_if", bot_id=bot_id, allow_mention=True
@@ -628,7 +724,7 @@ def _parse_bot_policy(bot_id: str, raw: object) -> _BotPolicy | None:
         allow_mention=False,
     )
     if processed is None or dropped is None:
-        return None
+        return _INVALID_BOT_POLICY
     mentions_agent, process_if = processed
     _, drop_before_ai = dropped
 
@@ -639,11 +735,20 @@ def _parse_bot_policy(bot_id: str, raw: object) -> _BotPolicy | None:
     audit = policy.get("audit_dropped_events", True)
     if not isinstance(audit, bool):
         logger.error(
-            "slack: ignoring bot policy for %s: audit_dropped_events must be true or false",
+            "slack: invalid bot policy for %s, dropping its messages: audit_dropped_events must be true or false",
             bot_id,
         )
-        return None
-    return _BotPolicy(mode, mentions_agent, process_if, drop_before_ai, audit)
+        return _INVALID_BOT_POLICY
+    allow_commands = policy.get("allow_commands", False)
+    if not isinstance(allow_commands, bool):
+        logger.error(
+            "slack: invalid bot policy for %s, dropping its messages: allow_commands must be true or false",
+            bot_id,
+        )
+        return _INVALID_BOT_POLICY
+    return _BotPolicy(
+        mode, mentions_agent, process_if, drop_before_ai, audit, allow_commands
+    )
 
 
 def _bot_policy_decision(
@@ -660,6 +765,11 @@ def _bot_policy_decision(
         return True, "mode_all"
     if policy.mode == "drop":
         return False, "mode_drop"
+    if policy.mode != "selective":
+        # `_INVALID_BOT_POLICY`, or a mode nothing validated. Either way the
+        # restriction the operator meant to write is not in force, so the
+        # message does not run.
+        return False, "invalid_policy"
 
     if policy.mentions_agent and f"<@{user_id}>" in text:
         return True, "explicit_mention"
@@ -763,8 +873,12 @@ def _render_job_list(rows: list[QueueRow], channel: str, job_command: str) -> st
             prompt = (row.prompt or "").strip().replace("\n", " ") or "(no prompt)"
             if len(prompt) > JOB_LIST_PROMPT_CHARS:
                 prompt = prompt[: JOB_LIST_PROMPT_CHARS - 1] + "…"
+            # The prompt is somebody else's text rendered as mrkdwn: escape
+            # it so a queued `<@U...>` or `<!channel>` in a prompt cannot
+            # ping people from a listing they never asked to be in.
             lines.append(
-                f"• `{state}` · {_fmt_job_age(row.enqueued_at, now)} · {prompt}"
+                f"• `{state}` · {_fmt_job_age(row.enqueued_at, now)} · "
+                f"{_escape_markup(prompt)}"
             )
         if len(here) > len(shown):
             lines.append(f"_…and {len(here) - len(shown)} more._")
@@ -821,8 +935,20 @@ def _reply_messages(body: str, response: Response) -> list[tuple[str, list[dict]
     The stats/tools footer and the suggestion buttons ride the last message only.
     Repeated per message they read as noise, and the buttons would sit above the
     rest of the reply.
+
+    The whole reply is capped at `MAX_REPLY_MESSAGES` messages (D09): the
+    body is truncated (with a visible notice) before splitting, so a
+    runaway agent output cannot become hundreds of posts, and the splitter
+    never runs on an unbounded string.
     """
-    chunks = _split_blocks(body, limit=SLACK_MESSAGE_CHAR_LIMIT)
+    capped = truncate_reply(body, MAX_REPLY_MESSAGES * SLACK_MESSAGE_CHAR_LIMIT)
+    chunks = _split_blocks(capped, limit=SLACK_MESSAGE_CHAR_LIMIT)
+    while len(chunks) > MAX_REPLY_MESSAGES:
+        # Block-boundary cuts can make many short chunks from a body that
+        # is under the character cap; halve until the message cap holds,
+        # keeping the truncation notice on the tail that survives.
+        capped = truncate_reply(body, max(1, len(capped) // 2))
+        chunks = _split_blocks(capped, limit=SLACK_MESSAGE_CHAR_LIMIT)
     last = len(chunks) - 1
     messages: list[tuple[str, list[dict]]] = []
     for index, chunk in enumerate(chunks):
@@ -1048,6 +1174,25 @@ def _progress_fits(text: str) -> bool:
     )
 
 
+def _masked_text(text: str) -> str:
+    """Reply/card text with controls stripped and secrets masked.
+
+    Strip first so an escape/zero-width split cannot hide a token
+    from the masker. Applied at the send boundary: the agent's reply
+    is foreign text, and a credential it quotes must not be
+    published into the thread for the thread's retention.
+    """
+    return mask_secrets(strip_controls(text))[0]
+
+
+def _masked_response(response: Response) -> Response:
+    body = _masked_text(response.body)
+    suggestions = [_masked_text(label) for label in response.suggestions]
+    if body == response.body and suggestions == response.suggestions:
+        return response
+    return replace(response, body=body, suggestions=suggestions)
+
+
 def _approval_headline(request: ApprovalRequest) -> str:
     """The card's first line.
 
@@ -1058,18 +1203,28 @@ def _approval_headline(request: ApprovalRequest) -> str:
     no origin and keeps the subject up here.
     """
     if request.origin:
-        return f"*Permission request*  ({_literal(request.origin)})"
-    return f"*Permission request*\n`{_literal(request.subject)}`"
+        return f"*Permission request*  ({_literal(_masked_text(request.origin))})"
+    return f"*Permission request*\n`{_literal(_masked_text(request.subject))}`"
 
 
 def _decided_text(request: ApprovalRequest) -> str:
     """What a retired card should say was decided.
 
-    The scope when there is one, because that is the only text on the request that
-    carries arguments. The subject otherwise -- an egress subject (`pypi.org:443`) is
-    already the whole thing that was decided.
+    A digest subject (every tool/pty grant) retires to kind + digest
+    prefix only: the scope carries the command arguments, and leaving
+    them in the thread after the decision is a standing copy of
+    whatever the command carried, credentials included, long after
+    the operator needed it to decide. The full scope is in the grant
+    log. A readable subject with no digest (an egress host, a legacy
+    program scope) keeps its masked scope/subject, which is the
+    whole decision and carries no argument payload beyond it.
     """
-    return request.scope or request.subject
+    match = re.search(r"(?:#|:)([0-9a-f]{32,64})$", request.subject)
+    if match:
+        kind = re.split(r"[:#]", request.subject, maxsplit=1)[0]
+        kind = _masked_text(kind)[:32] or "request"
+        return f"{kind} sha256:{match.group(1)[:12]}"
+    return _masked_text(request.scope or request.subject)
 
 
 def _approval_footer(request: ApprovalRequest) -> str:
@@ -1122,6 +1277,149 @@ def _skill_option_groups(skills: list[tuple[str, str]]) -> list[dict]:
 
 def _string_or(value: object, default: str) -> str:
     return value if isinstance(value, str) else default
+
+
+def _escape_markup(text: object) -> str:
+    """Escape text for an XML-ish prompt block or a mrkdwn surface.
+
+    `&` first, then the angle brackets: the result cannot close the tag it
+    sits inside, cannot open a forged one, and on a mrkdwn surface cannot
+    become a `<@U...>` / `<!channel>` mention or a `<url|label>` link.
+    """
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _dedupe_key(channel: str, ts: str) -> str:
+    """The processed-event ledger key: one message, in one channel.
+
+    A bare `ts` is only unique inside its channel -- two channels can carry
+    the same timestamp, and keying on it alone let a message in one channel
+    suppress (or, read the other way, pre-claim) a different message with
+    the same ts in another. Channel ids contain no colon, so the join is
+    unambiguous.
+    """
+    return f"{channel}:{ts}"
+
+
+def _is_slack_host(host: str) -> bool:
+    """Whether `host` is a Slack-operated host a bearer token may go to."""
+    host = host.lower()
+    return (
+        host == "slack.com"
+        or host.endswith(".slack.com")
+        or host == "slack-files.com"
+        or host.endswith(".slack-files.com")
+    )
+
+
+def _valid_https_url(url: object) -> str | None:
+    """`url` if it is a plain https URL with no credentials, else None.
+
+    Userinfo and non-default ports are refused outright: both are ways to
+    make a URL read as one host while connecting to another, and no Slack
+    URL this frontend follows carries either.
+    """
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password or port not in (None, 443):
+        return None
+    return url
+
+
+def _is_response_url(url: object) -> bool:
+    """Whether `url` is a Slack interaction `response_url`.
+
+    The payload supplies this URL and the frontend POSTs to it, so an
+    unchecked value is a server-side request forgery primitive aimed at
+    whatever the payload names. Slack issues these on exactly one host.
+    """
+    if _valid_https_url(url) is None:
+        return False
+    return urlparse(cast(str, url)).hostname == "hooks.slack.com"
+
+
+def _is_slack_download_url(url: object) -> bool:
+    """Whether `url` may receive the Slack bearer token as a file download."""
+    if _valid_https_url(url) is None:
+        return False
+    return _is_slack_host(urlparse(cast(str, url)).hostname or "")
+
+
+def _is_public_https_url(url: object) -> bool:
+    """Whether a redirect target is a public https URL.
+
+    A signed CDN hand-off may leave Slack's hosts (without the bearer
+    token -- see `_download_file`), but it may not land on loopback, a
+    private/link-local/reserved address literal, or `localhost`: those are
+    the SSRF targets a forged redirect would aim at. Hostnames are not
+    resolved here, so DNS rebinding to a private address remains possible;
+    the initial URL is pinned to Slack hosts, which bounds who can choose
+    the redirect at all.
+    """
+    if _valid_https_url(url) is None:
+        return False
+    host = (urlparse(cast(str, url)).hostname or "").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True  # a hostname, not an address literal
+    return address.is_global
+
+
+def _payload_team_ids(payload: Mapping[str, Any]) -> set[str]:
+    """Every team id a Slack payload asserts, across its shapes.
+
+    Events carry `team_id`/`team`/`user_team` at the top (when they carry
+    any), interactions carry `team.id` and `user.team_id`, slash commands
+    carry `team_id`, and an envelope's `authorizations` each name a team.
+    All of them are claims about which workspace sent this; the team
+    binding check compares every one it finds.
+    """
+    teams: set[str] = set()
+    for key in ("team_id", "team", "user_team"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            teams.add(value)
+        elif isinstance(value, Mapping):
+            nested = value.get("id")
+            if isinstance(nested, str) and nested:
+                teams.add(nested)
+    user = payload.get("user")
+    if isinstance(user, Mapping):
+        for key in ("team_id", "team"):
+            value = user.get(key)
+            if isinstance(value, str) and value:
+                teams.add(value)
+    authorizations = payload.get("authorizations")
+    if isinstance(authorizations, list):
+        for entry in authorizations:
+            if isinstance(entry, Mapping):
+                value = entry.get("team_id")
+                if isinstance(value, str) and value:
+                    teams.add(value)
+    return teams
+
+
+def _app_id_from_app_token(app_token: str) -> str:
+    """The app id embedded in an `xapp-1-A...-...` app-level token, or "".
+
+    Slack's app-token format carries the app id as its third segment. A
+    token that does not parse that way yields "" -- no claim, no check --
+    rather than a guessed id.
+    """
+    parts = app_token.split("-")
+    if len(parts) >= 4 and parts[0] == "xapp" and parts[2].startswith("A"):
+        return parts[2]
+    return ""
 
 
 def _session_key(channel: str, thread_ts: str | None) -> int:
@@ -1318,23 +1616,35 @@ def _extract_forwards(event: dict) -> list[dict]:
 
 
 def _render_forward(fwd: dict) -> str:
-    """Render a forwarded-message dict as a labeled XML block for the prompt."""
+    """Render a forwarded-message dict as a labeled XML block for the prompt.
+
+    Every interpolated value is escaped, the body included: a forwarded
+    message is a third party's text relayed by whoever shared it, and an
+    unescaped `</body></forwarded_message>` in it would close this block
+    early and continue as if it were the sender's own words. The caller
+    additionally fences the whole block as untrusted. `author_id` rides
+    along beside the display name because the name is chosen by its owner
+    and the id is not -- attribution the agent can reason about needs the
+    stable half.
+    """
     lines: list[str] = ["<forwarded_message>"]
     src_bits: list[str] = []
     if fwd.get("channel_name"):
-        src_bits.append(f"#{fwd['channel_name']}")
+        src_bits.append(f"#{_escape_markup(fwd['channel_name'])}")
     if fwd.get("author_name"):
-        src_bits.append(f"@{fwd['author_name']}")
+        src_bits.append(f"@{_escape_markup(fwd['author_name'])}")
     if fwd.get("ts"):
-        src_bits.append(fwd["ts"])
+        src_bits.append(_escape_markup(fwd["ts"]))
     if src_bits:
         lines.append(f"  <source>{' · '.join(src_bits)}</source>")
+    if fwd.get("author_id"):
+        lines.append(f"  <author_id>{_escape_markup(fwd['author_id'])}</author_id>")
     if fwd.get("channel_id"):
-        lines.append(f"  <channel_id>{fwd['channel_id']}</channel_id>")
+        lines.append(f"  <channel_id>{_escape_markup(fwd['channel_id'])}</channel_id>")
     if fwd.get("ts"):
-        lines.append(f"  <thread_ts>{fwd['ts']}</thread_ts>")
+        lines.append(f"  <thread_ts>{_escape_markup(fwd['ts'])}</thread_ts>")
     lines.append("  <body>")
-    lines.append(fwd.get("text", ""))
+    lines.append(_escape_markup(fwd.get("text", "")))
     lines.append("  </body>")
     lines.append("</forwarded_message>")
     return "\n".join(lines)
@@ -1368,9 +1678,22 @@ class SlackFrontend(Frontend):
         allowed_bot_ids: set[str] | None = None,
         silent_sender_ids: set[str] | None = None,
         bot_policies: Mapping[str, object] | None = None,
+        approver_ids: set[str] | None = None,
         job_command: str | None = None,
         job_queue: JobQueue | None = None,
+        team_id: str = "",
+        bot_id: str = "",
     ) -> None:
+        # The workspace this install belongs to, from preflight's auth.test.
+        # Empty means unbound (a directly constructed frontend): payloads are
+        # then not team-checked, because there is nothing to check against.
+        # Production construction binds it, and from then on a payload that
+        # asserts a different team -- or, for interactions, no team at all --
+        # is dropped. `bot_id` is this app's own B... id under a bot token,
+        # so its own posts can be recognised as its own.
+        self._team_id = team_id
+        self._own_bot_id = bot_id
+        self._identity_mismatch = False
         self._app_token = app_token
         self._user_id = user_id
         # Producer side of the background-jobs bridge. Trigger and queue resolve
@@ -1402,6 +1725,7 @@ class SlackFrontend(Frontend):
         self._pinned_allowed_bot_ids = allowed_bot_ids
         self._pinned_silent_sender_ids = silent_sender_ids
         self._pinned_bot_policies = bot_policies
+        self._pinned_approver_ids = approver_ids
         # bot_id -> (canonical config, parsed policy). Compiling an
         # operator's patterns on every event from a chatty bot is waste, and
         # re-validating one is worse: a typo used to log an error once per
@@ -1543,6 +1867,27 @@ class SlackFrontend(Frontend):
         # button's `value` stays opaque and a subject never has to be encoded
         # into a client-supplied field.
         self._pending_approvals: dict[str, asyncio.Future[bool]] = {}
+        # nonce -> (channel, message ts, team_id) the approval card was
+        # posted to. A click is compared against it: the nonce says which
+        # request, this says the click came from the card that asked.
+        self._pending_approval_context: dict[str, tuple[str, str, str]] = {}
+        # (channel, ts, block_id) -> suggestion labels as rendered. The tap
+        # resolves its label from here, never from the payload's copy, so a
+        # menu somebody else posted with our action ids cannot put words in
+        # an allowed sender's mouth.
+        self._suggestion_labels: OrderedDict[tuple[str, str, str], list[str]] = (
+            OrderedDict()
+        )
+        # sender_id -> monotonic dispatch times inside the quota window.
+        self._sender_turn_times: dict[str, deque[float]] = {}
+        # trigger_id -> monotonic time honoured, for interaction dedupe.
+        self._seen_triggers: OrderedDict[str, float] = OrderedDict()
+        # (channel, user_id, thread_ts) -> skill names the open picker
+        # offered that person, so a submit can only pick from its own menu.
+        self._picker_offers: dict[tuple[str, str, str], set[str]] = {}
+        # (channel, ts) -> monotonic time a gated/untagged event was held,
+        # for the backlog replay age cap.
+        self._backlog_held_at: dict[tuple[str, str], float] = {}
         self._status_started: dict[int, float] = {}  # session -> turn start (mono)
         self._status_verbs: dict[int, list[str]] = {}  # session -> shuffled verbs
 
@@ -1564,6 +1909,108 @@ class SlackFrontend(Frontend):
         five that matter, and a log nobody can skim is the same as no log.
         """
         logger.log(logging.INFO if loud else logging.DEBUG, "skipped: " + reason, *args)
+
+    def _team_ok(self, payload: Mapping[str, Any], *, require: bool = False) -> bool:
+        """Whether a payload belongs to the bound workspace.
+
+        Unbound installs (no team_id from preflight) check nothing. Bound:
+        every team id the payload asserts must be ours, and with `require`
+        (interactions, slash commands, views -- shapes Slack always stamps
+        with a team) asserting none is itself a mismatch. Plain message
+        events do not reliably carry a team, so they are checked only on
+        what they assert.
+        """
+        if self._identity_mismatch:
+            return False
+        if not self._team_id:
+            return True
+        teams = _payload_team_ids(payload)
+        if not teams:
+            if require:
+                logger.warning(
+                    "slack: dropping payload with no team_id (bound team %s)",
+                    self._team_id,
+                )
+                return False
+            return True
+        if teams != {self._team_id}:
+            logger.warning(
+                "slack: dropping payload for team(s) %s (bound team %s)",
+                sorted(teams),
+                self._team_id,
+            )
+            return False
+        return True
+
+    def _is_processed(self, channel: str, ts: str) -> bool:
+        """Whether (channel, ts) is in the dedupe ledger.
+
+        A bare-ts entry is a pre-binding ledger row (or an own-post recorded
+        without its channel); it still counts, so an upgrade does not
+        re-run the tail of the old ledger. New rows are always composite.
+        """
+        return _dedupe_key(channel, ts) in self._processed_ts or (
+            bool(ts) and ts in self._processed_ts
+        )
+
+    def _mark_processed(self, channel: str, ts: str) -> None:
+        if ts:
+            self._processed_ts.add(_dedupe_key(channel, ts))
+
+    def _sender_quota_ok(self, sender_id: str) -> bool:
+        """Whether `sender_id` is inside the per-sender turn quota."""
+        if not sender_id:
+            return False
+        now = time.monotonic()
+        times = self._sender_turn_times.get(sender_id)
+        if not times:
+            return True
+        while times and now - times[0] >= PER_SENDER_TURN_WINDOW_SECONDS:
+            times.popleft()
+        return len(times) < PER_SENDER_TURN_LIMIT
+
+    def _admit_button_turn(self, session_id: int | None, sender_id: str) -> str | None:
+        """The shared gate for suggestion/slash/picker dispatch.
+
+        None admits; a string is the refusal reason. The per-thread reply
+        soft limit applies where the entry point targets an existing thread
+        (a suggestion tap, a picker opened from a message); the per-sender
+        quota applies everywhere, because slash/picker turns mint a fresh
+        thread whose own budget starts at zero every time.
+        """
+        if not sender_id or not self._is_allowed(sender_id):
+            return "not authorized"
+        if (
+            session_id is not None
+            and self._reply_counts.get(session_id, 0) >= reply_soft_limit()
+        ):
+            return "thread reply limit reached"
+        if not self._sender_quota_ok(sender_id):
+            return "per-sender turn quota reached"
+        return None
+
+    def _claim_trigger(self, trigger_id: str) -> bool:
+        """Claim an interaction trigger id; False for a redelivery.
+
+        An empty id cannot be deduped and is let through (the caller
+        separately refuses to open a picker without one).
+        """
+        if not trigger_id:
+            return True
+        now = time.monotonic()
+        seen = self._seen_triggers
+        while seen:
+            oldest_id, oldest_at = next(iter(seen.items()))
+            if now - oldest_at < TRIGGER_DEDUPE_TTL_SECONDS:
+                break
+            seen.pop(oldest_id)
+        if trigger_id in seen:
+            logger.info("slack: dropping redelivered trigger %s", trigger_id)
+            return False
+        seen[trigger_id] = now
+        while len(seen) > TRIGGER_DEDUPE_CAP:
+            seen.popitem(last=False)
+        return True
 
     def _senders(self, key: str, pinned: set[str] | None) -> set[str]:
         """One sender set: the pinned override, else the current config.
@@ -1745,7 +2192,7 @@ class SlackFrontend(Frontend):
         returns replies. That includes a thread's root: the reply COTF posts
         under it starts a thread, and the sender's next reply lands there.
         """
-        if channel_type:
+        if channel_type in KNOWN_CHANNEL_TYPES:
             self._channel_types[channel] = channel_type
         if _event_time(event_ts) is None:
             return
@@ -1780,43 +2227,74 @@ class SlackFrontend(Frontend):
                 )
             else:
                 _advance(self._active_channels, entry.channel, entry.ts)
-            if entry.channel_type:
+            if entry.channel_type in KNOWN_CHANNEL_TYPES:
                 self._channel_types[entry.channel] = entry.channel_type
             restored += 1
         return restored
 
-    def _remember_sent_timestamp(self, event_ts: object) -> None:
-        """Keep one COTF-authored Slack event out of live and restart catch-up."""
+    def _remember_sent_timestamp(self, event_ts: object, channel: str = "") -> None:
+        """Keep one COTF-authored Slack event out of live and restart catch-up.
+
+        The durable ledger row is the composite (channel, ts) key when the
+        channel is known; a bare ts is the legacy shape `_is_processed`
+        still honours.
+        """
         if not isinstance(event_ts, str) or not event_ts:
             return
         self._our_sent_timestamps.append(event_ts)
-        self._processed_ts.add(event_ts)
+        if channel:
+            self._mark_processed(channel, event_ts)
+        else:
+            self._processed_ts.add(event_ts)
 
     @property
     def _silent_sender_ids(self) -> set[str]:
         return self._senders("SLACK_SILENT_SENDER_IDS", self._pinned_silent_sender_ids)
 
     def _bot_policy(self, bot_id: str) -> _BotPolicy | None:
-        """Return the bot's optional policy, re-reading operator config live."""
+        """Return the bot's optional policy, re-reading operator config live.
+
+        None only when the bot has no policy entry. A malformed table, or an
+        entry present but empty, is a restriction the operator tried to write
+        and got wrong, so it parses to the drop-everything invalid policy
+        rather than back into the unrestricted trusted-bot bypass.
+        """
         policies: object
         if self._pinned_bot_policies is not None:
             policies = self._pinned_bot_policies
         else:
             policies = settings.operator("slack").get("bot_policies", {})
         if not isinstance(policies, Mapping):
+            canonical = repr(policies)
+            cached = self._bot_policy_cache.get(bot_id)
+            if cached is not None and cached[0] == canonical:
+                return cached[1]
             logger.error(
-                "slack: ignoring bot_policies: expected a mapping, got %s",
+                "slack: invalid bot_policies, dropping bot messages: "
+                "expected a mapping, got %s",
                 type(policies).__name__,
             )
-            return None
+            self._bot_policy_cache[bot_id] = (canonical, _INVALID_BOT_POLICY)
+            return _INVALID_BOT_POLICY
+        present = bot_id in policies
         raw = policies.get(bot_id)
         # repr, not a hash: the block is a handful of keys, and an equal repr
         # means an equal parse. A miss costs one re-parse, never a wrong answer.
-        canonical = repr(raw)
+        # Presence rides along: absent and present-but-null both read as None,
+        # and only the first of those means "no policy".
+        canonical = repr((present, raw))
         cached = self._bot_policy_cache.get(bot_id)
         if cached is not None and cached[0] == canonical:
             return cached[1]
-        policy = _parse_bot_policy(bot_id, raw)
+        if present and raw is None:
+            logger.error(
+                "slack: invalid bot policy for %s, dropping its messages: "
+                "the entry is empty (expected a mapping)",
+                bot_id,
+            )
+            policy: _BotPolicy | None = _INVALID_BOT_POLICY
+        else:
+            policy = _parse_bot_policy(bot_id, raw)
         self._bot_policy_cache[bot_id] = (canonical, policy)
         return policy
 
@@ -1927,6 +2405,7 @@ class SlackFrontend(Frontend):
             "app_token": _redact_token(self._app_token),
             "token_kind": "bot" if self._is_bot_token else "user",
             "user_id": self._user_id,
+            "team_id": self._team_id or "<unbound>",
             "allowed_users": allowed or "<none>",
             "blocked_senders": ",".join(sorted(self._blocked_senders)) or "<none>",
             "allowed_bots": ",".join(sorted(self._allowed_bot_ids)) or "<none>",
@@ -2144,8 +2623,10 @@ class SlackFrontend(Frontend):
                 await self._handle_slash_command(ack, command, body, respond)
 
         @app.view("cof_picker")
-        async def handle_picker_submit(ack, view):
-            await self._handle_picker_submit(ack, view)
+        async def handle_picker_submit(ack, body, view=None):
+            if view is None:  # (ack, view) call shape: no body to verify
+                body, view = None, body
+            await self._handle_picker_submit(ack, view, body)
 
         @app.shortcut("cof_run_skill")
         async def handle_run_skill_shortcut(ack, shortcut):
@@ -2188,7 +2669,7 @@ class SlackFrontend(Frontend):
         was never granted, which a fallback channel would quietly allow.
 
         Landing in a shared channel is not a privilege leak: _on_approval_action
-        re-checks the clicker against the allowed senders, so bystanders can read
+        re-checks the clicker against the approvers, so bystanders can read
         the prompt but cannot answer it.
         """
         if chat_id is None:
@@ -2210,17 +2691,38 @@ class SlackFrontend(Frontend):
         """
         target = self._approval_target(chat_id)
         if target is None or not self._is_bot_token:
+            # Labelled `install`, not `bot_token`: the log filter masks any value
+            # labelled `token`, and a masked bool hides why the ask was refused.
             logger.warning(
-                "slack: approval denied (target=%s, bot_token=%s)",
+                "slack: approval denied (target=%s, install=%s)",
                 target,
-                self._is_bot_token,
+                "bot-token" if self._is_bot_token else "user-token",
+            )
+            return False
+        if not self._approver_ids():
+            # A card nobody may answer would only hang until the caller's
+            # timeout. Deny now; `_approver_ids` has already logged why the
+            # set is empty when that is a configuration problem (a `*`
+            # allowlist with no slack.approvers, or a malformed list).
+            logger.warning(
+                "slack: approval denied (no approvers configured) subject=%s",
+                request.subject,
             )
             return False
         channel, thread_ts = target
         nonce = uuid4().hex[:12]
         future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         self._pending_approvals[nonce] = future
+        # Recorded before the post so a click that lands the moment the card
+        # appears already has a context to be compared against; the message
+        # ts is filled in once Slack names it.
+        self._pending_approval_context[nonce] = (channel, "", self._team_id)
         posted = await self._post_approval(channel, thread_ts, request, nonce)
+        self._pending_approval_context[nonce] = (
+            channel,
+            str(posted.get("ts", "")),
+            self._team_id,
+        )
         granted = False
         try:
             granted = await future
@@ -2231,6 +2733,7 @@ class SlackFrontend(Frontend):
             # to skip it, leaving a spent card with live-looking buttons in the
             # thread forever.
             self._pending_approvals.pop(nonce, None)
+            self._pending_approval_context.pop(nonce, None)
             try:
                 await self._retire_approval(channel, posted["ts"], request, granted)
             except Exception:
@@ -2255,6 +2758,7 @@ class SlackFrontend(Frontend):
             # Nothing will ever answer a card that was not posted, so the entry
             # would sit in _pending_approvals for the life of the daemon.
             self._pending_approvals.pop(nonce, None)
+            self._pending_approval_context.pop(nonce, None)
             raise
 
     async def _post_approval_message(
@@ -2273,7 +2777,7 @@ class SlackFrontend(Frontend):
             # on mobile, which is where these get answered.
             unfurl_links=False,
             unfurl_media=False,
-            text=f"Permission request: {request.subject}",
+            text=f"Permission request: {_masked_text(request.subject)}",
             blocks=[
                 {
                     "type": "section",
@@ -2286,7 +2790,10 @@ class SlackFrontend(Frontend):
                     # would let the agent style the operator's own prompt, hiding
                     # the real subject behind formatting or a fake verdict line.
                     "type": "section",
-                    "text": {"type": "plain_text", "text": _fit_block(request.detail)},
+                    "text": {
+                        "type": "plain_text",
+                        "text": _fit_block(_masked_text(request.detail)),
+                    },
                 },
                 {
                     "type": "context",
@@ -2358,11 +2865,18 @@ class SlackFrontend(Frontend):
         actions = body.get("actions") or []
         if not actions:
             return
+        if not self._team_ok(body, require=True):
+            return
         sender_id = (body.get("user") or {}).get("id", "")
-        # Only an allowed sender may widen policy. Anyone else who can see the
-        # message in the channel must not be able to grant the agent a host.
-        if not self._is_allowed(sender_id):
-            logger.warning("slack: ignoring approval click from %s", sender_id)
+        # Only an approver may widen policy. Trigger rights are not approval
+        # rights: under a `*` allowlist every bystander who can see the
+        # message may ask the agent for work, and none of them may grant it
+        # a host unless slack.approvers names them.
+        if not self._is_approver(sender_id):
+            logger.warning(
+                "slack: ignoring approval click from %s (not an approver)",
+                sender_id,
+            )
             return
         action = actions[0]
         nonce = action.get("value", "")
@@ -2370,6 +2884,35 @@ class SlackFrontend(Frontend):
         if future is None or future.done():
             logger.info("slack: approval click for unknown or settled nonce %s", nonce)
             return
+        # The click must come from the card that asked: same channel, same
+        # message, same team as recorded when the card was posted. A field
+        # the payload carries must match; the nonce plus the approver check
+        # remain the primary gate for a payload that carries none of them.
+        context = self._pending_approval_context.get(nonce)
+        if context is not None:
+            want_channel, want_ts, want_team = context
+            got_channel = (body.get("channel") or {}).get("id", "")
+            got_ts = (body.get("message") or {}).get("ts", "")
+            if (got_channel and got_channel != want_channel) or (
+                want_ts and got_ts and got_ts != want_ts
+            ):
+                logger.warning(
+                    "slack: ignoring approval click from %s/%s for a card "
+                    "posted to %s/%s",
+                    got_channel,
+                    got_ts,
+                    want_channel,
+                    want_ts,
+                )
+                return
+            if want_team and _payload_team_ids(body) not in (set(), {want_team}):
+                logger.warning(
+                    "slack: ignoring approval click for team(s) %s, card "
+                    "was posted for %s",
+                    sorted(_payload_team_ids(body)),
+                    want_team,
+                )
+                return
         future.set_result(action.get("action_id") == "cotf-grant")
 
     async def _on_suggestion_action(self, body: dict) -> None:
@@ -2382,16 +2925,11 @@ class SlackFrontend(Frontend):
         actions = body.get("actions") or []
         if not actions:
             return
+        if not self._team_ok(body, require=True):
+            return
         sender_id = (body.get("user") or {}).get("id", "")
         if not self._is_allowed(sender_id):
             logger.warning("slack: ignoring suggestion click from %s", sender_id)
-            return
-        # The label comes straight from the clicked button's payload: it is
-        # the label we rendered, so no per-message state and no index
-        # round-trip is needed.
-        label = (actions[0].get("text") or {}).get("text", "")
-        if not label:
-            logger.info("slack: suggestion click without a label, dropping")
             return
         if self._on_message is None:
             logger.warning("slack: suggestion click with no message handler wired")
@@ -2410,6 +2948,82 @@ class SlackFrontend(Frontend):
         block_id = action.get("block_id", "")
         action_ts = action.get("action_ts", "")
         response_url = body.get("response_url", "")
+        # The label is resolved server-side. A menu this process rendered
+        # was stored under (channel, ts, block_id) when it was posted, and
+        # the tap's index picks from that list -- the payload's copy of the
+        # label is never trusted, so a menu somebody else posted carrying
+        # our action ids cannot put arbitrary words in an allowed sender's
+        # mouth. A scoped menu (`cotf-menu-...`) with no store entry -- a
+        # restart, an eviction -- fails closed for the same reason. Only an
+        # unscoped legacy menu whose author is us (or unrecorded, in old
+        # payloads) falls back to the payload label.
+        payload_label = (action.get("text") or {}).get("text", "")
+        stored = self._suggestion_labels.get((channel, ts, block_id))
+        if stored is None and block_id:
+            stored = self._suggestion_labels.get((channel, ts, ""))
+        label = ""
+        if stored is not None:
+            index = self._suggestion_index(str(action.get("action_id", "")))
+            if 0 <= index < len(stored):
+                label = stored[index]
+                if payload_label and payload_label != label:
+                    logger.warning(
+                        "slack: suggestion payload label %r does not match "
+                        "the stored label %r; using the stored one",
+                        payload_label,
+                        label,
+                    )
+            else:
+                logger.info(
+                    "slack: suggestion click index %s outside the stored "
+                    "menu, dropping",
+                    index,
+                )
+                return
+        elif block_id.startswith("cotf-menu-"):
+            logger.info(
+                "slack: suggestion click on an unknown scoped menu %s, dropping",
+                block_id,
+            )
+            return
+        else:
+            author = message.get("user", "")
+            author_bot = message.get("bot_id", "")
+            author_app = message.get("app_id", "")
+            ours = (
+                (author and author == self._user_id)
+                or (author_bot and author_bot == self._own_bot_id)
+                or (author_app and author_app == self._app_id)
+            )
+            if (author or author_bot or author_app) and not ours:
+                logger.warning(
+                    "slack: ignoring suggestion click on a menu authored "
+                    "by %s/%s, not this app",
+                    author,
+                    author_bot,
+                )
+                return
+            label = payload_label
+        if not label:
+            logger.info("slack: suggestion click without a label, dropping")
+            return
+        # A tap is a turn: it pays the thread's reply soft limit and the
+        # per-sender quota, through the same gate slash/picker use. Refused
+        # before the menu is spent, so the presser can resume the thread
+        # and tap again.
+        refusal = self._admit_button_turn(chat_id, sender_id)
+        if refusal is not None:
+            logger.info(
+                "slack: suggestion click from %s refused: %s", sender_id, refusal
+            )
+            await self._respond_ephemeral(
+                response_url,
+                "This thread is at its reply limit. "
+                f"Reply `{CONTINUE_COMMAND}` to keep going."
+                if refusal == "thread reply limit reached"
+                else "Too many turns in a short window; try again shortly.",
+            )
+            return
 
         def drop(reason: str) -> None:
             logger.warning(
@@ -2504,7 +3118,7 @@ class SlackFrontend(Frontend):
         # pressed the button. A tap is a turn like any other, so it pays the
         # thread's budget the same way, and is charged at the same point: a tap
         # queued behind a running turn must be counted before the next gate check.
-        self._charge_turn(chat_id)
+        self._charge_turn(chat_id, sender_id)
         await self._on_message(chat_id, f"{sender_marker(sender_id, display)} {label}")
         if not recorded:
             await self._respond_ephemeral(
@@ -2519,6 +3133,51 @@ class SlackFrontend(Frontend):
             display=display,
         ):
             drop("retire-failed")
+
+    def _routing_channel_ok(self, body: dict, channel: str) -> bool:
+        """Whether a button's routing channel is the channel it was pressed in.
+
+        The routing rides in the button `value`, which is payload-supplied:
+        without this, a card pressed in one channel could resume (and
+        replay the backlog of) a thread in another. A payload that names no
+        channel cannot be checked and is refused -- Slack always stamps the
+        channel on a block_actions payload.
+        """
+        pressed_in = (body.get("channel") or {}).get("id", "")
+        if pressed_in != channel:
+            logger.warning(
+                "slack: ignoring button routing to %s pressed in %s",
+                channel,
+                pressed_in or "<none>",
+            )
+            return False
+        return True
+
+    def _fresh_backlog(self, events: list[dict]) -> list[dict]:
+        """Backlog events young enough to replay, oldest first.
+
+        Age is measured from when the event was held, not its Slack ts: the
+        hold is what this process can vouch for, and a message held past
+        `BACKLOG_MAX_AGE_SECONDS` is a stale instruction by the time a
+        press arrives. Events with no hold record (held before this
+        process, or seeded directly) are kept -- the backlog itself is
+        in-memory, so an unrecorded entry was not held across a restart.
+        """
+        now = time.monotonic()
+        fresh: list[dict] = []
+        for event in events:
+            key = (str(event.get("channel", "")), str(event.get("ts", "")))
+            held_at = self._backlog_held_at.pop(key, None)
+            if held_at is not None and now - held_at > BACKLOG_MAX_AGE_SECONDS:
+                logger.info(
+                    "slack: dropping stale backlog message %s/%s held for %.0fs",
+                    key[0],
+                    key[1],
+                    now - held_at,
+                )
+                continue
+            fresh.append(event)
+        return fresh
 
     async def _on_continue_action(self, body: dict) -> None:
         """Resume a gated thread from the gate notice's Continue button, and run
@@ -2536,6 +3195,8 @@ class SlackFrontend(Frontend):
         actions = body.get("actions") or []
         if not actions:
             return
+        if not self._team_ok(body, require=True):
+            return
         sender_id = (body.get("user") or {}).get("id", "")
         if not self._is_allowed(sender_id):
             logger.warning("slack: ignoring continue click from %s", sender_id)
@@ -2545,6 +3206,8 @@ class SlackFrontend(Frontend):
             logger.info("slack: continue click with unusable routing, dropping")
             return
         channel, thread_ts = routing
+        if not self._routing_channel_ok(body, channel):
+            return
         session_id = _session_key(channel, thread_ts)
         self._reply_counts[session_id] = 0
         gated = self._cancel_gate_notice(session_id)
@@ -2574,6 +3237,8 @@ class SlackFrontend(Frontend):
         actions = body.get("actions") or []
         if not actions:
             return
+        if not self._team_ok(body, require=True):
+            return
         sender_id = (body.get("user") or {}).get("id", "")
         if not self._is_allowed(sender_id):
             logger.warning("slack: ignoring replay click from %s", sender_id)
@@ -2583,8 +3248,12 @@ class SlackFrontend(Frontend):
             logger.info("slack: replay click with unusable routing, dropping")
             return
         channel, thread_ts = routing
+        if not self._routing_channel_ok(body, channel):
+            return
         session_id = _session_key(channel, thread_ts)
-        events = self._untagged_msgs.pop((session_id, sender_id), [])
+        events = self._fresh_backlog(
+            self._untagged_msgs.pop((session_id, sender_id), [])
+        )
         mention = f"<@{self._user_id}>"
         for event in events:
             # The reply budget is reset for every message, not once before the
@@ -2609,7 +3278,7 @@ class SlackFrontend(Frontend):
                 "replay: ran untagged message %s from %s (dispatched=%s)",
                 ts,
                 channel,
-                ts in self._processed_ts,
+                self._is_processed(channel, ts),
             )
         if not events:
             logger.info(
@@ -2625,9 +3294,13 @@ class SlackFrontend(Frontend):
 
         Oldest first, so the backlog reaches the agent in the order it was typed.
 
-        Every replay carries the `$continue` prefix, not only the first. The
-        prefix is what resets the budget, and a backlog longer than the limit
-        would otherwise re-gate its own tail on the way through.
+        Every human replay carries the `$continue` prefix, not only the
+        first. The prefix is what resets the budget, and a backlog longer
+        than the limit would otherwise re-gate its own tail on the way
+        through. A bot event replays verbatim instead -- control prefixes
+        are a human privilege, and prefixing one would either be ignored
+        as ordinary text in the prompt or, worse, honoured -- with the
+        budget reset directly here, the way `_on_replay_action` does it.
 
         The stored events are replayed, so the text, the files, the forwards and
         the channel type are the ones the live path saw. The replay goes back
@@ -2637,10 +3310,14 @@ class SlackFrontend(Frontend):
         A copy, because `_ingest_event` is handed a dict the caller still holds
         and mutating the stored one would corrupt a later replay.
         """
-        for event in events:
+        for event in self._fresh_backlog(events):
             ts = str(event.get("ts") or "")
             replay = dict(event)
-            replay["text"] = f"{CONTINUE_COMMAND} {event.get('text') or ''}".strip()
+            if event.get("bot_id") or event.get("bot_profile"):
+                thread_ts = event.get("thread_ts") or ts
+                self._reply_counts[_session_key(channel, thread_ts)] = 0
+            else:
+                replay["text"] = f"{CONTINUE_COMMAND} {event.get('text') or ''}".strip()
             await self._ingest_event(replay, original_event=event, replayed=True)
             # `_ingest_event` returns nothing whether it ran the message or
             # dropped it, and every drop logs at debug. The ts is marked
@@ -2650,7 +3327,7 @@ class SlackFrontend(Frontend):
                 "continue: replayed gated message %s from %s (dispatched=%s)",
                 ts,
                 channel,
-                ts in self._processed_ts,
+                self._is_processed(channel, ts),
             )
 
     async def _delete_ephemeral(self, response_url: str) -> None:
@@ -2666,10 +3343,20 @@ class SlackFrontend(Frontend):
         if not response_url:
             logger.warning("delete_ephemeral: no response_url on the payload")
             return
+        if not _is_response_url(response_url):
+            # The URL is payload-supplied; POSTing to an arbitrary one is
+            # SSRF. Slack issues response_urls on hooks.slack.com only.
+            logger.warning(
+                "delete_ephemeral: refusing non-Slack response_url %r",
+                response_url,
+            )
+            return
         try:
             async with (
                 aiohttp.ClientSession() as session,
-                session.post(response_url, json={"delete_original": True}) as resp,
+                session.post(
+                    response_url, json={"delete_original": True}, allow_redirects=False
+                ) as resp,
             ):
                 if resp.status >= 400:
                     logger.warning(
@@ -2690,6 +3377,12 @@ class SlackFrontend(Frontend):
         if not response_url:
             logger.warning("respond_ephemeral: no response_url on the payload")
             return
+        if not _is_response_url(response_url):
+            logger.warning(
+                "respond_ephemeral: refusing non-Slack response_url %r",
+                response_url,
+            )
+            return
         payload = {
             "response_type": "ephemeral",
             "replace_original": False,
@@ -2698,7 +3391,7 @@ class SlackFrontend(Frontend):
         try:
             async with (
                 aiohttp.ClientSession() as session,
-                session.post(response_url, json=payload) as resp,
+                session.post(response_url, json=payload, allow_redirects=False) as resp,
             ):
                 if resp.status >= 400:
                     logger.warning(
@@ -2781,6 +3474,34 @@ class SlackFrontend(Frontend):
             return False
         return True
 
+    @staticmethod
+    def _suggestion_index(action_id: str) -> int:
+        """Index out of a `cotf-sugg:<i>` action id; -1 when unparseable."""
+        try:
+            return int(action_id.split(":", 1)[1])
+        except (IndexError, ValueError):
+            return -1
+
+    def _remember_suggestion_labels(
+        self, channel: str, ts: str, blocks: list[dict]
+    ) -> None:
+        """Store a rendered menu's labels under (channel, ts, block_id)."""
+        for block in blocks:
+            if block.get("type") != "actions":
+                continue
+            labels = [
+                str((element.get("text") or {}).get("text", ""))
+                for element in block.get("elements") or []
+                if isinstance(element, dict)
+            ]
+            if not labels:
+                continue
+            key = (channel, ts, str(block.get("block_id", "")))
+            self._suggestion_labels[key] = labels
+            self._suggestion_labels.move_to_end(key)
+            while len(self._suggestion_labels) > SUGGESTION_LABEL_CAP:
+                self._suggestion_labels.popitem(last=False)
+
     def _session_id_for(self, body: dict) -> int:
         """The chat whose thread a button lives in.
 
@@ -2800,10 +3521,119 @@ class SlackFrontend(Frontend):
 
         Mirrors the message-path check in _ingest_event so every entry point
         (messages, slash command, shortcut, picker) enforces the same policy.
+        This is the *trigger* gate. Approving a permission request is a
+        different privilege and has its own gate, `_is_approver`: an allowlist
+        of `*` means anyone may ask the agent for work, and it must not also
+        mean anyone may widen what the agent is allowed to do.
+
+        This is the *human* gate. An empty id is nobody, and a `B...` id is
+        a bot: neither is admitted here, whatever the allowlist says -- in
+        particular `*` admits any human, never a bot and never an absent
+        sender. Bots enter only through the trusted-bot path in
+        `_process_event`, keyed on `allowed_bot_ids` plus bot policy.
         """
+        if not sender_id or sender_id.startswith("B"):
+            return False
         if sender_id in self._blocked_senders:
             return False
         return self._allow_all_senders or sender_id in self._allowed_user_ids
+
+    def _approver_ids(self) -> set[str]:
+        """Who may answer a permission prompt, read live from operator config.
+
+        `slack.approvers` in config.yaml is the explicit list, and its env
+        spelling `SLACK_APPROVERS` (comma-separated) wins over the file, as
+        every migrated setting's environment form does. When both are
+        absent, the explicitly named allowed senders approve -- the behaviour
+        installs with a named allowlist already have. The one case with no
+        safe default is a `*` allowlist: "anyone may trigger" names nobody,
+        so approvers must be written out, and until they are, nobody can
+        approve. That is a deliberate break for `*` installs, logged as a
+        warning on every approval attempt rather than silently granting the
+        whole workspace the approve button.
+
+        A present-but-malformed list (not a list, a blank or non-string entry,
+        a `*`, a `B...` bot id) approves nobody, for the same reason a
+        malformed bot policy drops: a spelling mistake in a restriction must
+        not widen it. A bot id in the list is malformed, not merely inert --
+        approving is a human act, and a `B...` entry is an operator who
+        believes a bot can answer the card. An explicitly empty list is a
+        deliberate "nobody approves" and is honoured without complaint.
+        """
+        import os
+
+        _approvers_env = os.environ.get("SLACK_APPROVERS")
+        if self._pinned_approver_ids is not None:
+            raw: object = sorted(self._pinned_approver_ids)
+        elif _approvers_env is not None:
+            # The env spelling, read from the process environment directly:
+            # settings.lookup would also flatten the file value, and a
+            # malformed file value (a bare string, not a list) must keep
+            # approving nobody rather than flattening into a valid list.
+            # An explicitly empty variable is a deliberate "nobody", like
+            # an empty list in the file.
+            env_raw = _approvers_env or ""
+            raw = (
+                [entry.strip() for entry in env_raw.split(",")]
+                if env_raw.strip()
+                else []
+            )
+        else:
+            section = settings.operator("slack")
+            if "approvers" not in section:
+                if self._allow_all_senders:
+                    logger.warning(
+                        "slack: allowed senders contain '*', so nobody may "
+                        "approve permission requests until slack.approvers "
+                        "names who can"
+                    )
+                    return set()
+                approvers = {
+                    sid
+                    for sid in self._allowed_user_ids - {"*"}
+                    if sid and not sid.startswith("B")
+                }
+                if self._is_bot_token:
+                    # The own-id union in `_allowed_user_ids` is the bot
+                    # itself under a bot token, and the bot cannot click its
+                    # own card; counting it would post prompts nobody may
+                    # answer instead of denying up front. Under a user token
+                    # the own id is the operator, who stays an approver.
+                    approvers.discard(self._user_id)
+                return approvers
+            raw = section.get("approvers")
+        if not isinstance(raw, list) or any(
+            not isinstance(entry, str)
+            or not entry.strip()
+            or entry.strip() == "*"
+            or entry.strip().startswith("B")
+            for entry in raw
+        ):
+            logger.error(
+                "slack: invalid slack.approvers %r (expected a list of user "
+                "ids, no '*', no bot ids); nobody may approve permission "
+                "requests",
+                raw,
+            )
+            return set()
+        return {entry.strip() for entry in raw}
+
+    def _is_approver(self, sender_id: str) -> bool:
+        """The approval gate, separate from the trigger gate `_is_allowed`.
+
+        An approver need not be an allowed sender -- naming someone in
+        `slack.approvers` grants exactly the approve button and nothing else
+        -- and an allowed sender is not automatically an approver once the
+        list is written out. The blocklist still wins over both. A bot id
+        never approves, even if one is written into the list.
+        """
+        if (
+            not sender_id
+            or sender_id.startswith("B")
+            or sender_id in self._blocked_senders
+        ):
+            return False
+        return sender_id in self._approver_ids()
 
     async def _handle_slash_command(self, ack, command, body, respond) -> None:
         text = (command.get("text") or "").strip()
@@ -2812,6 +3642,14 @@ class SlackFrontend(Frontend):
         logger.info(
             "slack: slash command text=%s channel=%s", logs.redact(text), channel
         )
+        # The command payload and the envelope body both assert a team;
+        # either disagreeing with the bound workspace drops the command.
+        if not self._team_ok(command, require=True) or not self._team_ok(
+            body or {}, require=True
+        ):
+            await ack()
+            await respond("Not authorized.")
+            return
         if not self._is_allowed(user_id):
             logger.info("slack: slash command from %s denied (not allowed)", user_id)
             await ack()
@@ -2823,18 +3661,38 @@ class SlackFrontend(Frontend):
         # commands can't run.
         if not text:
             await ack()
-            await self._open_skill_picker(body.get("trigger_id", ""), channel, user_id)
+            await self._open_skill_picker(
+                (body or {}).get("trigger_id", "") or command.get("trigger_id", ""),
+                channel,
+                user_id,
+            )
+            return
+        # A slash turn mints a fresh thread, so the per-thread soft limit
+        # cannot bound it; the per-sender quota is its gate (shared with
+        # suggestion taps and picker submits).
+        refusal = self._admit_button_turn(None, user_id)
+        if refusal is not None:
+            logger.info("slack: slash command from %s refused: %s", user_id, refusal)
+            await ack()
+            await respond("Too many turns in a short window; try again shortly.")
+            return
+        if not self._claim_trigger(
+            (body or {}).get("trigger_id", "") or command.get("trigger_id", "")
+        ):
+            await ack()
             return
         await ack()
         prompt = f"/{text}"
         thread_ts = await self._anchor_run(channel, None, f"Running `{prompt}`…")
         session_id = await self._enter_command_session(channel, user_id, thread_ts)
         if self._on_message:
-            self._charge_turn(session_id)
+            self._charge_turn(session_id, user_id)
             await self._on_message(session_id, prompt)
 
     async def _handle_run_skill_shortcut(self, ack, shortcut) -> None:
         await ack()
+        if not self._team_ok(shortcut, require=True):
+            return
         channel = (shortcut.get("channel") or {}).get("id", "")
         user_id = (shortcut.get("user") or {}).get("id", "")
         if not self._is_allowed(user_id):
@@ -2858,11 +3716,21 @@ class SlackFrontend(Frontend):
     ) -> None:
         if not trigger_id:
             return
+        # Trigger ids are single-use: a redelivery must not open a second
+        # modal (or, via the shortcut, re-target a thread).
+        if not self._claim_trigger(trigger_id):
+            return
         try:
             skills = await cached_skills(get_backend())
         except Exception:
             logger.exception("skill picker: failed to load skills")
             skills = []
+        # Remember exactly what this picker offered this person, so the
+        # submit can be checked against its own menu rather than trusting
+        # the selected value in the payload.
+        self._picker_offers[(channel, user_id, thread_ts or "")] = {
+            name for name, _desc in skills
+        }
         groups = _skill_option_groups(skills)
         # static_select shows the full grouped list on open (no typing). When
         # there are no skills, drop the select so the modal still renders.
@@ -2907,8 +3775,17 @@ class SlackFrontend(Frontend):
         except SlackApiError as exc:
             logger.error("views_open failed: %s", exc)
 
-    async def _handle_picker_submit(self, ack, view) -> None:
+    async def _handle_picker_submit(self, ack, view, body=None) -> None:
         await ack()
+        # The view's private_metadata names who the picker was opened for;
+        # the submission body names who actually submitted. They must be
+        # the same person -- metadata is routing, not identity.
+        if body is not None:
+            if not self._team_ok(body, require=True):
+                return
+            submitter = (body.get("user") or {}).get("id", "")
+        else:
+            submitter = ""
         values = view.get("state", {}).get("values", {})
         selected = (
             values.get("skill", {}).get("cof_skill", {}).get("selected_option") or {}
@@ -2919,8 +3796,47 @@ class SlackFrontend(Frontend):
         user_id, _, thread_ts = rest.partition(":")
         if not skill or not channel:
             return
+        if body is not None and submitter != user_id:
+            logger.warning(
+                "slack: picker submit by %s for a picker opened for %s, dropping",
+                submitter,
+                user_id,
+            )
+            return
         if not self._is_allowed(user_id):
             logger.info("slack: picker submit from %s denied (not allowed)", user_id)
+            return
+        # Skill whitelist: the value must be one this picker offered, when
+        # the offer is on record, and must look like a skill name either
+        # way -- it becomes the head of a `/skill args` prompt, so spaces,
+        # slashes, or newlines in it would be prompt injection, not a pick.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_:\-\.]*", str(skill)):
+            logger.warning("slack: picker submit with malformed skill %r", skill)
+            return
+        offered = self._picker_offers.pop((channel, user_id, thread_ts), None)
+        if offered is not None and skill not in offered:
+            logger.warning(
+                "slack: picker submit skill %r was not offered to %s, dropping",
+                skill,
+                user_id,
+            )
+            return
+        # Same gate as suggestion/slash: the target thread's soft limit
+        # when the picker was opened from a message, the per-sender quota
+        # always.
+        session_id = _session_key(channel, thread_ts or None) if thread_ts else None
+        refusal = self._admit_button_turn(session_id, user_id)
+        if refusal is not None:
+            logger.info("slack: picker submit from %s refused: %s", user_id, refusal)
+            await self._post_ephemeral_notice(
+                channel,
+                thread_ts or None,
+                user_id,
+                "Too many turns in a short window; try again shortly."
+                if refusal != "thread reply limit reached"
+                else "This thread is at its reply limit. "
+                f"Reply `{CONTINUE_COMMAND}` to keep going.",
+            )
             return
         prompt = f"/{skill} {args}".strip()
         thread_ts = await self._anchor_run(
@@ -2928,7 +3844,7 @@ class SlackFrontend(Frontend):
         )
         session_id = await self._enter_command_session(channel, user_id, thread_ts)
         if self._on_message:
-            self._charge_turn(session_id)
+            self._charge_turn(session_id, user_id)
             await self._on_message(session_id, prompt)
 
     async def _enter_command_session(
@@ -3029,6 +3945,20 @@ class SlackFrontend(Frontend):
             return
         app_id = (message.get("connection_info") or {}).get("app_id")
         if isinstance(app_id, str) and app_id:
+            # The socket must belong to the app the app-level token was
+            # issued to. A mismatch means the tokens are crossed between
+            # installs; fail closed (every payload drops via `_team_ok`)
+            # rather than serving another app's events under this
+            # install's allowlists.
+            token_app_id = _app_id_from_app_token(self._app_token)
+            if token_app_id and token_app_id != app_id:
+                logger.error(
+                    "slack: socket hello app_id %s does not match the "
+                    "app token's app %s; refusing all payloads",
+                    app_id,
+                    token_app_id,
+                )
+                self._identity_mismatch = True
             self._app_id = app_id
         self._hello_task = asyncio.create_task(self._on_hello(message, None))
         self._hello_task.add_done_callback(_log_catchup_failure)
@@ -3087,7 +4017,7 @@ class SlackFrontend(Frontend):
         """
         channel = event.get("channel", "")
         ts = event.get("ts", "")
-        if ts in self._processed_ts:
+        if self._is_processed(channel, ts):
             logger.info(
                 "slack %s/%s: handler failed, not kept for retry: already marked processed",
                 channel,
@@ -3102,48 +4032,84 @@ class SlackFrontend(Frontend):
         self, event: dict, *, original_event: dict | None = None, replayed: bool = False
     ) -> None:
         subtype = event.get("subtype")
-        bot_id = event.get("bot_id", "")
-        # App/bot posts (HubSpot, Jira, etc.) arrive as subtype=bot_message with
-        # no user field. Only let through bots trusted by bot_id and not blocked.
-        # A bot's "Also send to channel" reply is a thread_broadcast with the same
-        # bot_id and no user, and it is that bot's reply: it takes this path too.
-        # On the person path its bot id became the sender, so a `*` allowlist let
-        # any bot that tagged us through, past this list and its bot policy. A
-        # broadcast that does carry a `user` is a person's (or an app bot's own
-        # bot-user) reply and stays on the person path, as its plain reply does.
-        is_bot_post = subtype == "bot_message" or (
-            subtype == "thread_broadcast" and bool(bot_id) and not event.get("user")
+        # Team binding first: an event from another workspace is not ours
+        # to act on, whatever sender it names.
+        if not self._team_ok(event) or (
+            original_event is not None and not self._team_ok(original_event)
+        ):
+            return
+        profile_raw = event.get("bot_profile")
+        profile: dict = profile_raw if isinstance(profile_raw, dict) else {}
+        bot_id: str = (
+            cast(str, event.get("bot_id"))
+            if isinstance(event.get("bot_id"), str)
+            else ""
         )
+        if not bot_id:
+            profile_id = profile.get("id")
+            if isinstance(profile_id, str) and profile_id.startswith("B"):
+                bot_id = profile_id
+        user_id: str = (
+            cast(str, event.get("user")) if isinstance(event.get("user"), str) else ""
+        )
+        # Identity routing: the presence of a bot_id or a bot_profile makes
+        # this a bot post, full stop -- whatever subtype it carries and
+        # whatever `user` rides along. The old routing keyed on subtype, so
+        # an app post with no subtype (or a file_share, or a broadcast
+        # carrying its bot-user id) took the human path, where a `*`
+        # allowlist admitted any bot that tagged us, past allowed_bot_ids
+        # and its bot policy. Now `*` admits only a non-empty human sender
+        # with no bot identity attached; bots enter only as trusted bots.
+        is_bot_post = bool(bot_id or profile) or subtype == "bot_message"
+        # Our own app's posts are echoes, not instructions, even if an
+        # operator listed our own bot id as trusted.
+        if is_bot_post and (
+            (bot_id and bot_id == self._own_bot_id)
+            or (self._is_bot_token and user_id and user_id == self._user_id)
+        ):
+            self._skip(False, "our own bot post bot_id=%s", bot_id)
+            return
+        # Both identities are block-checked: the B... id and any U... id
+        # riding with it. A blocked human behind a trusted bot, or a
+        # blocked bot behind an allowed human, is still blocked.
         is_trusted_bot = (
             is_bot_post
+            and bool(bot_id)
             and bot_id in self._allowed_bot_ids
             and bot_id not in self._blocked_senders
+            and user_id not in self._blocked_senders
         )
         if is_bot_post:
+            if subtype and subtype not in _ALLOWED_SUBTYPES | {"bot_message"}:
+                self._skip(False, "bot subtype=%s bot_id=%s", subtype, bot_id)
+                return
             if not is_trusted_bot:
                 self._skip(False, "untrusted %s bot_id=%s", subtype, bot_id)
                 return
         elif subtype and subtype not in _ALLOWED_SUBTYPES:
             self._skip(False, "subtype=%s", subtype)
             return
-        ts = event.get("ts", "")
-        # A trusted bot post carries no `user`, so its bot id is the sender:
-        # the same id the allowlist keyed on, and the id the DM workspace is
-        # named after. An empty sender here became `users//` in the prompt
-        # and, after a restart skipped the empty journaled value, the numeric
-        # chat id.
-        sender_id = event.get("user") or bot_id
-        if ts in self._our_sent_timestamps:
-            self._skip(False, "our own message ts=%s", ts)
-            return
-        if ts in self._processed_ts:
-            self._skip(True, "already processed ts=%s", ts)
-            return
-        text = event.get("text", "")
-        channel: str = event.get("channel", "")
+        ts = event.get("ts", "") if isinstance(event.get("ts", ""), str) else ""
+        channel: str = (
+            event.get("channel", "")
+            if isinstance(event.get("channel", ""), str)
+            else ""
+        )
         if not channel:
             self._skip(True, "no channel in event")
             return
+        # A trusted bot post may carry no `user`, so its bot id is the
+        # sender: the same id the allowlist keyed on, and the id the DM
+        # workspace is named after. A human post's sender is its user id,
+        # and an empty one is nobody -- never admitted, `*` included.
+        sender_id: str = (user_id or bot_id) if is_bot_post else user_id
+        if ts and ts in self._our_sent_timestamps:
+            self._skip(False, "our own message ts=%s", ts)
+            return
+        if self._is_processed(channel, ts):
+            self._skip(True, "already processed channel=%s ts=%s", channel, ts)
+            return
+        text = event.get("text", "") if isinstance(event.get("text", ""), str) else ""
         thread_ts: str = event.get("thread_ts") or ts
         channel_type: str = event.get("channel_type") or self._channel_types.get(
             channel, ""
@@ -3152,7 +4118,8 @@ class SlackFrontend(Frontend):
         # Snapshot before any await or routing rewrite. A button replay adds
         # a mention/$continue for routing; neither is original source text.
         source = original_event if original_event is not None else event
-        profile = source.get("bot_profile") or {}
+        source_profile = source.get("bot_profile")
+        profile = source_profile if isinstance(source_profile, dict) else {}
         source_event = SourceEvent(
             platform="slack",
             channel_id=source.get("channel", ""),
@@ -3183,8 +4150,20 @@ class SlackFrontend(Frontend):
             fwd_refs,
         )
 
+        bot_allow_commands = False
         if is_trusted_bot:
+            # A trusted bot in a DM the bot itself is not in is the same
+            # foreign-DM shape the human path refuses.
+            if (
+                self._is_bot_token
+                and channel_type in ("im", "mpim")
+                and not await self._is_bot_conversation(channel)
+            ):
+                self._skip(False, "%s is not a DM the bot is in", channel)
+                return
             policy = self._bot_policy(bot_id)
+            if policy is not None:
+                bot_allow_commands = policy.allow_commands
             if policy is not None:
                 policy_text = "\n".join(
                     part
@@ -3199,7 +4178,7 @@ class SlackFrontend(Frontend):
                     policy, text=policy_text, user_id=self._user_id
                 )
                 if not process:
-                    self._processed_ts.add(ts)
+                    self._mark_processed(channel, ts)
                     self._record_watermark(channel, ts, channel_type, thread_ts)
                     audit_log = (
                         logger.info if policy.audit_dropped_events else logger.debug
@@ -3225,8 +4204,12 @@ class SlackFrontend(Frontend):
             else:
                 logger.info("trusted bot_message accepted: bot_id=%s", bot_id)
         else:
-            # Trusted bots are authorized above by bot_id and carry no user field,
-            # so only humans reach the allow/block and @mention gates below.
+            # Only humans reach here: no bot_id, no bot_profile. The sender
+            # must be a non-empty human id -- an absent sender or a B... id
+            # is refused before the allowlist, so `*` can never admit them.
+            if not sender_id or sender_id.startswith("B"):
+                self._skip(True, "no human sender in event (sender=%r)", sender_id)
+                return
             # Blocklist wins over the allowlist, so "*" can allow all but deny a few.
             if sender_id in self._blocked_senders:
                 self._skip(True, "sender %s in blocked_senders", sender_id)
@@ -3235,6 +4218,32 @@ class SlackFrontend(Frontend):
             # Allowlist applies to all channel types, including DMs and group DMs.
             if not self._allow_all_senders and sender_id not in self._allowed_user_ids:
                 self._skip(True, "sender %s not in allowed_user_ids", sender_id)
+                return
+
+            # The mention gate and the bot-DM check below both key off the
+            # channel kind, so a missing or unrecognised kind used to fall
+            # between them and be treated as a DM: no mention required, no
+            # check that the bot is even in the conversation. Resolve it
+            # against Slack first -- catch-up history carries no channel_type
+            # of its own, only the cached one -- and drop the message if the
+            # kind still cannot be named.
+            if channel_type not in KNOWN_CHANNEL_TYPES:
+                if self._channel_types.get(channel) not in KNOWN_CHANNEL_TYPES:
+                    self._channel_types.pop(channel, None)
+                channel_type = await self._channel_type(channel)
+            if channel_type not in KNOWN_CHANNEL_TYPES:
+                logger.warning(
+                    "slack: dropping message from %s in %s: unknown channel_type %r",
+                    sender_id,
+                    channel,
+                    event.get("channel_type"),
+                )
+                self._skip(
+                    True,
+                    "unknown channel_type %r in %s",
+                    event.get("channel_type"),
+                    channel,
+                )
                 return
 
             # Channels and groups additionally require an @mention.
@@ -3283,14 +4292,23 @@ class SlackFrontend(Frontend):
             "session: id=%s channel=%s thread_ts=%s", session_id, channel, thread_ts
         )
 
+        # Control prefixes are a human privilege. A trusted bot's message
+        # that starts with one is an ordinary turn -- gated, charged, and
+        # answered as text -- unless its bot policy explicitly grants
+        # commands (`allow_commands: true`). The one exception is the
+        # system-added $continue prefix on a gated-backlog replay, which
+        # `_replay_gated` no longer adds for bot events; a replayed human
+        # event keeps it.
+        can_command = not is_trusted_bot or bot_allow_commands
+
         # $stop aborts this thread's in-flight turn. Checked before the soft-limit
         # gate so a stop lands even when the thread is over budget. Works in
         # threads (it's a message, not a slash command).
-        if text.strip() == STOP_COMMAND:
+        if can_command and text.strip() == STOP_COMMAND:
             logger.info("slack %s/%s: %s", channel, thread_ts, STOP_COMMAND)
             # Before the abort, like $compact: unmarked, every reconnect re-read
             # this stop and aborted whatever turn ran next.
-            self._processed_ts.add(ts)
+            self._mark_processed(channel, ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
             stopped = False
             if self._orchestrator is not None:
@@ -3308,12 +4326,12 @@ class SlackFrontend(Frontend):
         # large thread, and silence is indistinguishable from a hung daemon.
         # Ahead of the soft-limit gate for the same reason as $stop: a thread
         # over budget is the one that most needs this to still work.
-        if text.strip() == COMPACT_COMMAND:
+        if can_command and text.strip() == COMPACT_COMMAND:
             logger.info("slack %s/%s: %s", channel, thread_ts, COMPACT_COMMAND)
             # This branch returns before the normal path's catch-up bookkeeping,
             # so mirror it here or a reconnect re-ingests the trigger and
             # compacts a second time.
-            self._processed_ts.add(ts)
+            self._mark_processed(channel, ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
             if self._orchestrator is None:
                 await self._post_notice(
@@ -3349,11 +4367,13 @@ class SlackFrontend(Frontend):
         # cheaper model. `checks._job_command_error` refuses a job trigger that
         # would collide with this prefix, so the two cannot both claim it.
         model_text = text.strip()
-        if model_text == MODEL_COMMAND or model_text.startswith(MODEL_COMMAND + " "):
+        if can_command and (
+            model_text == MODEL_COMMAND or model_text.startswith(MODEL_COMMAND + " ")
+        ):
             logger.info("slack %s/%s: %s", channel, thread_ts, MODEL_COMMAND)
             # This branch returns before the normal path's catch-up bookkeeping,
             # so mirror it here or a reconnect re-ingests the command.
-            self._processed_ts.add(ts)
+            self._mark_processed(channel, ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
             if self._orchestrator is None:
                 await self._post_notice(
@@ -3386,7 +4406,8 @@ class SlackFrontend(Frontend):
         job_command = self._job_command
         job_text = text.strip()
         if (
-            job_command
+            can_command
+            and job_command
             and self._job_queue is not None
             and (job_text == job_command or job_text.startswith(job_command + " "))
         ):
@@ -3397,7 +4418,7 @@ class SlackFrontend(Frontend):
             # mark the ts processed (dedup), record the channel + watermark so
             # _catchup re-fetches it after a disconnect, and cache the channel
             # type so the recovered messages gate identically to the live path.
-            self._processed_ts.add(ts)
+            self._mark_processed(channel, ts)
             self._record_watermark(channel, ts, channel_type, thread_ts)
             if not task:
                 # A bare trigger is somebody asking what is already running,
@@ -3455,7 +4476,9 @@ class SlackFrontend(Frontend):
         # trailing text is processed as the next turn; otherwise, once the
         # thread is over budget we post the warning and stop here (no agent run).
         stripped = text.strip()
-        if stripped == CONTINUE_COMMAND or stripped.startswith(CONTINUE_COMMAND + " "):
+        if can_command and (
+            stripped == CONTINUE_COMMAND or stripped.startswith(CONTINUE_COMMAND + " ")
+        ):
             self._reply_counts[session_id] = 0
             # A notice still waiting out its delay would land after the thread
             # has already resumed, telling the user to send what they just sent.
@@ -3516,7 +4539,17 @@ class SlackFrontend(Frontend):
         segments: list[str] = []
         if thread_context:
             segments.append(thread_context)
-        segments.extend(_render_forward(f) for f in forwards)
+        if forwards:
+            # Forwarded content is a third party's words relayed by the
+            # sender: fenced as untrusted, with the rendered block's own
+            # escaping inside it, so it cannot pose as the sender's (or
+            # the operator's) instruction.
+            from claude_on_the_fly.output_sanitize import wrap_untrusted
+
+            segments.extend(
+                wrap_untrusted(_render_forward(f), "slack:forwarded-message")
+                for f in forwards
+            )
         if cover:
             segments.append(f"{sender_marker(sender_id, sender)} {cover}")
         elif forwards:
@@ -3528,7 +4561,7 @@ class SlackFrontend(Frontend):
         # for a retry. Past this line the turn is handed off, and a retry could
         # run it twice. Still before the `await` below, so a redelivery that
         # lands while the turn is handed off is a duplicate.
-        self._processed_ts.add(ts)
+        self._mark_processed(channel, ts)
         self._record_watermark(channel, ts, channel_type, thread_ts)
 
         self._pending_msg.setdefault(session_id, deque()).append((channel, ts))
@@ -3549,7 +4582,7 @@ class SlackFrontend(Frontend):
         if self._on_message:
             # Charged only on the path that reaches the agent, so a message the
             # frontend drops never spends the thread's budget.
-            self._charge_turn(session_id)
+            self._charge_turn(session_id, sender_id)
             await self._on_message(session_id, final_text, source_event=source_event)
 
     async def _catchup(self) -> None:
@@ -3670,8 +4703,21 @@ class SlackFrontend(Frontend):
             if "channel_type" not in msg:
                 msg["channel_type"] = cached_type
             ts = msg.get("ts", "")
+            event_time = _event_time(ts)
             if self._is_own_post(msg):
                 self._skip(False, "catch-up: our own post ts=%s", ts)
+            elif event_time is not None and (
+                time.time() - event_time > DEFAULT_MAX_AGE_SECONDS
+            ):
+                # Replay age cap, checked here as well as by the watermark
+                # window: a position restored from a manipulated or stale
+                # store must not resurrect day-old instructions.
+                self._skip(
+                    True,
+                    "catch-up: message %s/%s is older than the replay window, dropping",
+                    channel,
+                    ts,
+                )
             else:
                 try:
                     await self._ingest_event(msg, replayed=True)
@@ -3693,6 +4739,8 @@ class SlackFrontend(Frontend):
         app_id = msg.get("app_id") or (msg.get("bot_profile") or {}).get("app_id")
         if self._app_id and app_id == self._app_id:
             return True
+        if self._own_bot_id and msg.get("bot_id") == self._own_bot_id:
+            return True
         return self._is_bot_token and msg.get("user") == self._user_id
 
     async def _replay_failed_events(self) -> None:
@@ -3706,6 +4754,18 @@ class SlackFrontend(Frontend):
         for event in self._failed_events.pending():
             channel = event.get("channel", "")
             ts = event.get("ts", "")
+            event_time = _event_time(ts)
+            if event_time is not None and (
+                time.time() - event_time > DEFAULT_MAX_AGE_SECONDS
+            ):
+                logger.info(
+                    "catch-up: failed event %s/%s is older than the replay "
+                    "window, dropping",
+                    channel,
+                    ts,
+                )
+                self._failed_events.discard(channel, ts)
+                continue
             try:
                 await self._ingest_event(event, replayed=True)
             except Exception as exc:
@@ -3735,6 +4795,7 @@ class SlackFrontend(Frontend):
     # --- Sending ---
 
     async def send(self, chat_id: int, response: Response) -> list[Path] | None:
+        response = _masked_response(response)
         route = self._sessions.get(chat_id)
         if not route:
             logger.error("No channel found for session %s", chat_id)
@@ -3789,7 +4850,7 @@ class SlackFrontend(Frontend):
             logger.error("send: failed to post the failure notice: %s", exc)
             return
         if resp.get("ok"):
-            self._remember_sent_timestamp(resp["ts"])
+            self._remember_sent_timestamp(resp["ts"], channel)
 
     async def _post_reply_part(
         self,
@@ -3845,7 +4906,7 @@ class SlackFrontend(Frontend):
             return "transport_error"
 
         if resp.get("ok"):
-            self._remember_sent_timestamp(resp["ts"])
+            self._remember_sent_timestamp(resp["ts"], channel)
             if scoped:
                 registered = slack_decisions.register(
                     DATA_DIR / "state",
@@ -3866,6 +4927,9 @@ class SlackFrontend(Frontend):
                         return "approval_display_failed"
                 except Exception:
                     return "approval_display_failed"
+                # The menu is live; remember its labels server-side so a
+                # tap resolves from this store, not the payload.
+                self._remember_suggestion_labels(channel, resp["ts"], blocks)
             logger.debug("send: ok ts=%s", resp["ts"])
             return None
         error = resp.get("error", "unknown_error")
@@ -3919,7 +4983,7 @@ class SlackFrontend(Frontend):
             logger.error("upload: failed to post failure notice: %s", exc)
             return
         if resp.get("ok"):
-            self._remember_sent_timestamp(resp["ts"])
+            self._remember_sent_timestamp(resp["ts"], channel)
 
     def _schedule_reply_limit_warning(
         self,
@@ -3957,7 +5021,7 @@ class SlackFrontend(Frontend):
         if task is not None:
             task.cancel()
 
-    def _charge_turn(self, session_id: int) -> None:
+    def _charge_turn(self, session_id: int, sender_id: str = "") -> None:
         """Count a message as a turn, the moment it is handed to the agent.
 
         Charged here rather than where the reply posts, which is where it used
@@ -3966,8 +5030,18 @@ class SlackFrontend(Frontend):
         limit at one, a message already running and a second one queued behind
         it both saw a count of zero, and the thread went over budget without the
         gate ever firing.
+
+        The per-sender quota ledger is charged at the same moment, for every
+        entry point that names its sender, so the button/slash/picker gate
+        reads a count that includes typed turns too.
         """
         self._reply_counts[session_id] = self._reply_counts.get(session_id, 0) + 1
+        if sender_id:
+            now = time.monotonic()
+            times = self._sender_turn_times.setdefault(sender_id, deque())
+            while times and now - times[0] >= PER_SENDER_TURN_WINDOW_SECONDS:
+                times.popleft()
+            times.append(now)
 
     def _cancel_gate_notice(self, session_id: int) -> list[dict]:
         """Drop a pending notice and forget the thread's ceiling with it.
@@ -4024,6 +5098,9 @@ class SlackFrontend(Frontend):
             newest = backlog[-1]
             await self._unreact(newest["channel"], newest["ts"], GATED_EMOJI)
         backlog.append(event)
+        self._backlog_held_at[
+            (str(event.get("channel", "")), str(event.get("ts", "")))
+        ] = time.monotonic()
         if len(backlog) > GATED_MSG_BACKLOG_MAX:
             dropped = backlog.pop(0)
             logger.warning(
@@ -4142,6 +5219,9 @@ class SlackFrontend(Frontend):
             logger.debug("slack: untagged message %s is already held", event.get("ts"))
             return
         backlog.append(event)
+        self._backlog_held_at[
+            (str(event.get("channel", "")), str(event.get("ts", "")))
+        ] = time.monotonic()
         if len(backlog) > GATED_MSG_BACKLOG_MAX:
             dropped = backlog.pop(0)
             logger.warning(
@@ -4252,6 +5332,7 @@ class SlackFrontend(Frontend):
         return await self._post_anchor(channel, label)
 
     async def _post_anchor(self, channel: str, text: str) -> str | None:
+        text = _masked_text(text)
         try:
             resp = await self._app.client.chat_postMessage(channel=channel, text=text)
         except Exception as exc:
@@ -4259,7 +5340,7 @@ class SlackFrontend(Frontend):
             return None
         if resp.get("ok"):
             ts = resp["ts"]
-            self._remember_sent_timestamp(ts)
+            self._remember_sent_timestamp(ts, channel)
             return ts
         return None
 
@@ -4290,6 +5371,7 @@ class SlackFrontend(Frontend):
 
         Records the ts so a user-token deploy doesn't re-ingest our own notice
         as an inbound message (same echo guard as send/_warn_reply_limit)."""
+        text = _masked_text(text)
         try:
             resp = await self._app.client.chat_postMessage(
                 channel=channel, text=text, thread_ts=thread_ts
@@ -4298,7 +5380,7 @@ class SlackFrontend(Frontend):
             logger.error("post_notice: failed to post %r: %s", text, exc)
             return
         if resp.get("ok"):
-            self._remember_sent_timestamp(resp["ts"])
+            self._remember_sent_timestamp(resp["ts"], channel)
 
     async def _post_ephemeral_notice(
         self,
@@ -4317,6 +5399,7 @@ class SlackFrontend(Frontend):
         `text` is required even when `blocks` carries the real content: it is what
         a client that cannot render blocks shows, and what a screen reader reads.
         """
+        text = _masked_text(text)
         try:
             await self._app.client.chat_postEphemeral(
                 channel=channel,
@@ -4369,6 +5452,7 @@ class SlackFrontend(Frontend):
         if await self._channel_type(channel) not in _INTERIM_CHANNEL_TYPES:
             logger.debug("progress: omitted outside a DM/group DM in %s", channel)
             return
+        text = _masked_text(text)
         logger.info("slack %s/%s ~> %s", channel, thread_ts, logs.redact(text))
         chunk = _fit_progress_chunk(f"{INTERIM_PREFIX} {to_mrkdwn(text)}")
         messages = self._progress_messages.get(chat_id)
@@ -4404,10 +5488,12 @@ class SlackFrontend(Frontend):
             logger.error("progress: failed to post: %s", exc)
             return
         if resp.get("ok"):
-            self._remember_sent_timestamp(resp["ts"])
-            self._progress_messages.setdefault(chat_id, []).append(
-                (channel, resp["ts"], chunk)
-            )
+            self._remember_sent_timestamp(resp["ts"], channel)
+            tracked = self._progress_messages.setdefault(chat_id, [])
+            tracked.append((channel, resp["ts"], chunk))
+            # Bound the in-memory timeline (D09): only the newest message
+            # is ever edited, so older entries are pure retention.
+            del tracked[:-MAX_REPLY_MESSAGES]
 
     async def end_progress(self, chat_id: int, *, succeeded: bool) -> None:
         """Forget the turn's progress messages, and leave them in the thread.
@@ -4446,11 +5532,11 @@ class SlackFrontend(Frontend):
         isn't re-ingested as an inbound message."""
         for f in resp.get("files") or []:
             for visibility in (f.get("shares") or {}).values():
-                for share_list in visibility.values():
+                for share_channel, share_list in visibility.items():
                     for share in share_list:
                         ts = share.get("ts")
                         if ts:
-                            self._remember_sent_timestamp(ts)
+                            self._remember_sent_timestamp(ts, share_channel)
 
     async def send_typing(self, chat_id: int) -> None:
         """Live progress tick. The orchestrator calls this every ~4s while a
@@ -4683,7 +5769,7 @@ class SlackFrontend(Frontend):
             if not resp.get("ok"):
                 logger.error("fallback_dm: DM post failed for %s: %s", sender_id, resp)
                 return []
-            self._remember_sent_timestamp(resp["ts"])
+            self._remember_sent_timestamp(resp["ts"], dm_channel)
         await self._upload_attachments(dm_channel, None, response.attachments)
         logger.info(
             "fallback_dm: delivered response to %s for session %s", sender_id, chat_id
@@ -4714,44 +5800,95 @@ class SlackFrontend(Frontend):
                 lines.append(f"[File saved: {dest.relative_to(workspace)}]")
                 logger.info("saved file %s for session %s", dest.name, session_id)
             except Exception as exc:
+                # inbox_path reserved dest with an empty placeholder; a
+                # failed download must not leave a phantom upload behind.
+                release_inbox_placeholder(dest)
                 logger.warning("failed to download file %s: %s", name, exc)
+            except BaseException:
+                release_inbox_placeholder(dest)
+                raise
         return lines
 
     @staticmethod
     async def _download_file(url: str, dest: Path, token: str) -> None:
-        headers = {"Authorization": f"Bearer {token}"}
-        async with (
-            aiohttp.ClientSession() as session,
-            session.get(url, headers=headers, allow_redirects=True) as resp,
-        ):
-            resp.raise_for_status()
-            content_type = resp.content_type or ""
-            if content_type.startswith("text/html"):
-                raise RuntimeError(
-                    f"got HTML instead of file data (likely auth issue): {url}"
+        """Download a Slack private file, bearer token attached.
+
+        The URL comes from the event payload, so it is pinned before any
+        request: https on a Slack host only, or the bearer token would go
+        wherever the payload names (and the fetch itself would be SSRF).
+        Redirects are followed by hand for the same reason: aiohttp's
+        automatic following re-sends headers across hosts, so each hop is
+        re-checked here and the Authorization header is stripped the
+        moment a hop leaves Slack's hosts. A signed CDN hand-off still
+        works -- it just travels without the token. Downgrades to http
+        and hops to non-public address literals are refused.
+        """
+        if not _is_slack_download_url(url):
+            raise ValueError(f"refusing non-Slack download URL: {url!r}")
+        current = url
+        async with aiohttp.ClientSession() as session:
+            for _hop in range(DOWNLOAD_MAX_REDIRECTS + 1):
+                headers = (
+                    {"Authorization": f"Bearer {token}"}
+                    if _is_slack_download_url(current)
+                    else {}
                 )
-            # aiohttp's read(n) returns whatever is buffered, not n bytes, so a
-            # single call truncates any body larger than one chunk. Drain the
-            # stream and bound the total instead.
-            chunks: list[bytes] = []
-            total = 0
-            async for chunk in resp.content.iter_chunked(_DOWNLOAD_CHUNK):
-                total += len(chunk)
-                if total > MAX_ATTACHMENT_BYTES:
-                    raise ValueError(
-                        f"download exceeds {MAX_ATTACHMENT_BYTES} bytes: {dest.name}"
+                async with session.get(
+                    current, headers=headers, allow_redirects=False
+                ) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("Location", "")
+                        target = urljoin(current, location) if location else ""
+                        if not target or not _is_public_https_url(target):
+                            raise ValueError(
+                                f"refusing download redirect to {target!r}"
+                            )
+                        current = target
+                        continue
+                    resp.raise_for_status()
+                    content_type = resp.content_type or ""
+                    if content_type.startswith("text/html"):
+                        raise RuntimeError(
+                            f"got HTML instead of file data (likely auth issue): {url}"
+                        )
+                    # aiohttp's read(n) returns whatever is buffered, not n
+                    # bytes, so a single call truncates any body larger
+                    # than one chunk. Drain the stream and bound the total
+                    # instead.
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in resp.content.iter_chunked(_DOWNLOAD_CHUNK):
+                        total += len(chunk)
+                        if total > MAX_ATTACHMENT_BYTES:
+                            raise ValueError(
+                                f"download exceeds {MAX_ATTACHMENT_BYTES} "
+                                f"bytes: {dest.name}"
+                            )
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                    if not data:
+                        raise RuntimeError(f"empty response body: {url}")
+                    write_attachment(dest, data)
+                    try:
+                        from claude_on_the_fly.taint import (
+                            TaintRegistry,
+                            taint_mode,
+                        )
+
+                        if taint_mode() != "off":
+                            TaintRegistry().mark(dest, source="attachment:slack")
+                    except Exception:
+                        logger.exception("taint: could not mark attachment %s", dest)
+                    logger.debug(
+                        "downloaded %s: %d bytes, content-type=%s",
+                        dest.name,
+                        len(data),
+                        content_type,
                     )
-                chunks.append(chunk)
-            data = b"".join(chunks)
-            if not data:
-                raise RuntimeError(f"empty response body: {url}")
-            write_attachment(dest, data)
-            logger.debug(
-                "downloaded %s: %d bytes, content-type=%s",
-                dest.name,
-                len(data),
-                content_type,
-            )
+                    return
+        raise ValueError(
+            f"download exceeded {DOWNLOAD_MAX_REDIRECTS} redirects: {url!r}"
+        )
 
     async def _resolve_message_author(self, msg: dict) -> str:
         """Best-effort author display name for a thread-replay message."""
@@ -4810,13 +5947,18 @@ class SlackFrontend(Frontend):
         if rendered == 0:
             return ""
         lines.append("</thread_context>")
+        # Prior thread messages are other people's text: fence them as
+        # untrusted so a forged instruction inside cannot pose as operator
+        # text (P1-5). Sanitizing/masking happens inside wrap_untrusted.
+        from claude_on_the_fly.output_sanitize import wrap_untrusted
+
         logger.info(
             "thread-context: included %d prior messages for %s/%s",
             rendered,
             channel,
             thread_ts,
         )
-        return "\n".join(lines)
+        return wrap_untrusted("\n".join(lines), "slack:thread-context")
 
     async def _resolve_sender(self, user_id: str) -> str:
         """Look up Slack user ID to display name. Cached on success only."""
@@ -4956,6 +6098,7 @@ class SlackFrontend(Frontend):
 
 
 def main() -> None:
+    logs.disable_core_dumps()
     import argparse
     import sys
 
@@ -5012,7 +6155,16 @@ def main() -> None:
     # message", which is what makes adding an allowed sender take effect without a
     # restart. preflight has already validated them and refused to start on a broken
     # one.
-    frontend = SlackFrontend(app_token=app_token, token=token, user_id=user_id)
+    # preflight's auth.test identity rides on the returned user_id (see
+    # preflight.SlackIdentity): bind the frontend to that workspace and,
+    # under a bot token, to the app's own bot id.
+    frontend = SlackFrontend(
+        app_token=app_token,
+        token=token,
+        user_id=str(user_id),
+        team_id=getattr(user_id, "team_id", ""),
+        bot_id=getattr(user_id, "bot_id", ""),
+    )
     try:
         asyncio.run(run(frontend, platform="slack"))
     except (InstanceAlreadyClaimed, InstanceLockUnavailable) as exc:

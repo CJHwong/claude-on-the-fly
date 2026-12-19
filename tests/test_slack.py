@@ -534,7 +534,7 @@ class TestIngestEvent:
 
         frontend._on_message.assert_awaited_once()
         assert calls == 1
-        assert event["ts"] in frontend._processed_ts
+        assert f"D1:{event['ts']}" in frontend._processed_ts
         await frontend._ingest_event(dict(event))
         frontend._on_message.assert_awaited_once()
 
@@ -852,7 +852,7 @@ class TestIngestEvent:
             "user": "U_ALLOWED",
         }
         await frontend._ingest_event(event)
-        assert "9.0" in frontend._processed_ts
+        assert "D1:9.0" in frontend._processed_ts
 
     async def test_calls_on_message_with_session_id_and_text(self, frontend):
         event = {
@@ -1236,7 +1236,7 @@ class TestSend:
 
         await frontend.send(session_id, Response(body="hi"))
         assert "99.0" in frontend._our_sent_timestamps
-        assert "99.0" in frontend._processed_ts
+        assert "C1:99.0" in frontend._processed_ts
 
     async def test_send_ok_false_logs_warning(self, frontend: SlackFrontend) -> None:
         session_id = _session_key("C1", "t1")
@@ -1405,7 +1405,7 @@ class TestSendProgress:
 
         await frontend.send_progress(session_id, "working")
         assert "99.0" in frontend._our_sent_timestamps
-        assert "99.0" in frontend._processed_ts
+        assert "C1:99.0" in frontend._processed_ts
 
         await frontend._ingest_event(
             {"ts": "99.0", "channel": "C1", "user": "U_ALLOWED", "text": "working"}
@@ -2091,7 +2091,7 @@ class TestOnHello:
 
         frontend._on_message.assert_awaited_once()
         assert "sent during restart" in frontend._on_message.await_args.args[1]
-        assert missed_ts in frontend._processed_ts
+        assert f"D1:{missed_ts}" in frontend._processed_ts
         frontend._app.client.conversations_history.assert_awaited_once_with(
             channel="D1",
             oldest=previous_ts,
@@ -2357,14 +2357,16 @@ class TestDownloadFile:
             "claude_on_the_fly.slack.aiohttp.ClientSession", return_value=mock_ctx
         ):
             await SlackFrontend._download_file(
-                "https://example.com/f", dest, "xoxp-tok"
+                "https://files.slack.com/f", dest, "xoxp-tok"
             )
 
         assert dest.read_bytes() == b"fake image bytes"
         mock_session.get.assert_called_once_with(
-            "https://example.com/f",
+            "https://files.slack.com/f",
             headers={"Authorization": "Bearer xoxp-tok"},
-            allow_redirects=True,
+            # Redirects are followed by hand so each hop is re-pinned
+            # and the bearer token is stripped off Slack hosts.
+            allow_redirects=False,
         )
 
     async def test_rejects_html_response(self, tmp_path):
@@ -2378,7 +2380,7 @@ class TestDownloadFile:
             pytest.raises(RuntimeError, match="got HTML"),
         ):
             await SlackFrontend._download_file(
-                "https://example.com/f", dest, "xoxp-tok"
+                "https://files.slack.com/f", dest, "xoxp-tok"
             )
 
     async def test_rejects_empty_body(self, tmp_path):
@@ -2392,7 +2394,7 @@ class TestDownloadFile:
             pytest.raises(RuntimeError, match="empty response"),
         ):
             await SlackFrontend._download_file(
-                "https://example.com/f", dest, "xoxp-tok"
+                "https://files.slack.com/f", dest, "xoxp-tok"
             )
 
     async def test_a_download_over_the_cap_is_refused(self, tmp_path, monkeypatch):
@@ -2409,15 +2411,20 @@ class TestDownloadFile:
             pytest.raises(ValueError, match="exceeds 8 bytes"),
         ):
             await SlackFrontend._download_file(
-                "https://example.com/f", dest, "xoxp-tok"
+                "https://files.slack.com/f", dest, "xoxp-tok"
             )
 
         assert not dest.exists()
 
-    async def test_keeps_every_byte_of_a_multi_chunk_body(self, tmp_path):
+    async def test_keeps_every_byte_of_a_multi_chunk_body(self, tmp_path, monkeypatch):
         """A real socket delivers a large body in pieces. Mocks cannot show
-        that, so serve one over loopback and compare the bytes."""
+        that, so serve one over loopback and compare the bytes. The loopback
+        URL is not a Slack host, so the download pin is stubbed open for
+        this one call -- the pin itself is covered by the hardening tests,
+        and what is under test here is the streaming read."""
         from aiohttp import web
+
+        monkeypatch.setattr(slack_mod, "_is_slack_download_url", lambda url: True)
 
         payload = bytes(range(256)) * 8192  # 2 MiB, far past one socket buffer
 
@@ -2457,7 +2464,7 @@ class TestDownloadFile:
             "claude_on_the_fly.slack.aiohttp.ClientSession", return_value=mock_ctx
         ):
             await SlackFrontend._download_file(
-                "https://example.com/f", dest, "xoxp-tok"
+                "https://files.slack.com/f", dest, "xoxp-tok"
             )
 
         assert target.read_text() == "original"
@@ -3876,7 +3883,7 @@ class TestCompactPrefix:
             "user": "U_ALLOWED",
         }
         await frontend._ingest_event(event)
-        assert "9.0" in frontend._processed_ts
+        assert "D1:9.0" in frontend._processed_ts
         assert frontend._active_channels["D1"] == "9.0"
 
     async def test_works_when_the_thread_is_over_its_reply_budget(self, frontend):
@@ -4056,7 +4063,7 @@ class TestModelPrefix:
         }
         await frontend._ingest_event(event)
 
-        assert "9.0" in frontend._processed_ts
+        assert "D1:9.0" in frontend._processed_ts
         assert frontend._active_channels["D1"] == "9.0"
 
 
@@ -4416,7 +4423,7 @@ class TestJobCommand:
         # No orphaned pending message/reaction (returned before _pending_msg).
         assert not fe._pending_msg
         # ts marked processed so a catchup re-ingest won't enqueue a duplicate.
-        assert "123.45" in fe._processed_ts
+        assert "C1:123.45" in fe._processed_ts
 
     async def test_job_command_advances_catchup_watermark(self):
         # A $job in a channel with no normal traffic since restart must still
@@ -4926,6 +4933,22 @@ class TestAskApprovalRefusals:
         frontend._sessions[1] = ("C1", "1785382860.1")
         assert await frontend.ask_approval(_request(), chat_id=1) is False
         frontend._app.client.chat_postMessage.assert_not_awaited()
+
+    async def test_the_refusal_names_the_install_kind_after_log_masking(
+        self, frontend, caplog
+    ):
+        """The daemon's log filter masks any value labelled `token`, so a bool
+        logged as `bot_token=%s` reached the log as `***` and hid the one fact
+        that explains the refusal."""
+        from claude_on_the_fly.output_sanitize import SanitizingLogFilter
+
+        frontend._is_bot_token = False
+        frontend._sessions[1] = ("C1", "1785382860.1")
+        with caplog.at_level("WARNING", logger="claude_on_the_fly.slack"):
+            await frontend.ask_approval(_request(), chat_id=1)
+        record = next(r for r in caplog.records if "approval denied" in r.msg)
+        SanitizingLogFilter().filter(record)
+        assert "install=user-token" in record.getMessage()
 
 
 class TestAskApprovalHappyPath:
@@ -5565,7 +5588,7 @@ class TestContinueAction:
     def _tap(
         value: str = "C1|t1",
         user_id: str = "U_ALLOWED",
-        response_url: str = "https://hooks.slack.test/actions/1",
+        response_url: str = "https://hooks.slack.com/actions/1",
     ) -> dict:
         return {
             "user": {"id": user_id, "name": "hoss"},
@@ -5606,7 +5629,7 @@ class TestContinueAction:
             channel="C1", timestamp="90.0", name=slack_mod.GATED_EMOJI
         )
         frontend._delete_ephemeral.assert_awaited_once_with(
-            "https://hooks.slack.test/actions/1"
+            "https://hooks.slack.com/actions/1"
         )
         # The stored events are what get replayed. The newest one's timestamp
         # names the lock to take off, and the events carry the messages.
@@ -5791,7 +5814,8 @@ class TestReplayAction:
     def _tap(value: str = "C1|t1", user_id: str = "U_ALLOWED") -> dict:
         return {
             "user": {"id": user_id, "name": "hoss"},
-            "response_url": "https://hooks.slack.test/actions/2",
+            "channel": {"id": "C1"},
+            "response_url": "https://hooks.slack.com/actions/2",
             "actions": [{"action_id": slack_mod.REPLAY_ACTION_ID, "value": value}],
         }
 
@@ -5833,7 +5857,7 @@ class TestReplayAction:
         )
         assert key not in frontend._untagged_msgs
         frontend._delete_ephemeral.assert_awaited_once_with(
-            "https://hooks.slack.test/actions/2"
+            "https://hooks.slack.com/actions/2"
         )
 
     async def test_every_message_reaches_the_agent(self, frontend, monkeypatch):
@@ -5977,10 +6001,10 @@ class TestDeleteEphemeral:
         with patch(
             "claude_on_the_fly.slack.aiohttp.ClientSession", return_value=mock_ctx
         ):
-            await frontend._delete_ephemeral("https://hooks.slack.test/actions/1")
+            await frontend._delete_ephemeral("https://hooks.slack.com/actions/1")
 
         assert mock_session.post.call_args.args[0] == (
-            "https://hooks.slack.test/actions/1"
+            "https://hooks.slack.com/actions/1"
         )
         assert mock_session.post.call_args.kwargs["json"] == {"delete_original": True}
 
@@ -5995,7 +6019,7 @@ class TestDeleteEphemeral:
             ),
             caplog.at_level("WARNING", logger="claude_on_the_fly.slack"),
         ):
-            await frontend._delete_ephemeral("https://hooks.slack.test/actions/1")
+            await frontend._delete_ephemeral("https://hooks.slack.com/actions/1")
 
         logged = "\n".join(r.getMessage() for r in caplog.records)
         assert "500" in logged
@@ -6011,7 +6035,7 @@ class TestDeleteEphemeral:
             ),
             caplog.at_level("WARNING", logger="claude_on_the_fly.slack"),
         ):
-            await frontend._delete_ephemeral("https://hooks.slack.test/actions/1")
+            await frontend._delete_ephemeral("https://hooks.slack.com/actions/1")
 
         assert "could not reach response_url" in "\n".join(
             r.getMessage() for r in caplog.records
@@ -6397,7 +6421,8 @@ class TestBotPolicies:
         )
         with caplog.at_level("ERROR", logger="claude_on_the_fly.slack"):
             for _ in range(5):
-                assert frontend._bot_policy("B1") is None
+                policy = frontend._bot_policy("B1")
+                assert policy is not None and policy.mode == "invalid"
         assert caplog.text.count("unknown mode") == 1
 
     def test_missing_policy_uses_normal_trusted_behavior(
@@ -6406,12 +6431,13 @@ class TestBotPolicies:
         operator_settings.write_text("slack: {}\n")
         assert frontend._bot_policy("B1") is None
 
-    def test_non_mapping_policy_table_is_ignored_visibly(
+    def test_non_mapping_policy_table_drops_visibly(
         self, frontend, operator_settings, caplog
     ):
         operator_settings.write_text("slack:\n  bot_policies: []\n")
         with caplog.at_level("ERROR", logger="claude_on_the_fly.slack"):
-            assert frontend._bot_policy("B1") is None
+            policy = frontend._bot_policy("B1")
+        assert policy is not None and policy.mode == "invalid"
         assert "expected a mapping" in caplog.text
 
 
@@ -6971,7 +6997,16 @@ async def _ingest_pair(tmp_path: Path, plain: dict, broadcast: dict, **kwargs):
 def _assert_same_dispatch_with_preserved_subtype(plain, broadcast):
     plain_call = plain._on_message.await_args
     broadcast_call = broadcast._on_message.await_args
-    assert broadcast_call.args == plain_call.args
+    # Thread context is fenced with a random nonce; normalize it away.
+    import re as _re
+
+    def _norm(args):
+        return tuple(
+            _re.sub(r'id="[0-9a-f]+"', 'id="NONCE"', a) if isinstance(a, str) else a
+            for a in args
+        )
+
+    assert _norm(broadcast_call.args) == _norm(plain_call.args)
     plain_source = plain_call.kwargs["source_event"]
     broadcast_source = broadcast_call.kwargs["source_event"]
     assert broadcast_source.subtype == "thread_broadcast"
@@ -7159,18 +7194,30 @@ class TestABotsThreadBroadcastIsABotReply:
         ]
         assert len(drops) == 2
 
-    async def test_a_broadcast_with_a_user_stays_on_the_person_path(self, tmp_path):
-        """A person, or an app bot posting with its own bot-user id, has a
-        `user`; that broadcast is the plain reply of that user, bot_id or not."""
+    async def test_a_broadcast_with_a_user_is_still_a_bot_post(self, tmp_path):
+        """An app bot posting with its own bot-user id carries both `user`
+        and `bot_id`. The bot identity decides: an untrusted bot is refused
+        on the plain reply and the broadcast alike, even though the `user`
+        riding along is an allowed sender -- otherwise any app could borrow
+        an allowed user's id to walk past the trusted-bot list."""
         plain = _thread_reply("U_ALLOWED", "<@U_SELF> please check", broadcast=False)
         cast = _thread_reply("U_ALLOWED", "<@U_SELF> please check", broadcast=True)
         plain["bot_id"] = cast["bot_id"] = "B_APP"
         plain_fe, broadcast_fe = await _ingest_pair(tmp_path, plain, cast)
-        chat_id = _session_key("C1", "100.0")
+        plain_fe._on_message.assert_not_awaited()
+        broadcast_fe._on_message.assert_not_awaited()
+
+        # Trusted, the same pair dispatches like any trusted bot post,
+        # plain and broadcast alike.
+        plain = _thread_reply("U_ALLOWED", "<@U_SELF> please check", broadcast=False)
+        cast = _thread_reply("U_ALLOWED", "<@U_SELF> please check", broadcast=True)
+        plain["bot_id"] = cast["bot_id"] = "B_APP"
+        plain_fe, broadcast_fe = await _ingest_pair(
+            tmp_path / "trusted", plain, cast, allowed_bot_ids={"B_APP"}
+        )
         plain_fe._on_message.assert_awaited_once()
         broadcast_fe._on_message.assert_awaited_once()
         _assert_same_dispatch_with_preserved_subtype(plain_fe, broadcast_fe)
-        assert broadcast_fe.sender_identity(chat_id) == "U_ALLOWED"
 
 
 class TestSetStatusWithoutAThread:
@@ -7501,6 +7548,9 @@ class TestJobQueueAcknowledgement:
             "user": "U_ALLOWED",
             "ts": "1785382860.1",
             "channel": "C1",
+            # A DM: a channel message would need an @mention before the job
+            # trigger is even read, and a missing kind is dropped outright.
+            "channel_type": "im",
         }
 
     async def test_a_live_worker_gets_the_confident_promise(self, frontend):
@@ -8519,7 +8569,7 @@ class TestCatchupReviewFixes:
         await frontend._ingest_event(dict(event))
 
         frontend._orchestrator.abort.assert_awaited_once()
-        assert event["ts"] in frontend._processed_ts
+        assert f"D1:{event['ts']}" in frontend._processed_ts
         assert frontend._active_channels["D1"] == event["ts"]
 
     async def test_a_gated_message_moves_the_position_but_stays_unprocessed(
@@ -8674,11 +8724,11 @@ class TestButtonPressLedger:
             "api_app_id": "A1",
             "user": {"id": user_id, "name": "hoss"},
             "channel": {"id": "C1"},
-            "response_url": "https://hooks.slack.test/actions/9",
+            "response_url": "https://hooks.slack.com/actions/9",
             "message": {
                 "ts": message_ts,
                 "thread_ts": "t1",
-                "user": "U_BOT",
+                "user": "U_SELF",
                 "bot_id": "B1",
                 "text": "hello",
                 "blocks": [
@@ -8746,7 +8796,7 @@ class TestButtonPressLedger:
             "channel": "C1",
             "message_ts": "99.1",
             "thread_ts": "t1",
-            "message_user": "U_BOT",
+            "message_user": "U_SELF",
             "message_bot_id": "B1",
             "block_id": "menu-a",
             "action_id": "cotf-sugg:0",
@@ -8755,10 +8805,15 @@ class TestButtonPressLedger:
         }
 
     async def test_the_presser_comes_from_the_payload_user(self, frontend):
+        # The menu is ours (its bot_id is this app's), but neither the
+        # message author nor the bot is the presser: the ledger names the
+        # payload user who tapped.
+        frontend._own_bot_id = "B1"
         body = self._press()
         body["message"]["user"] = "U_SOMEONE_ELSE"
         await frontend._on_suggestion_action(body)
         assert self._lines()[0]["user_id"] == "U_ALLOWED"
+        assert self._lines()[0]["message_user"] == "U_SOMEONE_ELSE"
 
     async def test_a_disallowed_presser_writes_no_line(self, frontend):
         await frontend._on_suggestion_action(self._press(user_id="U_STRANGER"))
@@ -8787,7 +8842,7 @@ class TestButtonPressLedger:
             "[action-ts: 100.9] [user: U_ALLOWED]"
         ]
         frontend._respond_ephemeral.assert_awaited_once_with(
-            "https://hooks.slack.test/actions/9", NOT_COUNTED_DUPLICATE
+            "https://hooks.slack.com/actions/9", NOT_COUNTED_DUPLICATE
         )
 
     async def test_a_duplicate_after_a_restart_is_dropped(self, frontend, caplog):
@@ -8966,7 +9021,7 @@ class TestButtonPressLedger:
             "[block-id: menu-a] [action-ts: 100.2] [user: U_ALLOWED]"
         ]
         frontend._respond_ephemeral.assert_awaited_once_with(
-            "https://hooks.slack.test/actions/9", NOT_COUNTED_UNRECORDED
+            "https://hooks.slack.com/actions/9", NOT_COUNTED_UNRECORDED
         )
 
     async def test_an_unrecorded_press_never_shows_a_check(self, frontend):
@@ -9198,10 +9253,10 @@ class TestRespondEphemeral:
             "claude_on_the_fly.slack.aiohttp.ClientSession", return_value=mock_ctx
         ):
             await frontend._respond_ephemeral(
-                "https://hooks.slack.test/actions/1", "a line"
+                "https://hooks.slack.com/actions/1", "a line"
             )
         assert mock_session.post.call_args.args[0] == (
-            "https://hooks.slack.test/actions/1"
+            "https://hooks.slack.com/actions/1"
         )
         assert mock_session.post.call_args.kwargs["json"] == {
             "response_type": "ephemeral",
@@ -9217,7 +9272,7 @@ class TestRespondEphemeral:
             ),
             caplog.at_level("WARNING", logger="claude_on_the_fly.slack"),
         ):
-            await frontend._respond_ephemeral("https://hooks.slack.test/a/1", "x")
+            await frontend._respond_ephemeral("https://hooks.slack.com/a/1", "x")
         assert "404" in caplog.text and "expired_url" in caplog.text
 
     async def test_a_dead_response_url_is_logged_not_raised(self, frontend, caplog):
@@ -9228,7 +9283,7 @@ class TestRespondEphemeral:
             ),
             caplog.at_level("WARNING", logger="claude_on_the_fly.slack"),
         ):
-            await frontend._respond_ephemeral("https://hooks.slack.test/a/1", "x")
+            await frontend._respond_ephemeral("https://hooks.slack.com/a/1", "x")
         assert "respond_ephemeral: could not reach response_url" in caplog.text
 
     async def test_a_missing_response_url_is_logged(self, frontend, caplog):

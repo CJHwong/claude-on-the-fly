@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyyaml>=6.0"]
+# dependencies = ["pyyaml==6.0.3"]
 # ///
 """Pick the cotf sessions most likely to hold a skill lesson.
 
