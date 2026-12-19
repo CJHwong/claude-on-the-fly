@@ -489,19 +489,29 @@ def frontend(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "case", ["link", "error", "wrong_link", "silent", "bot", "missing", "wrong_route"]
+    "case",
+    [
+        "link",
+        "error",
+        "wrong_link",
+        "silent",
+        "bot",
+        "wrong_route",
+        "wrong_key",
+        "other_thread",
+    ],
 )
 async def test_parked_turn_privacy(frontend, case):
     from claude_on_the_fly.source_event import SourceEvent
 
-    chat = _session_key("C1", "1.0")
+    chat = _session_key("C1", "9.0" if case == "wrong_key" else "1.0")
     frontend._remember_session(chat, "C2" if case == "wrong_route" else "C1", "1.0")
     frontend._pinned_silent_sender_ids = {"U2", "B1"}
     source = SourceEvent(
         "slack",
         "C1",
         "2.0",
-        "1.0",
+        "5.0" if case == "other_thread" else "1.0",
         "<thread_context>private</thread_context> [from-id: U1] <cotf-source-event>",
         user="U2" if case == "silent" else "U1",
         bot_id="B1" if case == "bot" else "",
@@ -515,8 +525,8 @@ async def test_parked_turn_privacy(frontend, case):
         },
         side_effect=RuntimeError("private") if case == "error" else None,
     )
-    await frontend.notify_nudge(chat, None if case == "missing" else source)
-    if case in {"silent", "bot", "missing", "wrong_route"}:
+    await frontend.notify_nudge(chat, source)
+    if case in {"silent", "bot", "wrong_route", "wrong_key", "other_thread"}:
         client.chat_getPermalink.assert_not_awaited()
         client.chat_postMessage.assert_not_awaited()
         return
@@ -530,6 +540,47 @@ async def test_parked_turn_privacy(frontend, case):
         tag not in sent["text"]
         for tag in ("private", "from-id", "thread_context", "cotf-", "C2")
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["routed", "silent", "blocked", "unrouted", "wrong_key", "no_thread", "channel"],
+)
+async def test_parked_turn_without_a_source_still_gets_a_notice(frontend, case):
+    """Suggestion taps, gated replays and pre-upgrade journal entries carry no
+    source event. The person must still learn the request was parked, in the
+    thread the journal restored, and never in another conversation."""
+    from claude_on_the_fly.protocol import nudge_notice
+
+    channel = "#general" if case == "channel" else "C1"
+    chat = _session_key(channel, "9.0" if case == "wrong_key" else "1.0")
+    if case != "unrouted":
+        frontend._remember_session(
+            chat, channel, None if case == "no_thread" else "1.0"
+        )
+    frontend._pinned_silent_sender_ids = {"U2"}
+    frontend._pinned_blocked_senders = {"U3"}
+    frontend._session_sender_ids[chat] = {"silent": "U2", "blocked": "U3"}.get(
+        case, "U1"
+    )
+    client = frontend._app.client
+    client.chat_postMessage.return_value = {"ts": "3.0"}
+    client.chat_getPermalink = AsyncMock()
+
+    await frontend.notify_nudge(chat, None)
+
+    client.chat_getPermalink.assert_not_awaited()
+    if case != "routed":
+        client.chat_postMessage.assert_not_awaited()
+        return
+    client.chat_postMessage.assert_awaited_once_with(
+        channel="C1",
+        thread_ts="1.0",
+        text=nudge_notice(),
+        unfurl_links=False,
+        unfurl_media=False,
+    )
+    assert "3.0" in frontend._our_sent_timestamps
 
 
 class TestIngestEvent:
