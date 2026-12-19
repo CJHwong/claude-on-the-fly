@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 from collections.abc import AsyncGenerator, Mapping
 from pathlib import Path
+from typing import Any
 
 from claude_on_the_fly import (
     approvals,
@@ -73,6 +75,13 @@ class JobBrokers:
         self._lock = asyncio.Lock()
         self._credentials = None  # broker.Broker (legacy) or brokerd.RemoteBroker
         self._commands: commands.CommandBroker | None = None
+        # What the running set was built from (`sandbox_ops.services_fingerprint`).
+        # None until something was built.
+        self._fingerprint: str | None = None
+        # Jobs running on each command broker, by id, and the replaced sets
+        # still in use. A replaced set stops when its last job ends.
+        self._leases: dict[int, int] = {}
+        self._retired: list[tuple[Any, commands.CommandBroker]] = []
         # One ask budget for every broker this worker builds, mirroring
         # the chat daemon. The gate denies without asking, so the budget
         # is belt to that braces: if a future gate here ever asks, the
@@ -85,6 +94,7 @@ class JobBrokers:
         policy = sandbox_routes.policy()
         mode = policy.shell_mode() if scheduler else policy.worker_mode()
         with sandbox_routes.use(mode, self.urls, shell=scheduler):
+            self._fingerprint = sandbox_ops.services_fingerprint()
             await self._start()
 
     async def _start(self) -> None:
@@ -147,7 +157,15 @@ class JobBrokers:
                 )
                 raise sandbox.SandboxUnavailable(str(exc)) from exc
 
+    def _stale(self) -> bool:
+        return (
+            self._fingerprint is not None
+            and self._fingerprint != sandbox_ops.services_fingerprint()
+        )
+
     def _missing(self) -> bool:
+        if self._stale():
+            return True
         if not sandbox.enabled():
             return False
         if self._commands is None:
@@ -155,20 +173,49 @@ class JobBrokers:
         return sandbox.mode() == "jail" and not self._jail_verified
 
     async def _build(self) -> None:
-        if self._commands is None:
-            # A broker started for the codex ChatGPT login alone is replaced by
-            # the full set; it stays if the full set cannot be built.
-            login_only, self._credentials = self._credentials, None
-            try:
-                await self._start()
-            except Exception:
-                self._credentials = login_only
-                raise
-            if login_only is not None:
-                await login_only.stop()
+        if self._commands is None or self._stale():
+            await self._replace()
         if sandbox.mode() == "jail" and not self._jail_verified:
             await sandbox.verify_boundary()
             self._jail_verified = True
+
+    async def _replace(self) -> None:
+        """Build a fresh set from the file; running jobs keep the old one.
+
+        Also replaces a broker started for the codex ChatGPT login alone. A
+        failed build leaves the old set, its routes and its endpoint in place.
+        """
+        fingerprint = sandbox_ops.services_fingerprint()
+        old = (self._credentials, self._commands)
+        self._credentials, self._commands = None, None
+        try:
+            with sandbox_ops.restore_published_on_failure(self.urls):
+                await self._start()
+        except Exception:
+            self._credentials, self._commands = old
+            raise
+        self._fingerprint = fingerprint
+        await self._retire(*old)
+
+    async def _retire(
+        self, credentials: Any, command_broker: commands.CommandBroker | None
+    ) -> None:
+        if command_broker is not None and self._leases.get(id(command_broker)):
+            self._retired.append((credentials, command_broker))
+            return
+        await sandbox_ops.stop_replaced(
+            functools.partial(_stop_set, credentials, command_broker)
+        )
+
+    async def _release(self, command_broker: commands.CommandBroker) -> None:
+        key = id(command_broker)
+        self._leases[key] -= 1
+        if self._leases[key] > 0:
+            return
+        del self._leases[key]
+        for held in [h for h in self._retired if h[1] is command_broker]:
+            self._retired.remove(held)
+            await sandbox_ops.stop_replaced(functools.partial(_stop_set, *held))
 
     @property
     def command_broker(self) -> commands.CommandBroker | None:
@@ -180,6 +227,9 @@ class JobBrokers:
 
     async def stop(self) -> None:
         self.urls.clear()
+        retired, self._retired = self._retired, []
+        for held in retired:
+            await _stop_set(*held)
         if self._commands is not None:
             await self._commands.stop()
             self._commands = None
@@ -209,6 +259,9 @@ class JobBrokers:
         proxy: egress.EgressProxy | None = None
         token: str | None = None
         relay: sandbox.SessionRelay | None = None
+        # Held until the job ends, so an edit-driven rebuild cannot stop the
+        # broker that issued this job's token while the job still runs.
+        self._leases[id(command_broker)] = self._leases.get(id(command_broker), 0) + 1
         try:
             if sandbox.egress_proxy_enabled():
                 label = f"job {key}"
@@ -247,3 +300,11 @@ class JobBrokers:
                 # above and this egress token are the pair.)
                 proxy.revoke_token()
                 await proxy.stop()
+            await self._release(command_broker)
+
+
+async def _stop_set(credentials: Any, command_broker: Any) -> None:
+    if command_broker is not None:
+        await command_broker.stop()
+    if credentials is not None:
+        await credentials.stop()

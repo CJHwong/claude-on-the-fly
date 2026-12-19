@@ -61,9 +61,7 @@ def use(account: Account | None, *, mode: str | None = None) -> Generator[None]:
         _CURRENT.reset(token)
 
 
-def _configuration(section: str, *, startup: bool = True) -> dict:
-    if startup and section == "accounts" and section in settings._STARTUP_VALUES:
-        return cast("dict[str, Any]", settings.startup_value(section, {}))
+def _configuration(section: str) -> dict:
     path = settings.operator_settings()
     if not path.is_file():
         return {}

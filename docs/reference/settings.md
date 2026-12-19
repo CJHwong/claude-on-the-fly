@@ -48,19 +48,23 @@ migration window. See the [`security` reference](config-yaml.md#security).
 
 | Setting | Restart | Reason |
 |---|---|---|
-| `accounts` | Chat and jobs daemons | Account profiles and credential broker routes are constructed at startup |
 | `extensions` | Chat and jobs daemons | Hooks are imported and bound once, at startup |
-| `commands` | Chat, jobs and sandboxed cron | PATH shims and command broker are constructed once |
 | `slack.slash_command` | Slack daemon | Registered with Slack at startup |
 | `slack.job_command` | Slack daemon | Trigger and producer queue are constructed together |
 | `jobs.queue_kind` | Slack and jobs daemons | Producer and worker must use the same adapter |
-| `agent.codex.chatgpt_via_broker` | Chat and jobs daemons | Adds a route to the credential broker, which is built once |
 | `broker.privsep` | Chat and jobs daemons | Decides whether credentials live in `cotf-brokerd` or in the frontend process; brokers are constructed once either way |
-| `policy.mode` | Chat and jobs daemons | Observe/enforce is decided when the gate is constructed |
 
 The chat frontend reports changes represented by `settings.RESTART_REQUIRED` on the
 next turn. The jobs worker cannot post that notice; restart it explicitly after editing
 worker settings.
+
+`commands`, `accounts`, `agent.codex.chatgpt_via_broker` and `policy.mode` are not
+restart-required. All four are built into the brokers when they start. After an
+edit, the next turn, job or sandboxed cron command builds a fresh broker set from
+the file. Turns already running keep the old set, which stops when the last of
+them ends. If the fresh set cannot be built, that turn is refused and the old set
+keeps running. Approval grants held in `cotf-brokerd` do not carry over to the
+fresh set.
 
 ## Startup-only controls
 

@@ -60,7 +60,7 @@ The YAML file contains profile paths and account aliases only.
 A channel rule wins over a user rule. The backend default applies when neither rule matches.
 A user rule uses the person who starts the conversation.
 The selected account and its fallback list stay with that conversation through replies, resume, and daemon restarts.
-Routing edits apply to new conversations. Account definition edits require another restart.
+Routing edits apply to new conversations. Account definition edits apply from the next turn or job.
 
 `home: null` leaves Claude's `CLAUDE_CONFIG_DIR` unset and selects `~/.codex` authentication for Codex.
 An account's optional `mode` and `model` override the existing backend settings.

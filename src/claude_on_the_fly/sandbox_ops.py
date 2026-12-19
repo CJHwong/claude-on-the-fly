@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import sys
 import time
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
 from claude_on_the_fly import sandbox_routes as routes
@@ -34,6 +36,82 @@ def digest(value: object) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, default=str).encode()
     ).hexdigest()
+
+
+def services_fingerprint() -> str:
+    """What the brokers bake in when they start, as one digest.
+
+    The tool list and its policy shims, the account routes and the codex login
+    route all reach the brokers at spawn. A daemon builds a fresh set when this
+    changes; see `orchestrator.SandboxServices` and `jobs.brokers.JobBrokers`.
+    """
+    # Raw values, not validated ones: a typo must change the digest and fail in
+    # the build or account selection, where it refuses the turn, not here.
+    return digest(
+        [
+            settings.bundled("commands"),
+            settings.value("commands"),
+            _section_or_error("accounts"),
+            settings.value("agent.codex.chatgpt_via_broker"),
+            settings.get("COTF_POLICY_MODE", ""),
+            settings.operator("policy"),
+        ]
+    )
+
+
+def _section_or_error(name: str) -> object:
+    """The section, or the error that reading it raised.
+
+    A broken section still changes the digest, so the next turn rebuilds and is
+    refused there, by the code that actually needs the section.
+    """
+    try:
+        return settings.operator(name)
+    except settings.SettingsError as exc:
+        return f"unreadable: {exc}"
+
+
+def _published_env() -> dict[str, str]:
+    from claude_on_the_fly import commands
+
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key.endswith("_BASE_URL") or key == commands.ENDPOINT_ENV
+    }
+
+
+@contextlib.contextmanager
+def restore_published_on_failure(urls: dict[str, str]) -> Iterator[None]:
+    """Put the old set's endpoints back if building a new set fails.
+
+    A build publishes into the same route table and daemon environment the
+    running set uses, before it can fail. Turns still on the old set would
+    otherwise be left pointing at a broker that never came up.
+    """
+    saved_urls = dict(urls)
+    saved_env = _published_env()
+    try:
+        yield
+    except BaseException:
+        urls.clear()
+        urls.update(saved_urls)
+        for key in _published_env().keys() - saved_env.keys():
+            os.environ.pop(key, None)
+        os.environ.update(saved_env)
+        raise
+
+
+async def stop_replaced(stop: Callable[[], Awaitable[None]]) -> None:
+    """Stop a replaced broker set; a failure is logged, not raised.
+
+    It runs in the cleanup of whichever turn or job held the set last, and that
+    turn's result must not be lost to a socket that would not close.
+    """
+    try:
+        await stop()
+    except Exception:
+        logger.exception("sandbox: could not stop a replaced broker set")
 
 
 def directory() -> Path:
@@ -102,8 +180,8 @@ def stamp(target: Target, *, shell: bool = False) -> dict:
                 profile.raw if profile else None,
                 sandbox.egress_mode(),
                 settings.bundled("commands"),
-                settings.startup_value("commands"),
-                settings.startup_value("agent.codex.chatgpt_via_broker"),
+                settings.value("commands"),
+                settings.value("agent.codex.chatgpt_via_broker"),
             ]
         )
     return value

@@ -3523,12 +3523,12 @@ class TestConfigRestartNotice:
         operator_settings.write_text("broker:\n  privsep: legacy\n")
         await orch._report_config_restarts(7)
         operator_settings.write_text(
-            "broker:\n  privsep: legacy\ncommands:\n  tools: []\n"
+            "broker:\n  privsep: legacy\nextensions:\n  intake: []\n"
         )
         await orch._report_config_restarts(7)
 
         assert len(frontend.sent) == 2
-        assert "commands" in frontend.sent[1][1].body
+        assert "extensions" in frontend.sent[1][1].body
 
     async def test_reverting_the_edit_clears_the_notice(
         self, frontend: StubFrontend, operator_settings

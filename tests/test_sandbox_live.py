@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from claude_on_the_fly import sandbox, sandbox_routes, settings
+from claude_on_the_fly import sandbox, sandbox_ops, sandbox_routes, settings
 
 
 @pytest.fixture(autouse=True)
@@ -77,6 +77,7 @@ from claude_on_the_fly.orchestrator import (  # noqa: E402
     GlobalApprovalBudget,
     Orchestrator,
     SandboxServices,
+    ServiceSet,
     Turn,
 )
 from tests.test_orchestrator import StubFrontend  # noqa: E402
@@ -234,7 +235,7 @@ async def test_a_login_only_broker_is_replaced_by_the_full_set(
     services = SandboxServices(
         StubFrontend(), GlobalApprovalBudget(), {}, on_built=built.append
     )
-    services.broker = login_only
+    services._install(ServiceSet(login_only, None, sandbox_ops.services_fingerprint()))
     operator_settings.write_text("sandbox:\n  mode: env\n")
     token = sandbox.pin_turn()
     try:
@@ -250,11 +251,10 @@ async def test_a_login_only_broker_is_replaced_by_the_full_set(
 async def test_the_daemon_stop_revokes_every_service(operator_settings, monkeypatch):
     operator_settings.write_text("sandbox:\n  mode: env\n")
     services = SandboxServices(StubFrontend(), GlobalApprovalBudget(), {})
-    services.broker, services.egress, services.commands = (
-        MagicMock(stop=AsyncMock()),
-        MagicMock(close_all=AsyncMock()),
-        MagicMock(stop=AsyncMock()),
+    services._install(
+        ServiceSet(MagicMock(stop=AsyncMock()), MagicMock(stop=AsyncMock()), "")
     )
+    services.egress = MagicMock(close_all=AsyncMock())
     await services.stop()
     services.broker.stop.assert_awaited_once()
     services.egress.close_all.assert_awaited_once()

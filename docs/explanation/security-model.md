@@ -331,8 +331,7 @@ are stated here rather than left to a prompt a persona might not repeat.
 Start from `policy.mode: observe` on an existing install (new installs seed
 `enforce`): observe logs what enforcement would change while the legacy
 sections decide. Read those log lines, fix the entries, then set
-`policy.mode: enforce` and restart — mode is restart-required, entry edits
-apply next turn. Enforce applies the stricter of legacy and policy; policy can
+`policy.mode: enforce`. Both the mode and entry edits apply from the next turn. Enforce applies the stricter of legacy and policy; policy can
 only narrow, never widen a legacy refusal. A denied tool is not shimmed into
 the agent's PATH at all. Malformed entries raise in enforce mode and only log
 in observe mode, which is exactly why observe is a migration step, not a

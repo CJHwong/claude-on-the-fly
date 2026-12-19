@@ -472,13 +472,8 @@ def _is_regular_file(path: Path) -> bool:
 # names them rather than leaving an operator to wonder why their edit did nothing.
 # Dotted paths address one field; a bare name covers a whole section.
 RESTART_REQUIRED = (
-    "accounts",
     # Hooks are imported and bound to the frontend once, at startup.
     "extensions",
-    # Adds a route to the credential broker, which is built once.
-    "agent.codex.chatgpt_via_broker",
-    # PATH shims, written once into the agent's environment.
-    "commands",
     # Registered with Slack at startup. An edit that took effect locally would point
     # the daemon at a command nothing is listening for.
     "slack.slash_command",
@@ -488,7 +483,6 @@ RESTART_REQUIRED = (
     # Decides whether credentials live in brokerd or in this process;
     # the brokers are constructed once at startup either way.
     "broker.privsep",
-    "policy.mode",
 )
 
 
@@ -1352,10 +1346,7 @@ def _remember_restart_state() -> None:
     """Record what the restart-required fields were at startup."""
     global _RESTART_STATE, _STARTUP_VALUES
     _RESTART_STATE = _restart_state()
-    from claude_on_the_fly import accounts
-
     _STARTUP_VALUES = {path: _current_value(path) for path in RESTART_REQUIRED}
-    _STARTUP_VALUES["accounts"] = accounts._configuration("accounts", startup=False)
 
 
 def _current_value(path: str) -> object:
@@ -1366,8 +1357,14 @@ def _current_value(path: str) -> object:
         if override is not None:
             return override
     section, _, key = path.partition(".")
-    merged = {**bundled(section), **operator(section)}
-    return copy.deepcopy(merged.get(key) if key else merged)
+    if not key:
+        return copy.deepcopy({**bundled(section), **operator(section)})
+    # The key can itself be dotted (`agent.codex.chatgpt_via_broker`), so dig
+    # each document rather than look the remainder up as one key.
+    found = _dig(operator(section), key)
+    if found is None:
+        found = _dig(bundled(section), key)
+    return copy.deepcopy(found)
 
 
 def value(path: str, default: object = None) -> object:

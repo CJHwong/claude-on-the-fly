@@ -25,8 +25,9 @@ without a broker endpoint there is no replacement credential path.
 
 ## A brokered command is missing
 
-The executable must be on the daemon's PATH at startup, the tool must be under
-`commands.tools`, and the chat daemon must be restarted after changes.
+The executable must be on the daemon's PATH at startup, and the tool must be under
+`commands.tools`. An edit applies from the next turn. If it does not, the daemon
+log says why the fresh broker set could not be built.
 
 ## Approval prompts do not arrive
 

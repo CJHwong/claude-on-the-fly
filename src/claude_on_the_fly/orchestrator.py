@@ -12,6 +12,7 @@ import signal
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -656,6 +657,9 @@ class SessionPermissions:
         existing = self._services.get(chat_id)
         if existing is not None and existing[0] == session:
             existing[1].rotate_token()
+            # The brokers are rebuilt after an edit to what they bake in, and
+            # the old brokerd stops; a service made before that follows along.
+            existing[1].brokerd_client = self.brokerd_client
 
     def end_turn(self, chat_id: int, session: str) -> None:
         """Revoke the turn's permission token between turns."""
@@ -699,6 +703,29 @@ class SessionPermissions:
         self._services.clear()
 
 
+@dataclass(eq=False)
+class ServiceSet:
+    """One build of the brokers, and how many running turns hold it."""
+
+    broker: broker.Broker | None
+    commands: commands.CommandBroker | None
+    fingerprint: str
+    leases: int = 0
+
+    async def stop(self) -> None:
+        if self.commands is not None:
+            await self.commands.stop()
+        if self.broker is not None:
+            await self.broker.stop()
+
+
+# The service set this turn started on, so its command token comes from and
+# goes back to the broker that issued it even if a later turn swaps the set.
+_TURN_SERVICES: ContextVar[ServiceSet | None] = ContextVar(
+    "turn_services", default=None
+)
+
+
 class SandboxServices:
     """The chat daemon's sandbox services, built when a turn first needs them.
 
@@ -724,18 +751,47 @@ class SandboxServices:
         self._global_budget = global_budget
         self.urls = urls
         self._on_built = on_built
-        self.broker: broker.Broker | None = None
         self.egress: SessionEgress | None = None
+        # The current set's brokers, kept in step with `_current` by `_install`.
+        self.broker: broker.Broker | None = None
         self.commands: commands.CommandBroker | None = None
+        self._current: ServiceSet | None = None
+        # Replaced sets that a running turn still holds. Each stops when its
+        # last turn ends.
+        self._retired: list[ServiceSet] = []
         self._jail_verified = False
         self._lock = asyncio.Lock()
+
+    def _install(self, held: ServiceSet) -> None:
+        self._current = held
+        self.broker, self.commands = held.broker, held.commands
 
     async def start(self, route_mode: str | None) -> None:
         """Build what the start-up routes need, as the daemon always did."""
         with sandbox_routes.use(route_mode, self.urls):
+            fingerprint = sandbox_ops.services_fingerprint()
             built = await _start_sandbox(self._frontend, self._global_budget)
-            self.broker, self.egress, self.commands = built
+            self._install(ServiceSet(built[0], built[2], fingerprint))
+            self.egress = built[1]
             self._jail_verified = sandbox.mode() == "jail"
+
+    async def acquire(self, route_mode: str | None) -> ServiceSet | None:
+        """Build what this turn needs, and hold that set until `release`.
+
+        Raises `sandbox.SandboxUnavailable` when it cannot be built or verified.
+        """
+        await self.ensure(route_mode)
+        held = self._current
+        if held is not None:
+            held.leases += 1
+        return held
+
+    async def release(self, held: ServiceSet | None) -> None:
+        """Let go of a turn's set; a replaced set stops with its last turn."""
+        if held is None:
+            return
+        held.leases -= 1
+        await self._stop_idle()
 
     async def ensure(self, route_mode: str | None) -> None:
         """Make the services this turn's pinned mode needs exist.
@@ -755,7 +811,16 @@ class SandboxServices:
                 )
                 raise sandbox.SandboxUnavailable(str(exc)) from exc
 
+    def _stale(self) -> bool:
+        built = self._current
+        return (
+            built is not None
+            and built.fingerprint != sandbox_ops.services_fingerprint()
+        )
+
     def _missing(self) -> bool:
+        if self._stale():
+            return True
         if not sandbox.enabled():
             return False
         if self.commands is None:
@@ -763,29 +828,51 @@ class SandboxServices:
         return sandbox.mode() == "jail" and not self._jail_verified
 
     async def _build(self, route_mode: str | None) -> None:
-        with sandbox_routes.use(route_mode, self.urls):
-            if self.commands is None:
-                # A broker started for the codex ChatGPT login alone is
-                # replaced by the full set, not run beside it.
-                login_only = self.broker
-                self.broker, self.egress, self.commands = await _start_sandbox(
-                    self._frontend, self._global_budget
-                )
-                if login_only is not None:
-                    await login_only.stop()
-                self._on_built(self)
+        with (
+            sandbox_ops.restore_published_on_failure(self.urls),
+            sandbox_routes.use(route_mode, self.urls),
+        ):
+            if self.commands is None or self._stale():
+                await self._replace()
             else:
                 await sandbox.verify_boundary()
             self._jail_verified = self._jail_verified or sandbox.mode() == "jail"
+
+    async def _replace(self) -> None:
+        """Build a fresh set from the file; turns already running keep theirs.
+
+        Covers both a first build after a mode switch and a swap after an edit
+        to what the brokers bake in (tools, accounts, the codex login route,
+        policy shims). A failed build raises and leaves the running set alone.
+        """
+        fingerprint = sandbox_ops.services_fingerprint()
+        built_broker, built_egress, built_commands = await _start_sandbox(
+            self._frontend, self._global_budget
+        )
+        if self._current is not None:
+            self._retired.append(self._current)
+            logger.info("sandbox: services rebuilt after a settings edit")
+        self._install(ServiceSet(built_broker, built_commands, fingerprint))
+        # Per-chat proxies and their grants do not depend on what changed.
+        self.egress = self.egress or built_egress
+        await self._stop_idle()
+        self._on_built(self)
+
+    async def _stop_idle(self) -> None:
+        idle = [held for held in self._retired if held.leases <= 0]
+        self._retired = [held for held in self._retired if held.leases > 0]
+        for held in idle:
+            await sandbox_ops.stop_replaced(held.stop)
 
     async def stop(self) -> None:
         """Revoke every route out of the sandbox at once."""
         if self.egress is not None:
             await self.egress.close_all()
-        if self.commands is not None:
-            await self.commands.stop()
-        if self.broker is not None:
-            await self.broker.stop()
+        held_sets = [*self._retired, self._current]
+        self._retired = []
+        for held in held_sets:
+            if held is not None:
+                await held.stop()
 
 
 class Orchestrator:
@@ -831,7 +918,7 @@ class Orchestrator:
         self._commands = command_broker
         self._sandbox_urls: dict[str, str] = {}
         # The daemon's lazily built set. When present, a turn makes sure the
-        # services its mode needs exist before it spawns (see `_ensure_sandbox`).
+        # services its mode needs exist before it spawns (see `_acquire_sandbox`).
         self._services = sandbox_services
         if sandbox_services is not None:
             self._sandbox_urls = sandbox_services.urls
@@ -1460,11 +1547,12 @@ class Orchestrator:
             await self._refuse_unsandboxed(chat_id, turn, exc)
             return
         try:
-            await self._ensure_sandbox(route_mode)
+            held = await self._acquire_sandbox(route_mode)
         except sandbox.SandboxUnavailable as exc:
             sandbox.reset_turn(sandbox_token)
             await self._refuse_unsandboxed(chat_id, turn, exc)
             return
+        services_token = _TURN_SERVICES.set(held)
         try:
             logger.info(
                 "chat: platform=%s chat=%s sandbox=%s",
@@ -1474,7 +1562,9 @@ class Orchestrator:
             )
             await self._process_with_account(chat_id, turn)
         finally:
+            _TURN_SERVICES.reset(services_token)
             sandbox.reset_turn(sandbox_token)
+            await self._release_sandbox(held)
 
     async def _refuse_unsandboxed(
         self, chat_id: int, turn: Turn, exc: Exception
@@ -1498,16 +1588,27 @@ class Orchestrator:
     def _sync_services(self) -> None:
         services = self._services
         assert services is not None  # callers check first
-        # Only ever from None to built, so a concurrent turn never sees one go.
+        # Egress is only ever from None to built. A turn's command broker comes
+        # from the set it holds (`_turn_commands`), never from this attribute.
         self._egress = services.egress or self._egress
-        self._commands = services.commands or self._commands
+        self._commands = services.commands
 
-    async def _ensure_sandbox(self, route_mode: str | None) -> None:
-        """Build what this turn's pinned sandbox mode needs, or raise."""
+    async def _acquire_sandbox(self, route_mode: str | None) -> ServiceSet | None:
+        """Build what this turn's pinned sandbox mode needs and hold it, or raise."""
         if self._services is None:
-            return
-        await self._services.ensure(route_mode)
+            return None
+        held = await self._services.acquire(route_mode)
         self._sync_services()
+        return held
+
+    async def _release_sandbox(self, held: ServiceSet | None) -> None:
+        if self._services is not None:
+            await self._services.release(held)
+
+    def _turn_commands(self) -> commands.CommandBroker | None:
+        """The command broker of the set this turn holds."""
+        held = _TURN_SERVICES.get()
+        return held.commands if held is not None else self._commands
 
     async def _process_with_account(self, chat_id: int, turn: Turn) -> None:
         from claude_on_the_fly import accounts
@@ -1642,6 +1743,7 @@ class Orchestrator:
         env_token = None
         relay: sandbox.SessionRelay | None = None
         command_token: str | None = None
+        turn_commands: commands.CommandBroker | None = None
         pane: tmux.Pane | None = None
         interim: InterimProgress | None = None
         # Set only once the agent answered. A failed or stopped turn keeps its
@@ -1717,8 +1819,9 @@ class Orchestrator:
                         chat_id, session, workspace, sender_id=sender_id
                     )
                 )
-            if self._commands is not None and sandbox.enabled():
-                command_env = self._commands.agent_env(workspace)
+            turn_commands = self._turn_commands()
+            if turn_commands is not None and sandbox.enabled():
+                command_env = turn_commands.agent_env(workspace)
                 command_token = command_env[commands.TOKEN_ENV]
                 session_overrides.update(command_env)
             # An ollama turn's model server, so the relay below bridges it.
@@ -1964,8 +2067,8 @@ class Orchestrator:
                 # it has to outlive the spawn. Safe on every path including the
                 # abort one, and a no-op unless this was a Linux jail.
                 await relay.close()
-            if command_token is not None and self._commands is not None:
-                self._commands.revoke_token(command_token)
+            if command_token is not None and turn_commands is not None:
+                turn_commands.revoke_token(command_token)
             # Per-turn revocation, mirroring the command broker above: the
             # permission and egress tokens this turn's agent held stop
             # working when the turn ends, on every exit path.
@@ -2261,11 +2364,17 @@ class Orchestrator:
         and an account selection each. It grows by one exchange per start.
         """
         sandbox_token = sandbox.pin_turn()
+        held: ServiceSet | None = None
+        services_token = None
         try:
-            await self._ensure_sandbox(sandbox_routes.current())
+            held = await self._acquire_sandbox(sandbox_routes.current())
+            services_token = _TURN_SERVICES.set(held)
             return await self._canary_agent_turn()
         finally:
+            if services_token is not None:
+                _TURN_SERVICES.reset(services_token)
             sandbox.reset_turn(sandbox_token)
+            await self._release_sandbox(held)
 
     async def _canary_agent_turn(self) -> str:
         profile = agent.resolve_profile()

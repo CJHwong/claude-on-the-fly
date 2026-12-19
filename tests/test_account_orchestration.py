@@ -228,16 +228,23 @@ def test_account_defaults_do_not_replace_conversation_model_pin(setup_accounts):
     assert backend.model == "conversation-model"
 
 
-@pytest.mark.parametrize("after_startup", ["delete", "malformed", "scalar"])
-def test_account_registry_stays_at_startup_until_restart(setup_accounts, after_startup):
+def test_a_deleted_account_section_applies_live(setup_accounts):
     config, _ = setup_accounts
     settings.check_operator_settings()
-    if after_startup == "delete":
-        config.unlink()
-    elif after_startup == "malformed":
-        config.write_text("accounts: [")
-    else:
-        config.write_text("accounts: wrong-type")
+    config.unlink()
+    assert accounts.all_accounts() == {}
+
+
+@pytest.mark.parametrize("broken", ["accounts: [", "accounts: wrong-type"])
+def test_a_broken_account_edit_is_refused_until_it_is_fixed(setup_accounts, broken):
+    """Live accounts surface a bad edit as an AccountError, which refuses the
+    turn ("Account selection failed"), instead of hiding it until a restart."""
+    config, document = setup_accounts
+    settings.check_operator_settings()
+    config.write_text(broken)
+    with pytest.raises(accounts.AccountError):
+        accounts.all_accounts()
+    config.write_text(yaml.safe_dump(document))
     assert set(accounts.all_accounts()) == {"first", "second"}
 
 

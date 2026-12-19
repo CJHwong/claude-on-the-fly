@@ -537,7 +537,7 @@ def test_check_reload_is_quiet_when_nothing_changed(operator_settings):
     ("edit", "expected"),
     [
         ("broker:\n  privsep: legacy\n", ("broker.privsep",)),
-        ("commands:\n  tools: []\n", ("commands",)),
+        ("extensions:\n  intake: []\n", ("extensions",)),
     ],
 )
 def test_check_reload_names_the_field_that_needs_a_restart(
