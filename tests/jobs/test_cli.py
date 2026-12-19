@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -371,8 +372,15 @@ class TestRunLoopWiring:
 
         async def fake_run_loop(*args, **kwargs):
             seen["poll"], seen["concurrency"] = args[4], kwargs["concurrency"]
+            # Yield once, so the daily sweep task gets to start before the
+            # loop returns and shutdown cancels it.
+            await asyncio.sleep(0)
+
+        async def fake_daily_sweeps(runner, stop):
+            seen["daily"] = True
 
         monkeypatch.setattr(cli, "run_loop", fake_run_loop)
+        monkeypatch.setattr(cli, "_daily_sweeps", fake_daily_sweeps)
         monkeypatch.setattr(cli, "sweep_run_workspaces", lambda *_a, **_k: [])
         heartbeat = MagicMock()
         heartbeat.run = AsyncMock()
@@ -381,7 +389,11 @@ class TestRunLoopWiring:
 
         await cli._run("xoxb-token")
 
-        assert seen == {"poll": cli._poll_interval_s, "concurrency": cli._concurrency}
+        assert seen == {
+            "poll": cli._poll_interval_s,
+            "concurrency": cli._concurrency,
+            "daily": True,
+        }
 
     async def test_finished_workspaces_are_retired_before_the_loop_claims_work(
         self, monkeypatch, caplog, tmp_path
@@ -760,6 +772,65 @@ def test_running_jobs_with_nothing_in_flight_is_empty() -> None:
 
     runner = OrchestratorAgentRunner(data_dir=Path("/tmp/x"))
     assert cli._running_jobs(runner) == {"running_jobs": []}
+
+
+async def test_the_daily_sweep_reads_the_settings_each_time(monkeypatch) -> None:
+    """jobs.workspace_keep_days and jobs.keyed_workspace_max are live: each
+    daily run reads them, and a running job's workspace is never swept."""
+    import asyncio
+
+    calls: list[dict] = []
+
+    def sweep(data_dir, *, days, keyed_max, in_use):
+        calls.append(
+            {"days": days, "keyed_max": keyed_max, "busy": in_use(Path("/w/a"))}
+        )
+        return []
+
+    monkeypatch.setattr(cli, "sweep_run_workspaces", sweep)
+    values = iter(["30", "7"])
+    monkeypatch.setattr(cli, "_workspace_keep_days", lambda: int(next(values)))
+    monkeypatch.setenv("JOBS_KEYED_WORKSPACE_MAX", "5")
+
+    class Runner:
+        in_flight = {"j1": {"workspace": "/w/a"}}
+
+    stop = asyncio.Event()
+    task = asyncio.create_task(cli._daily_sweeps(Runner(), stop, interval_s=0.01))
+    while len(calls) < 2:
+        await asyncio.sleep(0.005)
+    stop.set()
+    await asyncio.wait_for(task, timeout=1.0)
+
+    assert calls[:2] == [
+        {"days": 30, "keyed_max": 5, "busy": True},
+        {"days": 7, "keyed_max": 5, "busy": True},
+    ]
+
+
+async def test_the_daily_sweep_survives_a_failing_run(monkeypatch, caplog) -> None:
+    """Retention must never take the worker down."""
+    import asyncio
+
+    runs = []
+
+    def sweep(*_a, **_k):
+        runs.append(1)
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(cli, "sweep_run_workspaces", sweep)
+
+    class Runner:
+        in_flight: dict = {}
+
+    stop = asyncio.Event()
+    with caplog.at_level("ERROR", logger="claude_on_the_fly.jobs.cli"):
+        task = asyncio.create_task(cli._daily_sweeps(Runner(), stop, interval_s=0.01))
+        while len(runs) < 2:
+            await asyncio.sleep(0.005)
+        stop.set()
+        await asyncio.wait_for(task, timeout=1.0)
+    assert "daily workspace sweep failed" in caplog.text
 
 
 def test_workspace_keep_days_defaults_to_thirty() -> None:

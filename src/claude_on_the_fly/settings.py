@@ -485,9 +485,6 @@ RESTART_REQUIRED = (
     # The queue adapter is built once, and the worker on the other side of it was
     # started separately with the old value.
     "jobs.queue_kind",
-    # Read once, when the startup sweep runs. An edit lands at the next restart.
-    "jobs.workspace_keep_days",
-    "jobs.keyed_workspace_max",
     # The alert sinks are constructed once, at startup, in the worker, the cron
     # producer and the chat daemons.
     "slack.alert_target",

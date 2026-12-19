@@ -258,6 +258,57 @@ def _running_jobs(runner: OrchestratorAgentRunner) -> dict:
     }
 
 
+# How often the worker sweeps workspaces while it runs, after the startup
+# sweep. Daily matches the cron retention sweep's cadence.
+DAILY_SWEEP_INTERVAL_S = 86400.0
+
+
+async def _daily_sweeps(
+    runner: OrchestratorAgentRunner,
+    stop: asyncio.Event,
+    interval_s: float = DAILY_SWEEP_INTERVAL_S,
+) -> None:
+    """Sweep workspaces once per interval until `stop` is set.
+
+    Each run reads `jobs.workspace_keep_days` and `jobs.keyed_workspace_max`
+    afresh, so an edit applies at the next run without a restart. A worker
+    that never restarts also accumulates workspaces, so the startup sweep
+    alone did not bound them. The sweep asks the runner, right before each
+    deletion, whether a running job holds that workspace, and skips it if so.
+
+    It runs in a thread, as the startup sweep does. A daily run finds one day
+    of output, so it is short and cannot hold up a shutdown for long.
+    """
+
+    def in_use(path: Path) -> bool:
+        return any(
+            Path(info["workspace"]) == path for info in list(runner.in_flight.values())
+        )
+
+    while True:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval_s)
+            return
+        except TimeoutError:
+            pass
+        try:
+            retired = await asyncio.to_thread(
+                sweep_run_workspaces,
+                agent.DATA_DIR,
+                days=_workspace_keep_days(),
+                keyed_max=_keyed_workspace_max(),
+                in_use=in_use,
+            )
+        except Exception:
+            logger.exception("claude-jobs: daily workspace sweep failed")
+            continue
+        if retired:
+            logger.info(
+                "claude-jobs: retired %d finished job workspace(s) past retention",
+                len(retired),
+            )
+
+
 def _startup_sweeps(ledger: ProcessLedger) -> tuple[int, list[Path]]:
     """Run the startup sweeps in order. Returns (orphans killed, workspaces retired).
 
@@ -297,6 +348,7 @@ async def _run(token: str) -> None:
     heartbeat = HeartbeatWriter("jobs")
     heartbeat.claim()
     heartbeat_task: asyncio.Task[None] | None = None
+    sweep_task: asyncio.Task[None] | None = None
     ledger: ProcessLedger | None = None
     brokers: JobBrokers | None = None
     listener_attached = False
@@ -370,6 +422,10 @@ async def _run(token: str) -> None:
             _concurrency(),
         )
 
+        sweep_task = asyncio.create_task(
+            _daily_sweeps(cast(OrchestratorAgentRunner, runner), stop)
+        )
+
         # The functions, not their values: the loop reads both on every pass,
         # so an edit to config.yaml applies without a restart.
         await run_loop(
@@ -383,6 +439,9 @@ async def _run(token: str) -> None:
             alert_sink=alert_sink,
         )
     finally:
+        if sweep_task is not None:
+            sweep_task.cancel()
+            await asyncio.gather(sweep_task, return_exceptions=True)
         if brokers is not None:
             await brokers.stop()
         if listener_attached and ledger is not None:

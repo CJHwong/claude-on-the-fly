@@ -368,6 +368,7 @@ def prune_keyed_workspaces(
     data_dir: Path,
     *,
     max_per_platform: int,
+    in_use: Callable[[Path], bool] = lambda _path: False,
 ) -> list[Path]:
     """Cap keyed workspaces per platform, least-recently-touched first (D12).
 
@@ -408,6 +409,8 @@ def prune_keyed_workspaces(
                 os.close(platform_fd)
             keyed.sort()
             for _mtime, workspace in keyed[: max(0, len(keyed) - max_per_platform)]:
+                if in_use(workspace):
+                    continue
                 _discard_workspace(workspace)
                 removed.append(workspace)
                 logger.warning(
@@ -421,7 +424,11 @@ def prune_keyed_workspaces(
 
 
 def sweep_run_workspaces(
-    data_dir: Path, *, days: int, keyed_max: int = 0
+    data_dir: Path,
+    *,
+    days: int,
+    keyed_max: int = 0,
+    in_use: Callable[[Path], bool] = lambda _path: False,
 ) -> list[Path]:
     """Delete one-shot workspaces last touched over `days` ago; return what went.
     `days` of 0 or less disables the age sweep. Blocking; call it off the
@@ -434,8 +441,10 @@ def sweep_run_workspaces(
     still wants turn 2 to resume turn 1.
 
     Modification time, not the directory name: a run id is a uuid and carries no
-    date. A run still executing has a fresh mtime, so it cannot be swept out from
-    under itself even if this is called on a live worker.
+    date. A run usually has a fresh mtime while it executes, but not always: a
+    job with no time limit can outlive a short `days`. The worker also runs this
+    daily while jobs run, so `in_use` is asked right before each deletion, here
+    and in the keyed prune, and a workspace a running job holds is skipped.
 
     This is also the existing startup retention entry, so the total-size
     bounds ride it (D04/D12): outbox `.sent` archives and the keyed
@@ -459,7 +468,7 @@ def sweep_run_workspaces(
         logger.exception("jobs: outbox archive sweep failed")
     if keyed_max > 0:
         try:
-            prune_keyed_workspaces(data_dir, max_per_platform=keyed_max)
+            prune_keyed_workspaces(data_dir, max_per_platform=keyed_max, in_use=in_use)
         except Exception:
             logger.exception("jobs: keyed workspace prune failed")
     if days <= 0:
@@ -491,6 +500,8 @@ def sweep_run_workspaces(
             finally:
                 os.close(platform_fd)
             for workspace in sorted(candidates):
+                if in_use(workspace):
+                    continue
                 _discard_workspace(workspace)
                 removed.append(workspace)
     finally:

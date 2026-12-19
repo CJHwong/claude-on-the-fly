@@ -367,6 +367,26 @@ def test_run_sweep_applies_the_keyed_cap_only_when_set(tmp_path: Path) -> None:
     assert newest.is_dir()
 
 
+def test_the_sweeps_skip_a_workspace_a_running_job_uses(tmp_path: Path) -> None:
+    """The sweep also runs daily while jobs run. A one-shot job with no time
+    limit can outlive the age cutoff, and a keyed job can sit at the bottom
+    of the recency order, so each deletion asks whether a job holds it."""
+    busy_run = _old_run(tmp_path, "cron")
+    idle_run = _old_run(tmp_path, "jobs")
+    busy_key = _keyed(tmp_path, "cron", "busy", 300)
+    idle_key = _keyed(tmp_path, "cron", "idle", 200)
+    _keyed(tmp_path, "cron", "newest", 1)
+    busy = {busy_run, busy_key}
+
+    removed = sweep_run_workspaces(
+        tmp_path, days=30, keyed_max=1, in_use=lambda path: path in busy
+    )
+
+    assert removed == [idle_run]
+    assert busy_run.is_dir() and busy_key.is_dir()
+    assert not idle_key.exists()
+
+
 def test_run_sweep_survives_a_failing_outbox_sweep_and_a_failing_prune(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
