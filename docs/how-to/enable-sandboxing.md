@@ -226,6 +226,16 @@ Persist it in `/etc/sysctl.d/` if you want it across reboots. Startup preflight
 detects this specific case and prints the same remedy. The daemon refuses to start
 with `jail` when the mechanism is unusable rather than running a turn unsandboxed.
 
+The same AppArmor policy (the profile `bwrap-userns-restrict`) also denies every
+capability inside the jail, and the sysctl above does not change that. It matters
+only with `security.taint: enforce`. There the jail cannot remount a tainted
+directory `noexec`, so it uses Landlock to deny execute instead, and logs
+`capabilities inside bubblewrap do not work on this host` once per daemon. The
+visible difference: a new script written directly in the workspace root, or in
+another directory above a tainted one, does not execute. Scripts in other
+subdirectories, a venv, and system tools still run. If the kernel has no Landlock
+either, a tainted turn is refused rather than run unprotected.
+
 ## 2b. Choose an egress posture
 
 `sandbox.egress` decides what happens to the agent's outbound HTTPS. It is a

@@ -431,6 +431,29 @@ def test_wrap_applies_a_noexec_mount_to_a_tainted_clone_and_logs_it(
     assert "taint noexec mounts" in "\n".join(r.getMessage() for r in caplog.records)
 
 
+def test_wrap_asks_the_host_about_the_mount_capability_only_for_taint(
+    linux, short_data_dir, tmp_path, monkeypatch
+):
+    """The probe spawns bwrap once per process. An untainted turn never needs
+    the answer, so it must not pay for it."""
+    asked: list[bool] = []
+    monkeypatch.setattr(
+        sandbox_linux, "mount_capability_usable", lambda: asked.append(True) or False
+    )
+    workspace = tmp_path / "ws"
+    clone = workspace / "clone"
+    clone.mkdir(parents=True)
+
+    plain = sandbox._linux_wrap(["/bin/true"], workspace)
+    assert asked == []
+    assert "--force-landlock" not in plain
+
+    tainted = sandbox._linux_wrap(["/bin/true"], workspace, [clone])
+    assert asked == [True]
+    assert "--force-landlock" in tainted
+    assert "CAP_SYS_ADMIN" not in tainted
+
+
 def test_wrap_refuses_to_spawn_when_a_grant_is_swapped_while_the_jail_is_built(
     linux, short_data_dir, tmp_path, monkeypatch
 ):

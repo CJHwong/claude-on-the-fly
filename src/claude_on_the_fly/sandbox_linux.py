@@ -27,10 +27,13 @@ which is what lets both platforms' branches be tested on either OS.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import stat
+import subprocess
 import sys
+import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import NamedTuple
@@ -129,6 +132,78 @@ def strict_namespaces_enabled() -> bool:
             raw,
         )
     return True
+
+
+# Run inside the probe jail. It does what the launcher does with the retained
+# capabilities: remount a bind noexec (CAP_SYS_ADMIN), then drop CAP_SYS_ADMIN
+# from the bounding set (CAP_SETPCAP). Flag values match _MS_* and
+# _PR_CAPBSET_DROP below; CAP_SYS_ADMIN is capability 21.
+_MOUNT_PROBE = """
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+flags = 4096 | 32 | 8 | 2 | 4
+if libc.mount(None, os.fsencode(sys.argv[1]), None, ctypes.c_ulong(flags), None):
+    sys.exit("remount: " + os.strerror(ctypes.get_errno()))
+if libc.prctl(24, 21, 0, 0, 0):
+    sys.exit("bounding drop: " + os.strerror(ctypes.get_errno()))
+"""
+
+
+@functools.cache
+def mount_capability_usable() -> bool:
+    """Whether a capability retained inside bubblewrap works on this host.
+
+    The taint noexec path keeps CAP_SYS_ADMIN for the launcher's remount and
+    CAP_SETPCAP for its bounding-set drop. Ubuntu 24.04 and later ship the
+    AppArmor profile `bwrap-userns-restrict`, which confines unprivileged bwrap
+    with `deny capability`. The capabilities still read as held in
+    /proc/self/status, so only using them answers. Where they do not work, the
+    remount fails and the bounding set keeps CAP_SYS_ADMIN, so the launcher
+    refuses every tainted turn. Measured on Ubuntu with Linux 7.0 on 2026-12-19.
+
+    False means the caller asks for no CAP_SYS_ADMIN and the launcher applies
+    the Landlock execute deny instead. Cached: one bwrap spawn per process, and
+    a change to the host policy takes a restart.
+    """
+    with tempfile.TemporaryDirectory(prefix="cotf-capprobe-") as point:
+        argv = [
+            "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+            "--bind",
+            point,
+            point,
+            "--unshare-net",
+            "--cap-drop",
+            "ALL",
+            "--cap-add",
+            "CAP_SETPCAP",
+            "--cap-add",
+            "CAP_SYS_ADMIN",
+            "--",
+            sys.executable,
+            "-I",
+            "-c",
+            _MOUNT_PROBE,
+            point,
+        ]
+        try:
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            reason = f"the probe could not run: {exc}"
+        else:
+            if result.returncode == 0:
+                return True
+            reason = result.stderr.strip()[-300:] or f"exit {result.returncode}"
+    logger.warning(
+        "sandbox: capabilities inside bubblewrap do not work on this host (%s). "
+        "Tainted paths get the Landlock execute deny instead of a noexec "
+        "remount. Ubuntu's AppArmor profile bwrap-userns-restrict causes this; "
+        "see docs/how-to/enable-sandboxing.md.",
+        reason,
+    )
+    return False
 
 
 class Placeholders(NamedTuple):
@@ -516,6 +591,7 @@ def jail_argv(
     bwrap: str = "bwrap",
     python: str | None = None,
     strict_namespaces: bool = True,
+    mount_capability: bool = True,
 ) -> list[str]:
     """Wrap `argv` in a bubblewrap jail. Pure: no environment or settings reads.
 
@@ -731,13 +807,16 @@ def jail_argv(
         # namespace's loopback listeners have to exist before the agent's first
         # call, and nothing outside the namespace can create them.
         inner = [python, "-m", _RELAY_MODULE, *mapping, "--", *inner]
-    if noexec_paths:
-        # Exactly one capability, for exactly one job: the launcher's
-        # remount. The unconditional `--cap-drop ALL` in the prefix is
-        # processed first, so this re-adds only CAP_SYS_ADMIN. The
-        # launcher drops it (and the bounding set) before exec'ing
-        # `inner`, relay included, so nothing the agent can reach holds
-        # CAP_SYS_ADMIN over this mount namespace.
+    # Exactly one capability, for exactly one job: the launcher's
+    # remount. The unconditional `--cap-drop ALL` in the prefix is
+    # processed first, so this re-adds only CAP_SYS_ADMIN. The
+    # launcher drops it (and the bounding set) before exec'ing
+    # `inner`, relay included, so nothing the agent can reach holds
+    # CAP_SYS_ADMIN over this mount namespace. Not on a host where
+    # capabilities inside bwrap do not work (`mount_capability_usable`):
+    # there the remount fails anyway, and the launcher cannot drop
+    # CAP_SYS_ADMIN from the bounding set, so it would refuse the turn.
+    if noexec_paths and mount_capability:
         args += ["--cap-add", "CAP_SYS_ADMIN"]
     # The launcher always runs, tainted or not: seccomp (hardlink and
     # namespace/mount/keyring syscalls), rlimits, and the final capability
@@ -752,6 +831,8 @@ def jail_argv(
         _LAUNCHER_FLAG,
         _HARDEN_FLAG,
     ]
+    if noexec_paths and not mount_capability:
+        launcher.append("--force-landlock")
     for path, writable in noexec_paths:
         launcher += ["--noexec-rw" if writable else "--noexec-ro", str(path)]
     inner = [*launcher, "--", *inner]
@@ -1461,9 +1542,9 @@ def _noexec_launcher(argv: list[str]) -> int:
             index += 1
             continue
         if arg == "--force-landlock":
-            # Operator/test switch to exercise the fallback on a host
-            # where the mount remount would succeed. jail_argv never
-            # emits it.
+            # Skip the remount and apply Landlock. jail_argv emits it
+            # when the host denies capabilities inside bwrap; tests use
+            # it to exercise the fallback where the remount would work.
             force_landlock = True
             index += 1
             continue

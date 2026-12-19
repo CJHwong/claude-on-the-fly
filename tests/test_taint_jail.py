@@ -269,6 +269,94 @@ def test_noexec_argv_bind_self_cap_and_launcher(places, tmp_path):
     assert inner[-1] == "agent"
 
 
+def test_noexec_argv_without_the_mount_capability_forces_landlock(places, tmp_path):
+    """A host that denies capabilities inside bwrap (Ubuntu's
+    bwrap-userns-restrict) cannot remount, and cannot drop a retained
+    CAP_SYS_ADMIN from the bounding set either. So the jail asks for no
+    CAP_SYS_ADMIN there, and tells the launcher to use Landlock directly."""
+    clone = tmp_path / "ws" / "clone"
+    clone.mkdir(parents=True)
+    out = sandbox_linux.jail_argv(
+        ["agent"],
+        **_argv(read_write=[tmp_path / "ws"]),
+        placeholders=places,
+        noexec={clone: True},
+        mount_capability=False,
+    )
+    assert "CAP_SYS_ADMIN" not in out
+    inner = out[out.index("--") + 1 :]
+    assert "--force-landlock" in inner[: inner.index("--")]
+    assert inner[inner.index("--noexec-rw") + 1] == str(clone)
+    assert inner[-1] == "agent"
+
+
+class _Completed:
+    def __init__(self, returncode: int, stderr: str = "") -> None:
+        self.returncode = returncode
+        self.stderr = stderr
+
+
+@pytest.fixture
+def fresh_probe():
+    sandbox_linux.mount_capability_usable.cache_clear()
+    yield
+    sandbox_linux.mount_capability_usable.cache_clear()
+
+
+def test_the_mount_capability_probe_uses_the_capability_it_asks_for(
+    fresh_probe, monkeypatch
+):
+    seen: list[list[str]] = []
+
+    def run(argv, **_kwargs):
+        seen.append(argv)
+        return _Completed(0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert sandbox_linux.mount_capability_usable() is True
+    assert sandbox_linux.mount_capability_usable() is True
+    assert len(seen) == 1, "one bwrap spawn per process"
+    argv = seen[0]
+    assert argv[argv.index("CAP_SYS_ADMIN") - 1] == "--cap-add"
+    assert argv[argv.index("CAP_SETPCAP") - 1] == "--cap-add"
+    # The probe remounts a real bind, as the launcher does, not /proc output.
+    bound = argv[argv.index("--bind") + 1]
+    assert argv[argv.index("--bind") + 2] == bound
+    assert argv[-1] == bound
+
+
+def test_a_refused_mount_capability_probe_names_the_cause(
+    fresh_probe, monkeypatch, caplog
+):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_k: _Completed(1, "remount: Operation not permitted\n"),
+    )
+    with caplog.at_level("WARNING", logger="claude_on_the_fly.sandbox_linux"):
+        assert sandbox_linux.mount_capability_usable() is False
+    text = caplog.text
+    assert "remount: Operation not permitted" in text
+    assert "Landlock" in text
+    assert "bwrap-userns-restrict" in text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [FileNotFoundError("bwrap"), subprocess.TimeoutExpired("bwrap", 30)],
+)
+def test_a_probe_that_cannot_run_reads_as_no_mount_capability(
+    fresh_probe, monkeypatch, caplog, error
+):
+    def run(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with caplog.at_level("WARNING", logger="claude_on_the_fly.sandbox_linux"):
+        assert sandbox_linux.mount_capability_usable() is False
+    assert "Landlock" in caplog.text
+
+
 def test_noexec_launcher_wraps_the_relay(places, tmp_path):
     """Caps must be dropped before anything else runs, relay included."""
     clone = tmp_path / "clone"
@@ -369,10 +457,15 @@ def _launcher_argv(*extra, command):
     ]
 
 
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="landlock is Linux-only"
-)
-def test_landlock_fallback_denies_taint_exec_live(tmp_path):
+def test_landlock_fallback_denies_taint_exec_live(tmp_path, places):
+    """The fallback a host gets when capabilities inside bwrap do not work.
+
+    Run inside bwrap, where the launcher always runs. On the host the
+    launcher holds a full bounding set it may not drop, so it refuses, and
+    the test would prove nothing about the jail.
+    """
+    if _JAIL_REASON is not None:
+        pytest.skip(_JAIL_REASON)
     workspace = tmp_path / "ws"
     clone = workspace / "clone"
     evil = _script(clone / "evil.sh", "TAINT-RAN")
@@ -382,14 +475,18 @@ def test_landlock_fallback_denies_taint_exec_live(tmp_path):
     # (measured with pytest's own pytest-current symlink).
     (workspace / "ancestor-link").symlink_to(workspace)
     (workspace / "clone-link").symlink_to(clone)
-    probe = subprocess.run(
-        _launcher_argv(
-            "--force-landlock", "--noexec-rw", str(clone), command=["/bin/true"]
-        ),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+
+    def landlock_jail(command: list[str]) -> subprocess.CompletedProcess[str]:
+        argv = sandbox_linux.jail_argv(
+            command,
+            **_argv(read_write=[workspace]),
+            placeholders=places,
+            noexec={clone: True},
+            mount_capability=False,
+        )
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60)
+
+    probe = landlock_jail(["/bin/true"])
     if probe.returncode != 0 and "landlock unavailable" in probe.stderr:
         pytest.skip(f"landlock unavailable here: {probe.stderr.strip()[:160]}")
     assert probe.returncode == 0, probe.stderr
@@ -405,17 +502,7 @@ def test_landlock_fallback_denies_taint_exec_live(tmp_path):
             "/bin/echo SYS-RAN",
         ]
     )
-    out = subprocess.run(
-        _launcher_argv(
-            "--force-landlock",
-            "--noexec-rw",
-            str(clone),
-            command=["/bin/sh", "-c", shell],
-        ),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    out = landlock_jail(["/bin/sh", "-c", shell])
     assert "TAINT-RAN" not in out.stdout
     assert "taint_rc=0" not in out.stdout
     assert "ancestor_link_rc=0" not in out.stdout
@@ -471,6 +558,10 @@ def test_live_jail_taint_noexec_parity(tmp_path, places):
     """The contract: taint exec refused, taint read/write kept, untainted
     venv/tool/python/new workspace script unaffected, and the agent
     cannot remount the exec flag back (capabilities are gone)."""
+    # A host that denies capabilities inside bwrap gets the Landlock arm,
+    # as production does (see mount_capability_usable).
+    sandbox_linux.mount_capability_usable.cache_clear()
+    remount = sandbox_linux.mount_capability_usable()
     workspace = tmp_path / "ws"
     clone = workspace / "clone"
     evil = _script(clone / "evil.sh", "TAINT-RAN")
@@ -505,22 +596,29 @@ def test_live_jail_taint_noexec_parity(tmp_path, places):
         ),
         placeholders=places,
         noexec={clone: True, ro_clone: False},
+        mount_capability=remount,
     )
     out = subprocess.run(argv, capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     for marker in ("TAINT-RAN", "HOOK-RAN", "RO-TAINT-RAN"):
         assert marker not in out.stdout
+    # Landlock's documented cost: a new file directly in an ancestor of a
+    # taint root (the workspace root here) does not execute.
+    new_script = ("NEW-RAN", "new_rc=0")
     for kept in (
         "read_rc=0",
         "clone_write_rc=0",
         "VENV-RAN",
         "venv_rc=0",
-        "NEW-RAN",
-        "new_rc=0",
+        *(new_script if remount else ()),
         "py_rc=0",
         "ro_read_rc=0",
     ):
         assert kept in out.stdout
+    if not remount:
+        assert "Landlock execute deny" in out.stderr
+        for refused in new_script:
+            assert refused not in out.stdout
     for refused in (
         "taint_rc=0",
         "hook_rc=0",

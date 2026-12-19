@@ -3848,6 +3848,9 @@ def _linux_wrap(
         links=links,
         noexec=noexec,
         strict_namespaces=sandbox_linux.strict_namespaces_enabled(),
+        # Probed only for a tainted turn: the answer costs one bwrap spawn,
+        # and an untainted jail retains no CAP_SYS_ADMIN to use.
+        mount_capability=sandbox_linux.mount_capability_usable() if noexec else True,
     )
     # Write-deny materialisation may also create the deny's parent
     # chain (`.git` for `.git/hooks`): absent -> present is
