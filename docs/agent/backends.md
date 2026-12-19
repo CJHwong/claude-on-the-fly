@@ -1,10 +1,10 @@
 # Backends
 
-Two agent CLIs are supported: `claude` (default) and `codex`. The dispatch layer is `src/claude_on_the_fly/agent.py`; each backend lives in `src/claude_on_the_fly/backends/`.
+Two agent CLIs are supported: `claude` (default) and `codex`, plus a scripted `stub` backend for tests and development (no CLI, no API, no network). The dispatch layer is `src/claude_on_the_fly/agent.py`; each backend lives in `src/claude_on_the_fly/backends/`.
 
 ## Contract
 
-Every backend implements the `AgentBackend` Protocol at `src/claude_on_the_fly/agent.py:594`:
+Every backend implements the `AgentBackend` Protocol at `src/claude_on_the_fly/agent.py` (search `class AgentBackend`):
 
 - `run(workspace, session_uuid, prompt, platform, user_name, channel_context, timeout) -> Response` — execute one turn
 - `takeover_command(workspace, session_uuid) -> str | None` — interactive resume command, or `None` if no session yet
@@ -377,3 +377,41 @@ supplying execution receipts. Mixed block and complete submissions are ambiguous
 
 This feature assumes the daemon and its per-turn Codex rollout are trusted.
 A runtime that cannot protect its execution observations must leave it disabled.
+
+
+## Stub backend (test/development only)
+
+`agent.backend: stub` (or `AGENT_BACKEND=stub`, or a named profile with
+`backend: stub`) selects `backends/stub.py`: a deterministic, scripted
+backend that never calls an agent API, never spawns a CLI, never touches the
+network, and needs no account or credential. It exists so integration paths
+(orchestrator, jobs, footer, compaction, error handling) can be tested
+without a model. **Never run it in production**: it answers from a script,
+and construction logs a warning saying so. It occupies the same position as a
+real backend, so sandbox/approval posture around a turn is unchanged; it
+writes only its session JSONL under `<workspace>/.cotf-stub/sessions/`.
+
+Behaviour, in precedence order:
+
+1. Inline directives in the prompt: `[[stub:reply=...]]`,
+   `[[stub:error=timeout|quota|quota_partial|quota_partial_incomplete|auth|empty|partial]]`,
+   `[[stub:tools=Bash:2,Read:1]]`, `[[stub:progress=...]]`. Directives are
+   stripped before the prompt is echoed or stored.
+2. A scenario file (`agent.stub.scenario`, resolved inside the data dir;
+   paths escaping it are refused): YAML/JSON with `rules` (first match wins;
+   `match` substring, `match_regex`, or `turn`), a `default` block, and
+   optional `skills`. Rule fields: `reply` (with `{prompt}`, `{turn}`,
+   `{history_count}`, `{session_uuid}`, `{user_name}`, `{platform}`
+   placeholders), `error`, `tool_counts`, `skill_counts`, `tokens_in`,
+   `tokens_out`, `cost`, `duration`, `model`, `suggestions`, `progress`,
+   `attachments` (workspace-relative only), `delay_seconds`.
+3. Default: echo `[stub] {prompt}` with deterministic token estimates.
+
+Same session UUID accumulates history; `compact()` summarises token counts;
+`session_log_path()` returns the JSONL once a turn has run;
+`takeover_command()` is `None`. Quota errors raise `AccountExhaustedError`
+with `tools_started`/`resume_ready` set per kind, so `account_fallback` and
+jobs `min_tool_calls`/`success_marker` paths can be exercised. Stub turns
+bypass account routing entirely. `agent.stub.mode` accepts only `native`;
+anything else fails loudly at profile resolution. CLI existence checks skip
+the stub.

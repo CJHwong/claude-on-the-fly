@@ -18,10 +18,17 @@ from pathlib import Path
 
 _ORIGINAL_HOME = Path.home()
 _TEST_HOME = tempfile.mkdtemp(prefix="cotf-test-home-")
+# A dedicated scratch dir beside the fake home, not the real TMPDIR. The jail
+# grants write access to TMPDIR, and `validated_tmpdir` refuses a TMPDIR that
+# contains HOME; on macOS the real per-user TMPDIR is the parent of the fake
+# home, so leaving TMPDIR alone would refuse every jail build in the suite.
+_TEST_TMPDIR = tempfile.mkdtemp(prefix="cotf-test-tmp-")
+
 # A daemon and its children can inherit an explicit journal root.
 # HOME alone would still let a test replace live command shims.
 os.environ.pop("COTF_DATA_DIR", None)
 os.environ["HOME"] = _TEST_HOME
+os.environ["TMPDIR"] = _TEST_TMPDIR
 # Windows: Path.home() consults USERPROFILE, not HOME.
 os.environ["USERPROFILE"] = _TEST_HOME
 # CLAUDE_CONFIG_DIR wins over home wherever it is set, so redirecting home
@@ -31,6 +38,7 @@ os.environ["USERPROFILE"] = _TEST_HOME
 os.environ["CLAUDE_CONFIG_DIR"] = str(Path(_TEST_HOME) / ".claude")
 os.environ["CODEX_HOME"] = str(Path(_TEST_HOME) / ".codex")
 atexit.register(shutil.rmtree, _TEST_HOME, ignore_errors=True)
+atexit.register(shutil.rmtree, _TEST_TMPDIR, ignore_errors=True)
 
 import asyncio  # noqa: E402
 import json  # noqa: E402
@@ -133,12 +141,48 @@ def isolate_env_file(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def isolate_startup_settings(monkeypatch):
-    """Do not let one daemon-startup simulation pin another test's modes."""
-    from claude_on_the_fly import settings
+def isolate_startup_settings():
+    """Do not let one daemon-startup simulation pin another test's modes.
 
-    monkeypatch.setattr(settings, "_RESTART_STATE", {})
-    monkeypatch.setattr(settings, "_STARTUP_VALUES", {})
+    Clearing at setup AND teardown, by rebinding rather than
+    monkeypatch: `check_operator_settings` rebinds the pinning dicts
+    itself, and a stray background task can pin after a test's
+    monkeypatch teardown has already restored the originals.
+
+    The operator config file in the shared fake home is snapshotted
+    for the same reason: a startup simulation without the
+    `operator_settings` fixture seeds it (sandbox mode env, approvals
+    ask), and every later test in the worker would inherit that
+    posture. The sandbox route context and COTF_SANDBOX are restored
+    likewise.
+    """
+    from claude_on_the_fly import agent, sandbox_routes, settings
+
+    config = agent.DATA_DIR / settings.FILENAME
+    saved_config = config.read_bytes() if config.is_file() else None
+    saved_env = os.environ.get("COTF_SANDBOX")
+    settings._RESTART_STATE = {}
+    settings._STARTUP_VALUES = {}
+    sandbox_routes._turn.set(None)
+    yield
+    settings._RESTART_STATE = {}
+    settings._STARTUP_VALUES = {}
+    settings._DOCUMENTS = {}
+    sandbox_routes._turn.set(None)
+    if saved_env is None:
+        os.environ.pop("COTF_SANDBOX", None)
+    else:
+        os.environ["COTF_SANDBOX"] = saved_env
+    # os.unlink, not Path.unlink: a test may have patched the latter
+    # to fail, and this restore must not become its teardown error.
+    try:
+        if saved_config is None:
+            os.unlink(config)
+        elif not config.is_file() or config.read_bytes() != saved_config:
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_bytes(saved_config)
+    except FileNotFoundError:
+        pass
 
 
 @pytest.fixture(autouse=True)

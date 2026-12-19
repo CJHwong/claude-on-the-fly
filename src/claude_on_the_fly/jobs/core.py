@@ -116,6 +116,12 @@ class Job:
     # rather than live in one process's memory.
     available_at: datetime | None = None
     success_marker: str | None = None
+    # How many times this job has been claimed for execution, counting the
+    # claim that produced this value. It rides on the job (and in the queue
+    # payload) so a poison job that crashes every run is bounded across
+    # worker restarts, not just within one process: the queue stamps it at
+    # claim time and dead-letters the job once it would exceed the cap.
+    attempts: int = 0
 
 
 @dataclass(frozen=True)

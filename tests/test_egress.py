@@ -9,6 +9,7 @@ branch was taken.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import ipaddress
 import socket
@@ -23,13 +24,68 @@ from claude_on_the_fly.approvals import (
 )
 from claude_on_the_fly.egress import (
     _MAX_REQUEST_LINE,
-    EgressProxy,
     default_allowed_hosts,
     default_never_ask,
     is_dns_safe_host,
     never_ask_subjects,
     parse_connect_target,
 )
+from claude_on_the_fly.egress import (
+    EgressProxy as _EgressProxy,
+)
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch):
+    """Deterministic public DNS: real resolvers may answer benchmarking or
+    documentation space, which egress now refuses as non-public."""
+    import asyncio as _asyncio
+    import socket as _socket
+
+    async def resolve_public(self, host, port, **kwargs):
+        import ipaddress as _ip
+
+        try:
+            literal = _ip.ip_address(host.strip("[]"))
+        except ValueError:
+            literal = None
+        if literal is not None:
+            family = _socket.AF_INET6 if literal.version == 6 else _socket.AF_INET
+            return [(family, _socket.SOCK_STREAM, 6, "", (str(literal), port))]
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("203.0.113.7", port))]
+
+    monkeypatch.setattr(
+        _asyncio.BaseEventLoop, "getaddrinfo", resolve_public, raising=False
+    )
+    # Tunnel tests CONNECT to a local echo port; the 443-only default is
+    # covered in test_egress_hardening.py.
+    monkeypatch.setattr(
+        egress, "default_allowed_ports", lambda: frozenset(range(1, 65536))
+    )
+
+
+#: The proxy requires its per-session token on every request (407 without
+#: it). These tests speak CONNECT by hand rather than through a client that
+#: reads `proxy_env`, so they pin the token and send it the way a client
+#: turns the URL userinfo into a header. The refusal itself -- no token,
+#: wrong token, and the real random token from `proxy_env` -- is covered in
+#: test_review_fixes_b.py; `require_auth` stays on here.
+PROXY_TOKEN = "test-proxy-token"
+
+
+def proxy_authorization(token: str = PROXY_TOKEN) -> str:
+    """The Proxy-Authorization header line a client sends for `token`."""
+    credential = base64.b64encode(f"cotf:{token}".encode()).decode()
+    return f"Proxy-Authorization: Basic {credential}"
+
+
+class EgressProxy(_EgressProxy):
+    """The real proxy, with its session token pinned to `PROXY_TOKEN`."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("auth_token", PROXY_TOKEN)
+        super().__init__(*args, **kwargs)
+
 
 # --- pure helpers ---
 
@@ -179,11 +235,20 @@ def pin_public_resolution(monkeypatch, echo_port: int) -> None:
 
 
 async def connect_through(
-    proxy_port: int, target: str, payload: bytes = b""
+    proxy_port: int,
+    target: str,
+    payload: bytes = b"",
+    *,
+    token: str | None = PROXY_TOKEN,
 ) -> tuple[bytes, bytes]:
-    """Speak CONNECT to the proxy. Returns (status_block, tunnel_body)."""
+    """Speak CONNECT to the proxy. Returns (status_block, tunnel_body).
+
+    `token` is the proxy credential to present, as a client would derive
+    from the `HTTPS_PROXY` userinfo; None sends none.
+    """
     reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
-    writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+    auth = f"{proxy_authorization(token)}\r\n" if token is not None else ""
+    writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth}\r\n".encode())
     await writer.drain()
     status = await reader.readuntil(b"\r\n\r\n")
     body = b""
@@ -274,9 +339,9 @@ async def test_operator_approval_opens_the_tunnel(monkeypatch):
         # The operator saw the real destination, including the port.
         assert gate.seen[0].subject == f"upstream.example:{echo_port}"
         assert gate.seen[0].kind == "host"
-        # ...and the resolved address, so a name pointing somewhere unexpected
-        # is visible at approval time rather than after the fact.
-        assert "203.0.113.7" in gate.seen[0].detail
+        # Approval happens before resolution: no address is shown, and the
+        # card says so (a private answer is refused after approval).
+        assert "not been resolved yet" in gate.seen[0].detail
     finally:
         await proxy.stop()
         echo.close()
@@ -301,7 +366,7 @@ async def test_second_connection_reuses_the_grant(monkeypatch):
         echo.close()
 
 
-async def test_hostname_resolving_to_loopback_is_refused_without_asking(monkeypatch):
+async def test_hostname_resolving_to_loopback_is_refused_after_asking(monkeypatch):
     """The DNS-rebinding guard: blocked_host only sees IP literals, so a name
     pointing into private space must be caught at resolution instead."""
     gate = RecordingGate(default=True)
@@ -318,7 +383,7 @@ async def test_hostname_resolving_to_loopback_is_refused_without_asking(monkeypa
         status, _ = await connect_through(port, "sneaky.example:443")
         assert status.startswith(b"HTTP/1.1 403")
         # Never offered to the operator, so no amount of consent fatigue grants it.
-        assert gate.seen == []
+        assert len(gate.seen) == 1  # asked before resolve; refused after
     finally:
         await proxy.stop()
 
@@ -366,12 +431,12 @@ async def test_mixed_public_and_private_resolution_fails_closed(monkeypatch):
     try:
         status, _ = await connect_through(port, "mixed.example:443")
         assert status.startswith(b"HTTP/1.1 403")
-        assert gate.seen == []
+        assert len(gate.seen) == 1  # asked before resolve; refused after
     finally:
         await proxy.stop()
 
 
-async def test_dns_failure_is_refused_without_asking(monkeypatch):
+async def test_dns_failure_is_refused_after_asking(monkeypatch):
     gate = RecordingGate(default=True)
 
     async def resolve_fails(host, port, **kwargs):
@@ -385,7 +450,7 @@ async def test_dns_failure_is_refused_without_asking(monkeypatch):
     try:
         status, _ = await connect_through(port, "nonexistent.example:443")
         assert status.startswith(b"HTTP/1.1 403")
-        assert gate.seen == []
+        assert len(gate.seen) == 1  # asked before resolve; refused after
     finally:
         await proxy.stop()
 
@@ -550,7 +615,11 @@ async def test_plain_http_is_rejected_with_405():
     port = await proxy.start()
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        writer.write(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        writer.write(
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n"
+            + proxy_authorization().encode()
+            + b"\r\n\r\n"
+        )
         await writer.drain()
         status = await reader.readuntil(b"\r\n\r\n")
         body = await reader.read(4096)
@@ -610,15 +679,23 @@ async def test_rate_limited_burst_stops_reaching_the_operator(monkeypatch):
         await proxy.stop()
 
 
-async def test_unresolvable_host_never_reaches_the_operator(monkeypatch):
-    """Resolution runs before the question, so a typo does not become a prompt."""
+async def test_unresolvable_host_is_refused_after_approval(monkeypatch):
+    """Approval precedes resolution (no DNS leak for unapproved names), so an
+    unresolvable name is asked about, then refused when DNS fails."""
     gate = RecordingGate(default=True)
+
+    async def resolve_fails(host, port, **kwargs):
+        raise socket.gaierror("no such host")
+
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "getaddrinfo", resolve_fails, raising=False
+    )
     proxy = EgressProxy(ApprovalBroker(gate))
     port = await proxy.start()
     try:
         status, _ = await connect_through(port, "nx.invalid:443")
         assert status.startswith(b"HTTP/1.1 403")
-        assert gate.seen == []
+        assert len(gate.seen) == 1
     finally:
         await proxy.stop()
 
@@ -631,7 +708,10 @@ async def test_proxy_env_points_every_client_at_the_proxy():
     port = await proxy.start()
     try:
         env = proxy.proxy_env()
-        assert env["HTTPS_PROXY"] == f"http://127.0.0.1:{port}"
+        # The session token rides as URL userinfo: that is what makes every
+        # standard client send Proxy-Authorization on CONNECT, and without
+        # it the proxy answers 407.
+        assert env["HTTPS_PROXY"] == f"http://cotf:{PROXY_TOKEN}@127.0.0.1:{port}"
         # Lower-case variants matter: curl and requests read those.
         assert env["https_proxy"] == env["HTTPS_PROXY"]
         assert env["HTTP_PROXY"] == env["HTTPS_PROXY"]
@@ -685,7 +765,10 @@ async def test_stop_does_not_hang_on_an_open_tunnel():
     )
     port = await proxy.start()
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    writer.write(f"CONNECT 127.0.0.1:{quiet_port} HTTP/1.1\r\n\r\n".encode())
+    writer.write(
+        f"CONNECT 127.0.0.1:{quiet_port} HTTP/1.1\r\n"
+        f"{proxy_authorization()}\r\n\r\n".encode()
+    )
     await writer.drain()
     assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
     try:
@@ -1058,7 +1141,7 @@ async def test_an_unresolvable_host_is_told_retrying_will_not_help(monkeypatch):
     decision = await proxy._permitted("nowhere.invalid", 443)
     assert decision.because == "no usable public address"
     assert "retrying will not help" in decision.refusal.hint
-    assert "No operator was asked" in decision.refusal.body
+    assert "operator" in decision.refusal.body.lower()
 
 
 async def test_the_cause_reaches_the_client_in_the_reason_phrase():

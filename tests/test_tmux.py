@@ -37,7 +37,7 @@ def short_panes_root(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     pytest's own `tmp_path` is ~100 characters on macOS, which spends the whole
     104-byte `sun_path` budget before tmux appends anything.
     """
-    root = Path(tempfile.mkdtemp(prefix="cotf-t-"))
+    root = Path(tempfile.mkdtemp(prefix="cotf-t-", dir="/tmp"))
     monkeypatch.setattr(tmux, "panes_root", lambda: root)
     yield root
     shutil.rmtree(root, ignore_errors=True)

@@ -22,6 +22,24 @@ from claude_on_the_fly.jobs.alerts import (
 from claude_on_the_fly.jobs.core import Result
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_proxy(monkeypatch):
+    """The factory builds a real httpx client, which reads ambient proxy
+    config at construction; a malformed NO_PROXY in the surrounding
+    environment (a bare IPv6 literal, say) must not fail these tests."""
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _origin(entry: str = "jira") -> dict:
     return {"kind": "cron", "entry": entry}
 

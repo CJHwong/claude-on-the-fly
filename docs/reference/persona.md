@@ -19,7 +19,13 @@ If no `CLAUDE.md` exists, Claude runs with the default system prompt only.
 The system prompt applies to every chat, whatever persona it runs. It already covers the
 final reply, memory and its privacy, sender identity, untrusted content, approvals, when to
 confirm before acting, and secrets, so a persona does not need to restate them. A persona
-can make them stricter, for example by asking for confirmation more often.
+can make them stricter, for example by asking for confirmation more often. It
+cannot make them weaker in any way that matters: a persona is an instruction,
+not a boundary, and neither is the system prompt. In particular, attachment
+handling is enforced (or not) by the sandbox, taint gate and broker allowlists
+— see [Operating policy, taint and claims](../explanation/security-model.md#operating-policy-taint-and-claims)
+for the extraction-isolation rule and why taint is not a boundary — not by
+anything a persona says about untrusted content.
 
 ## Per-chat persona
 

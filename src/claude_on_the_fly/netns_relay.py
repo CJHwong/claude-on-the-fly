@@ -47,6 +47,13 @@ logger = logging.getLogger(__name__)
 # both hops in the same-sized pieces.
 _CHUNK = 64 * 1024
 
+# Connections one relay end will splice at once. Each connection is two
+# pumps and two sockets; without a bound a connect flood inside the
+# jail pins host-side tasks/sockets per brokered port. Excess
+# connections are closed immediately (the client sees a refused/reset
+# connection, the same shape as the service being down).
+DEFAULT_MAX_CONNECTIONS = 128
+
 
 async def _pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     """Copy one direction until EOF, then half-close so the peer sees it.
@@ -93,8 +100,14 @@ class LoopbackRelay:
     in one chat must not be usable from another.
     """
 
-    def __init__(self, socket_dir: Path) -> None:
+    def __init__(
+        self, socket_dir: Path, *, max_connections: int = DEFAULT_MAX_CONNECTIONS
+    ) -> None:
+        if max_connections <= 0:
+            raise ValueError("max_connections must be positive")
         self.socket_dir = socket_dir
+        self._max_connections = max_connections
+        self._active = 0
         self._servers: list[asyncio.Server] = []
         # Connections still in flight. asyncio spawns a task per accepted
         # connection and does not track them, so closing the servers alone leaves
@@ -136,9 +149,19 @@ class LoopbackRelay:
             if task is not None:
                 self._live.add(task)
                 task.add_done_callback(self._live.discard)
+            if self._active >= self._max_connections:
+                logger.warning(
+                    "sandbox: relay refusing connection to port %d (%d already open)",
+                    port,
+                    self._active,
+                )
+                writer.close()
+                return
+            self._active += 1
             try:
                 upstream = await asyncio.open_connection("127.0.0.1", port)
             except OSError as exc:
+                self._active -= 1
                 # The brokered service died or never bound. Say which, because
                 # from inside the jail this is indistinguishable from the jail
                 # itself being misconfigured.
@@ -147,7 +170,10 @@ class LoopbackRelay:
                 )
                 writer.close()
                 return
-            await _splice((reader, writer), upstream)
+            try:
+                await _splice((reader, writer), upstream)
+            finally:
+                self._active -= 1
 
         return handle
 
@@ -178,8 +204,13 @@ class LoopbackRelay:
         self.sockets.clear()
 
 
-async def _serve_inside(mapping: Mapping[int, str]) -> list[asyncio.Server]:
+async def _serve_inside(
+    mapping: Mapping[int, str], *, max_connections: int = DEFAULT_MAX_CONNECTIONS
+) -> list[asyncio.Server]:
     """Namespace end: bind each port on the namespace's own loopback."""
+    if max_connections <= 0:
+        raise ValueError("max_connections must be positive")
+    active = 0
     servers: list[asyncio.Server] = []
     for port, socket_path in sorted(mapping.items()):
 
@@ -187,15 +218,28 @@ async def _serve_inside(mapping: Mapping[int, str]) -> list[asyncio.Server]:
             async def handle(
                 reader: asyncio.StreamReader, writer: asyncio.StreamWriter
             ) -> None:
+                nonlocal active
+                if active >= max_connections:
+                    logger.warning(
+                        "sandbox: relay refusing connection (%d already open)",
+                        active,
+                    )
+                    writer.close()
+                    return
+                active += 1
                 try:
                     upstream = await asyncio.open_unix_connection(path=sock)
                 except OSError as exc:
+                    active -= 1
                     logger.warning(
                         "sandbox: relay socket %s unavailable (%s)", sock, exc
                     )
                     writer.close()
                     return
-                await _splice((reader, writer), upstream)
+                try:
+                    await _splice((reader, writer), upstream)
+                finally:
+                    active -= 1
 
             return handle
 

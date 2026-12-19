@@ -84,9 +84,21 @@ def is_shell() -> bool:
 
 def urls() -> dict[str, str]:
     scope = _turn.get()
-    if scope and scope.profile:
+    if scope and scope.urls:
         from claude_on_the_fly.broker import scoped_url
 
+        if scope.profile:
+            return {
+                key: value
+                for key, url in scope.urls.items()
+                if (value := scoped_url(url))
+            }
+        # Non-profile turns still get per-turn revocable broker tokens.
+        # A URL that cannot be scoped -- no live broker listener for its
+        # port, a route this turn is not granted -- is dropped, never
+        # passed through unscoped: the unscoped form is the daemon-wide
+        # capability, and handing it to a turn because scoping failed is
+        # the fallback this function exists to prevent.
         return {
             key: value for key, url in scope.urls.items() if (value := scoped_url(url))
         }

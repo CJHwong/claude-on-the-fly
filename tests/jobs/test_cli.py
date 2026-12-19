@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -243,7 +244,11 @@ class TestDoctor:
         monkeypatch.setattr(cli.checks, "check_backend", lambda *_a: [])
         monkeypatch.setattr(cli.checks, "is_blocking", lambda _r: False)
         assert cli._cmd_doctor() == 0
-        assert "all checks passed (1 warning(s))" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        # Doctor also renders the posture group, whose warning count is
+        # host-dependent; the advisory row and the pass line are the pin.
+        assert "worker" in out and "no producer" in out
+        assert re.search(r"all checks passed \(\d+ warning\(s\)\)", out)
 
 
 class TestMainDispatch:

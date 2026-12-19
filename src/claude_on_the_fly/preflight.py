@@ -142,6 +142,27 @@ def _resolve_or_exit(name: str | None) -> agent.AgentProfile:
 
 def _check_agent_cli(profile: agent.AgentProfile) -> None:
     """Run the live CLI check that matches one resolved profile."""
+    if profile.backend == "stub":
+        logger.warning(
+            "stub agent backend: no CLI to check, replies are scripted. "
+            "Never run agent.backend=stub in production."
+        )
+        return
+    # P1-8: warn (never block) when the installed CLI is outside the range
+    # whose output shapes this build was verified against.
+    try:
+        from claude_on_the_fly.cli_contract import check_cli_contract
+
+        verdict = check_cli_contract(profile.backend)
+        if not verdict.ok:
+            logger.warning("cli contract: %s", verdict.message)
+    except Exception:
+        logger.debug("cli contract check failed", exc_info=True)
+    _warn_on_shape_drift(profile.backend)
+    if profile.mode == "ollama":
+        # The launcher is part of the output-shape surface too: its
+        # version/help shapes are what a drifted ollama breaks first.
+        _warn_on_shape_drift("ollama")
     if profile.backend == "claude":
         if profile.mode == "native":
             check_claude_cli()
@@ -157,6 +178,37 @@ def _check_agent_cli(profile: agent.AgentProfile) -> None:
     # without a pane the turn degrades to `codex exec` rather than failing,
     # which is why this does not refuse to start.
     check_codex_cli()
+
+
+def _warn_on_shape_drift(name: str) -> None:
+    """Warn (never block) when a CLI's live output shapes have drifted.
+
+    Only the credential-free surface is probed at startup — `--version`
+    and `--help` shapes; the stream-json/rollout shapes need a model
+    turn and are contracted against recorded samples in cli_contract,
+    checked nightly. The version *range* verdict is excluded here
+    because `_check_agent_cli` already warns on it; `ollama list` is
+    excluded because `check_ollama_mode` runs it and hard-exits on its
+    own terms. A missing binary stays silent: the mode check below
+    names it as the hard failure it is.
+    """
+    try:
+        from claude_on_the_fly.cli_contract import check_live_shapes
+
+        results = check_live_shapes(
+            name, include_version_range=False, include_list=False
+        )
+    except Exception:
+        logger.debug("cli shape check failed", exc_info=True)
+        return
+    for result in results:
+        if result.status == "drift":
+            logger.warning(
+                "cli shape contract: %s/%s drifted: %s",
+                result.cli,
+                result.shape,
+                "; ".join(result.problems),
+            )
 
 
 def check_codex_cli() -> None:
@@ -365,12 +417,53 @@ async def check_telegram(token: str) -> None:
         httpx_logger.setLevel(previous_level)
 
 
-async def check_slack(app_token: str, token: str) -> str:
+class SlackIdentity(str):
+    """The auth.test user id, carrying the workspace identity with it.
+
+    A `str` subclass so every existing consumer of the user id keeps
+    working unchanged, while `slack.main` can bind the frontend to the
+    team (and, under a bot token, the app's own bot id) that auth.test
+    actually authenticated -- the values payloads are then checked
+    against. Empty attributes mean auth.test did not report them.
+    """
+
+    team_id: str
+    bot_id: str
+
+    def __new__(cls, user_id: str, *, team_id: str = "", bot_id: str = ""):
+        identity = super().__new__(cls, user_id)
+        identity.team_id = team_id
+        identity.bot_id = bot_id
+        return identity
+
+
+def _app_id_from_app_token(app_token: str) -> str:
+    """The app id embedded in an `xapp-1-A...-...` token, or ""."""
+    parts = app_token.split("-")
+    if len(parts) >= 4 and parts[0] == "xapp" and parts[2].startswith("A"):
+        return parts[2]
+    return ""
+
+
+async def check_slack(app_token: str, token: str) -> SlackIdentity:
     """Verify Slack tokens are valid. `token` is the bearer used for the API —
     either a user token (xoxp-) or a bot token (xoxb-). Returns the user_id it
     authenticates as (the bot's own user id for a bot token), which the frontend
-    uses for the @mention gate and self-message checks."""
+    uses for the @mention gate and self-message checks, carrying the auth.test
+    team_id (and bot_id under a bot token) for the frontend's team binding.
+
+    App/bot consistency, as far as the API lets it be checked here: under a
+    bot token, auth.test names the bot, `bots.info` names that bot's app,
+    and the app-level token embeds its app id -- all three must agree, or
+    the tokens are crossed between installs and startup refuses. A check
+    that cannot be performed (auth.test reports no bot_id, the app token
+    does not parse) is logged, not silently skipped; a check that is
+    performed and fails is fatal. The socket hello frame repeats the app
+    check at connect time in the frontend.
+    """
     kind = "bot" if token.startswith("xoxb-") else "user"
+    if not app_token.startswith("xapp-"):
+        raise _exit("SLACK_APP_TOKEN must start with 'xapp-'")
     async with httpx.AsyncClient() as client:
         resp = await client.post(
             "https://slack.com/api/auth.test",
@@ -382,18 +475,59 @@ async def check_slack(app_token: str, token: str) -> str:
         user_id = data.get("user_id")
         if not user_id:
             raise _exit("Slack auth.test returned no user_id")
+        team_id = data.get("team_id") or ""
+        if not isinstance(team_id, str):
+            team_id = ""
+        if not team_id:
+            logger.warning(
+                "Slack auth.test returned no team_id; the frontend will "
+                "run without a team binding"
+            )
+        bot_id = data.get("bot_id") or ""
+        if not isinstance(bot_id, str):
+            bot_id = ""
         logger.info(
-            "Slack %s token: %s (%s, %s)",
+            "Slack %s token: %s (%s, %s, team %s)",
             kind,
             data.get("user"),
             data.get("team"),
             user_id,
+            team_id or "<none>",
         )
 
-        if not app_token.startswith("xapp-"):
-            raise _exit("SLACK_APP_TOKEN must start with 'xapp-'")
+        app_id = _app_id_from_app_token(app_token)
+        if kind == "bot":
+            if not bot_id:
+                logger.warning(
+                    "Slack auth.test returned no bot_id for a bot token; "
+                    "app/bot consistency cannot be checked at startup"
+                )
+            elif app_id:
+                info_resp = await client.post(
+                    "https://slack.com/api/bots.info",
+                    headers={"Authorization": f"Bearer {token}"},
+                    data={"bot": bot_id},
+                )
+                info = info_resp.json()
+                if not info.get("ok"):
+                    raise _exit(
+                        "Slack bots.info failed for the bot token's bot: "
+                        f"{info.get('error', 'unknown')}"
+                    )
+                bot_app_id = (info.get("bot") or {}).get("app_id") or ""
+                if bot_app_id and bot_app_id != app_id:
+                    raise _exit(
+                        "Slack app token and bot token belong to different "
+                        f"apps (app token: {app_id}, bot token: "
+                        f"{bot_app_id}); use tokens from the same Slack app"
+                    )
+                if not bot_app_id:
+                    logger.warning(
+                        "Slack bots.info returned no app_id; app/bot "
+                        "consistency cannot be checked at startup"
+                    )
         logger.info("Slack app token: format ok")
-        return user_id
+        return SlackIdentity(str(user_id), team_id=team_id, bot_id=bot_id)
 
 
 def _setup_logging() -> None:
@@ -443,7 +577,11 @@ def run_slack() -> tuple[str, str, str]:
     startup on a list that cannot work, not to own the answer.
     """
     _setup_logging()
-    _raise_on_failures(checks.check_slack(settings.environment()))
+    slack_checks = checks.check_slack(settings.environment())
+    for result in slack_checks:
+        if result.status == "warn":
+            logger.warning("slack config: %s: %s", result.name, result.detail)
+    _raise_on_failures(slack_checks)
     app_token = os.environ["SLACK_APP_TOKEN"]
     _, token = checks.resolve_slack_token(settings.environment())
     for legacy, preferred in checks.slack_deprecations(settings.environment()):

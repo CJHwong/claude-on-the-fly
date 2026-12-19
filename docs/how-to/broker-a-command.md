@@ -33,8 +33,33 @@ Before adding a tool:
 6. Restart the chat and jobs daemons so shims are rebuilt.
 7. Test one allowed command, one rejected command, and every readback refusal.
 
-Chat turns and cron jobs both go through the broker. A job has nobody to ask, so a
-command that a chat turn would ask the operator about is refused for a job instead.
+Chat turns and cron jobs both go through the broker — in `cotf-brokerd` by
+default (`broker.privsep: enforce`), so the frontend process does not hold the
+tool's credential. A job has nobody to ask, so a command that a chat turn would
+ask the operator about is refused for a job instead.
+
+## Destination and identity flags are refused outright
+
+An allowed prefix does not make every flag safe. Flags that redirect the
+credential to a destination or identity you never configured are refused
+readback-style, in every spelling, before the allowlist result matters:
+endpoint/host overrides (`--endpoint-url`, `--endpoint`, `--hostname`,
+`--host`, `--url`, `--base-url`, `--api-url`, `--server`,
+`--region-endpoint`), identity switches (`--profile`, `--account`,
+`--project`, `--subscription`, `--tenant`, `--context`, `--cluster`,
+`--kubeconfig`, `--config-file`, `--role-arn`, `--assume-role-arn`,
+`--credential-helper`, `--sso-session`), and `--web` (plus `gh -w`, including
+inside a shorthand cluster like `-vw`), which hands the invocation to a
+browser outside every gate. Long flags also match `=value` and unambiguous
+prefix spellings of four or more characters, so `--endpoint-u` does not slip
+past, and `--config` refuses because it prefixes `--config-file`. There is no
+per-tool opt-out: if a tool legitimately needs a different endpoint or
+profile, configure that identity as the brokered credential itself (for
+example via `env_passthrough` naming the profile variable the daemon sets),
+not as an agent-supplied flag. Flags outside this list are still passed
+through after an allowed prefix, so a recipient/destination argument the list
+does not name — a channel, an address, a repository — remains the agent's to
+choose; scope the credential itself accordingly.
 
 ## Admit a REST subcommand for reads only
 

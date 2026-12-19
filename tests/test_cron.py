@@ -129,7 +129,7 @@ async def fire_and_settle(cron: CronDaemon, entry: CronEntry) -> None:
 class TestConfigShape:
     def test_prompt_only_entry_loads(self, tmp_path: Path) -> None:
         path = cfg(tmp_path, {"name": "digest", "cron": "0 9 * * *", "prompt": "hi"})
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.kind == "prompt"
 
     def test_command_with_prompt_is_a_producer(self, tmp_path: Path) -> None:
@@ -142,12 +142,12 @@ class TestConfigShape:
                 "prompt": "work {{ item.key }}",
             },
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.kind == "producer"
 
     def test_command_alone_is_a_side_effect(self, tmp_path: Path) -> None:
         path = cfg(tmp_path, {"name": "prune", "cron": "0 4 * * *", "command": "true"})
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.kind == "command"
 
     def test_prompt_and_prompt_file_together_is_rejected(self, tmp_path: Path) -> None:
@@ -275,7 +275,7 @@ class TestUnknownKeys:
                 "max_fires": 5,
             },
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.kind == "producer"
 
     def test_a_legacy_script_entry_still_loads(self, tmp_path: Path) -> None:
@@ -290,7 +290,7 @@ class TestUnknownKeys:
                 "args": ["--verbose"],
             },
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.command == "/opt/prune.sh --verbose"
 
 
@@ -307,7 +307,7 @@ class TestProducerTimeout:
                 "prompt": "work {{ item.key }}",
             },
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.producer_timeout == PRODUCER_TIMEOUT_S
 
     def test_an_entry_may_raise_its_own(self, tmp_path: Path) -> None:
@@ -322,7 +322,7 @@ class TestProducerTimeout:
                 "producer_timeout": 300,
             },
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.producer_timeout == 300
         assert entry.timeout == 1800
 
@@ -381,7 +381,7 @@ class TestPromptFile:
             tmp_path,
             {"name": "a", "cron": "* * * * *", "prompt_file": "./prompts/jira.md"},
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.prompt_source() == "brief"
 
     def test_missing_prompt_file_fails_at_load(self, tmp_path: Path) -> None:
@@ -398,7 +398,7 @@ class TestPromptFile:
         brief = tmp_path / "b.md"
         brief.write_text("first", encoding="utf-8")
         path = cfg(tmp_path, {"name": "a", "cron": "* * * * *", "prompt_file": "b.md"})
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.prompt_source() == "first"
 
         brief.write_text("second", encoding="utf-8")
@@ -504,7 +504,7 @@ class TestAdmission:
         assert job.platform == "cron"
         assert job.origin == {"kind": "cron", "entry": "jira"}
         assert job.timeout == 1800.0
-        assert job.prompt == "work ACE-1"
+        assert "work ACE-1" in job.prompt and "UNTRUSTED" in job.prompt
 
     def test_an_already_queued_item_is_not_enqueued_twice(self, tmp_path: Path) -> None:
         queue = FakeQueue()
@@ -589,7 +589,7 @@ class TestPlainEntry:
         (job,) = queue.jobs
         assert job.key == "digest"
         assert job.session_key is None
-        assert job.prompt == "summarise"
+        assert "summarise" in job.prompt
 
     def test_a_still_running_previous_fire_blocks_the_next(
         self, tmp_path: Path
@@ -971,7 +971,7 @@ class TestReload:
         path.write_text("entries: not-a-list", encoding="utf-8")
         cron._maybe_reload()
 
-        assert set(cron._state) == {"a"}
+        assert set(cron._state) == {"a", "workspace-retention"}
 
 
 class TestStop:
@@ -1050,7 +1050,7 @@ class TestLegacySchema:
             ),
             encoding="utf-8",
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.name == "hello"
         assert entry.kind == "prompt"
 
@@ -1071,7 +1071,7 @@ class TestLegacySchema:
             ),
             encoding="utf-8",
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.kind == "command"
         assert entry.command == "/opt/bin/cleanup.sh --verbose -n 3"
 
@@ -1095,7 +1095,7 @@ class TestLegacySchema:
             ),
             encoding="utf-8",
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.command == "'/opt/my scripts/go.sh' 'one; echo two'"
 
     def test_script_and_command_together_is_rejected(self, tmp_path: Path) -> None:
@@ -1163,7 +1163,7 @@ class TestMigration:
 
         assert summary is not None
         written = load_config(tmp_path / "cron.yaml")
-        assert [e.name for e in written] == ["hello"]
+        assert [e.name for e in written] == ["hello", "workspace-retention"]
         assert not legacy.exists(), "the old name must stop being loadable"
         kept = tmp_path / "schedule.yaml.migrated"
         assert "# my notes" in kept.read_text(), "the original is preserved verbatim"
@@ -1238,7 +1238,7 @@ class TestMigration:
         assert 'args: ["--verbose"]' in body
         assert "# keep me" in body
         # And it still loads, translated in memory.
-        (entry,) = load_config(tmp_path / "cron.yaml")
+        entry = load_config(tmp_path / "cron.yaml")[0]
         assert entry.kind == "command"
         assert entry.command == "/opt/cleanup.sh --verbose"
 
@@ -1375,27 +1375,34 @@ class TestConfigRejections:
             )
 
     def test_a_prompt_file_that_cannot_be_read_names_the_entry(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch
     ) -> None:
         """It exists at validate time and is re-read on every fire, so an
         unreadable one has to fail with its own message rather than a bare OSError."""
         unreadable = tmp_path / "prompt.md"
         unreadable.write_text("hello {{ item.key }}", encoding="utf-8")
-        unreadable.chmod(0o000)
-        try:
-            with pytest.raises(ValueError, match="cannot read prompt_file"):
-                load_config(
-                    cfg(
-                        tmp_path,
-                        {
-                            "name": "a",
-                            "cron": "* * * * *",
-                            "prompt_file": str(unreadable),
-                        },
-                    )
+        # Refuse the read directly instead of chmod 0o000: root is never
+        # refused a read, so the permission-bit version read the template
+        # and failed on its undefined variable instead (under root).
+        real_read_text = Path.read_text
+
+        def refuse_prompt_read(self, *args, **kwargs):
+            if self == unreadable:
+                raise PermissionError("permission denied")
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", refuse_prompt_read)
+        with pytest.raises(ValueError, match="cannot read prompt_file"):
+            load_config(
+                cfg(
+                    tmp_path,
+                    {
+                        "name": "a",
+                        "cron": "* * * * *",
+                        "prompt_file": str(unreadable),
+                    },
                 )
-        finally:
-            unreadable.chmod(0o644)
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1493,7 +1500,7 @@ class TestMaybeReload:
         _os.utime(path, (0, 0))
         with caplog.at_level("INFO", logger="claude_on_the_fly.cron"):
             cron._maybe_reload()
-        assert set(cron._state) == {"a", "b"}
+        assert set(cron._state) == {"a", "b", "workspace-retention"}
         assert "reloaded (+1 -0 ~0)" in "\n".join(
             r.getMessage() for r in caplog.records
         )
@@ -1540,7 +1547,7 @@ class TestUnknownKeyIsFatalOnlyAtStartup:
         with caplog.at_level("ERROR", logger="claude_on_the_fly.cron"):
             cron._maybe_reload()
 
-        assert set(cron._state) == {"a"}
+        assert set(cron._state) == {"a", "workspace-retention"}
         assert cron._state["a"].next_fire == before
         assert "keeping prior entries" in caplog.text
         assert "unknown key 'model'" in caplog.text
@@ -1597,7 +1604,7 @@ class TestRunLoop:
         for state in cron._state.values():
             state.next_fire = datetime(2000, 1, 1)
         await asyncio.wait_for(cron.run(), timeout=5)
-        assert fired == ["a"]
+        assert fired == ["a", "workspace-retention"]
         assert all(s.next_fire.year > 2000 for s in cron._state.values())
 
     async def test_an_entry_whose_time_has_not_come_is_skipped(
@@ -1974,12 +1981,13 @@ class TestSummary:
             for line in capsys.readouterr().err.splitlines()
             if line.startswith("  ")
         ]
-        assert len(lines) == 2
-        # Both rows pad the name to the longest one's width, so every later column
-        # starts at the same offset.
+        # The two configured entries plus the built-in retention job.
+        assert len(lines) == 3
+        # Every row pads the name to the longest one's width, so every later
+        # column starts at the same offset.
         assert [line.index("next:") for line in lines].count(
             lines[0].index("next:")
-        ) == 2
+        ) == 3
 
     async def test_a_one_shot_row_shows_its_at_time_not_cron(
         self, tmp_path: Path, capsys
@@ -2128,11 +2136,12 @@ class TestRunCommand:
         assert "timed out after 0.2s" in out
         assert rc is None
 
-    async def test_output_past_the_cap_is_truncated_loudly(
+    async def test_output_past_the_cap_is_killed_and_refused_loudly(
         self, tmp_path: Path, monkeypatch, caplog
     ) -> None:
-        """A runaway producer would otherwise be parsed in full and every line of it
-        admitted as an item."""
+        """A runaway producer is killed at the cap while streaming and the
+        whole fire refused: buffering it all and truncating after the
+        fact would parse a partial prefix as if it were the work list."""
         from claude_on_the_fly import cron as cron_mod
 
         monkeypatch.setattr(cron_mod, "MAX_PRODUCER_BYTES", 32)
@@ -2142,14 +2151,15 @@ class TestRunCommand:
             FakeQueue(),
         )
         with caplog.at_level("ERROR", logger="claude_on_the_fly.cron"):
-            out, _rc = await cron._run_command(
+            out, rc = await cron._run_command(
                 "printf 'x%.0s' $(seq 1 200)",
                 timeout=10,
                 capture=True,
                 scheduled_at=STAMP,
             )
-        assert len(out) == 32
-        assert "truncating to 32" in "\n".join(r.getMessage() for r in caplog.records)
+        assert rc is None
+        assert "exceeded 32 bytes" in out
+        assert "exceeded 32 bytes" in "\n".join(r.getMessage() for r in caplog.records)
 
 
 @pytest.fixture
@@ -2269,6 +2279,7 @@ async def test_timeout_still_alerts_when_shell_wins_exit_race(tmp_path, monkeypa
     proc.pid = 4242
     proc.returncode = 0
     proc.wait = AsyncMock(side_effect=[TimeoutError, 0])
+    proc.stdout = None  # no output stream in this mock
     monkeypatch.setattr(
         asyncio, "create_subprocess_shell", AsyncMock(return_value=proc)
     )
@@ -2411,7 +2422,7 @@ class TestMinToolCalls:
 
     def test_it_is_unset_by_default(self, tmp_path: Path) -> None:
         path = cfg(tmp_path, {"name": "a", "cron": "* * * * *", "prompt": "x"})
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.min_tool_calls == 0
 
     def test_an_entry_may_set_one(self, tmp_path: Path) -> None:
@@ -2424,7 +2435,7 @@ class TestMinToolCalls:
                 "min_tool_calls": 2,
             },
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.min_tool_calls == 2
 
     def test_a_negative_floor_is_refused(self, tmp_path: Path) -> None:
@@ -2486,7 +2497,7 @@ class TestMinToolCalls:
                 "min_tool_calls": 1,
             },
         )
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         assert entry.min_tool_calls == 1
 
     def test_the_floor_rides_to_the_worker_on_the_job(self, tmp_path: Path) -> None:
@@ -2569,7 +2580,7 @@ class TestSuccessMarker:
         else:
             entry_fields.update(prompt=prompt)
         path = cfg(tmp_path, entry_fields)
-        (entry,) = load_config(path)
+        entry = load_config(path)[0]
         queue = FileInboxQueue(tmp_path / "queue")
         sink = _RecordingAlertSink()
         cron = CronDaemon(
@@ -2633,7 +2644,7 @@ class TestOneShotAt:
     # --- config ---
 
     def test_an_at_entry_loads_with_no_cron(self, tmp_path: Path) -> None:
-        (entry,) = load_config(cfg(tmp_path, self._at_entry()))
+        entry = load_config(cfg(tmp_path, self._at_entry()))[0]
         assert entry.at is not None
         assert entry.cron is None
         assert entry.kind == "prompt"
@@ -2997,10 +3008,10 @@ class TestMissedFires:
     ) -> None:
         cron, _queue = _missed_daemon(tmp_path, _hourly())
 
-        def broken(key, state):
+        def broken(key, mutate):
             raise OSError("disk full")
 
-        monkeypatch.setattr(cron._key_state, "save", broken)
+        monkeypatch.setattr(cron._key_state, "update", broken)
         cron._record_schedule(cron._state["a"].entry, datetime(2026, 1, 1, 9, 0))
 
         assert "could not record its scheduled fire" in caplog.text
@@ -3048,7 +3059,7 @@ class TestScheduledAt:
         cron = daemon(tmp_path, cfg(tmp_path), queue)
         entry = _producer_entry(prompt="{{ item.key }} at {{ scheduled_at }}")
         cron._admit(entry, [{"key": "ACE-1"}], STAMP)
-        assert queue.jobs[0].prompt == f"ACE-1 at {STAMP}"
+        assert f"ACE-1 at {STAMP}" in queue.jobs[0].prompt
 
     def test_a_plain_prompt_using_it_loads(self, tmp_path: Path) -> None:
         entries = load_config(cfg(tmp_path, _hourly()))

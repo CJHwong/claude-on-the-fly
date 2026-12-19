@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pytest"]
+# dependencies = ["pytest==9.0.3"]
 # ///
 """Fixture tests for select_candidates.py: a tiny thread index, rollouts and cron logs."""
 

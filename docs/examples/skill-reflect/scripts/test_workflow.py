@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pytest", "pyyaml>=6.0"]
+# dependencies = ["pytest==9.0.3", "pyyaml==6.0.3"]
 # ///
 """Run two weekly reviews through the public helper commands."""
 

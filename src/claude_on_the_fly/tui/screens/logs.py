@@ -15,6 +15,7 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, ListItem, ListView, RichLog, Static
 
 from claude_on_the_fly.agent import DATA_DIR
+from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
 from claude_on_the_fly.tui.render import tail_lines
 from claude_on_the_fly.tui.screens.overlay import OverlayScreen
 
@@ -23,11 +24,18 @@ TAIL_LINES = 500
 
 
 def _available_logs() -> list[Path]:
-    if not LOG_DIR.is_dir():
+    """Log files to list, newest first. Symlinks are refused: a link
+    planted in the log directory must not turn the log browser into a
+    reader for an arbitrary file."""
+    if LOG_DIR.is_symlink() or not LOG_DIR.is_dir():
         return []
     return sorted(
-        (p for p in LOG_DIR.iterdir() if p.is_file() and p.suffix == ".log"),
-        key=lambda p: p.stat().st_mtime,
+        (
+            p
+            for p in LOG_DIR.iterdir()
+            if not p.is_symlink() and p.is_file() and p.suffix == ".log"
+        ),
+        key=lambda p: p.lstat().st_mtime,
         reverse=True,
     )
 
@@ -55,7 +63,11 @@ class LogsScreen(OverlayScreen):
                 yield Static("Logs", id="logs-title")
                 yield ListView(id="logs-list")
             with Vertical(id="logs-main"):
-                yield RichLog(id="logs-content", wrap=False, highlight=False)
+                # markup=False explicitly (D14): log content is data; a
+                # bracketed fragment in a line must never parse as markup.
+                yield RichLog(
+                    id="logs-content", wrap=False, highlight=False, markup=False
+                )
         yield Footer()
 
     def on_mount(self) -> None:
@@ -76,6 +88,7 @@ class LogsScreen(OverlayScreen):
         if (
             self._preselect is not None
             and self._preselect not in self._files
+            and not self._preselect.is_symlink()
             and self._preselect.is_file()
         ):
             self._files.insert(0, self._preselect)
@@ -108,11 +121,18 @@ class LogsScreen(OverlayScreen):
             return
         log = self.query_one("#logs-content", RichLog)
         log.clear()
+        if self._selected.is_symlink():
+            log.write("=== refusing to read a symlinked log file ===")
+            self._rendered_mtime = None
+            return
         log.write(f"=== {self._selected} ===")
         for line in tail_lines(self._selected, TAIL_LINES):
-            log.write(line.rstrip("\n"))
+            # Mask on display: rows written before the log filter
+            # existed (or by a direct writer) may still carry a
+            # credential, and this screen is screenshot/share shaped.
+            log.write(mask_secrets(strip_controls(line.rstrip("\n")))[0])
         try:
-            self._rendered_mtime = self._selected.stat().st_mtime
+            self._rendered_mtime = self._selected.lstat().st_mtime
         except OSError:
             self._rendered_mtime = None
 
@@ -121,8 +141,10 @@ class LogsScreen(OverlayScreen):
         # second when the daemon is quiet.
         if self._selected is None:
             return
+        if self._selected.is_symlink():
+            return
         try:
-            mtime = self._selected.stat().st_mtime
+            mtime = self._selected.lstat().st_mtime
         except OSError:
             return
         if mtime == self._rendered_mtime:

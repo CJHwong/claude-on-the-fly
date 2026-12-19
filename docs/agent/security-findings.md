@@ -29,6 +29,13 @@ upgrade path, so none of that was covered by it.
 
 | Finding | Where | Evidence |
 |---|---|---|
+| Loopback was fully open by default and per-session services were unauthenticated, so one session could CONNECT through another's proxy and inherit its approved hosts | `config.yaml` (`sandbox.broker_only_loopback: true` bundled), `egress.EgressProxy` (per-session bearer token, `Proxy-Authorization` required), `permissions` (`/decide` and `/notify` bearer-authenticated, header only) | Bundled default merges under existing operator files; only an explicit `false` re-opens macOS loopback. Linux namespaces were always broker-only |
+| `network-bind`/`network-inbound` were not denied, so a jailed process could bind `0.0.0.0` and exfiltrate over the LAN without touching the CONNECT proxy | `seatbelt/jail.sb` | Profile now denies both, re-allowing only `(local ip "localhost:*")`; live macOS re-verification is in `scripts/verify-macos.sh` scope, not claimed here |
+| `--web` (and other destination/identity flags) launched a browser / redirected the credential outside every gate, because the command allowlist is a leading-prefix gate | `commands.refused_destination` | Destination/identity flags refused readback-style in every spelling, including `=value`, unambiguous prefixes, and `gh -w` inside shorthand clusters |
+| `~/.claude.json` was writable, holding global `mcpServers` and trust state | `seatbelt/jail.sb`, `sandbox` per-session copy | macOS denies the write; Linux mounts a per-session copy so writes never reach the operator's file |
+| Project agent-instruction files were writable (`.claude/settings*.json`, `.envrc`, hooks registration surface) | `sandbox._PROJECT_WRITE_DENIES`, seatbelt terminal deny regex | Settings, skills/agents/commands, `.codex`, `.agents/skills`, `.envrc`, `.env`, `.mcp.json`, `.git/hooks`+`config`, shell rc/gitconfig, `.vscode`/`.idea`, pre-commit config are write-denied at the workspace root and nested (Linux scan, macOS regex). Workspace `CLAUDE.md`/`AGENTS.md` remain writable by design (persona links) |
+| Approval grant digests collided across whitespace, pty grants used a 48-bit truncated digest, and `/decide`+`/notify` carried no bearer token | `permissions.subject_for`, `permissions.Dialog._digest`, `permissions` HTTP service | Grants bind the exact complete tool input by full SHA-256 digest; pty subjects hash the full dialog body, options and answer keys; both endpoints require the bearer token in a header |
+| A jailed turn's pane ran on the shared tmux server, so it could address other sessions (`send-keys -t <other>`) | `tmux.PANES_DIRNAME`, `sandbox._panes_deny_rules`, Linux grants | The panes subtree and socket are no longer granted into either jail. Cost, accepted: jailed claude-pty degrades to its script backend, unmirrored, dialog undrivable; codex pty keeps its daemon-created pane |
 | macOS login shells moved Homebrew ahead of a command session's shims. A privacy hook also stalled when its local service was unreachable. | `backends/codex.py`, `sandbox_macos.py` | On a real Codex PTY job the login shell selected Homebrew for four tools. Non-login routing restored the broker. Adding only the trusted hook port let the hook respond while a separate loopback listener received no connections. The full worker can reach any service on a configured port, so leave the list empty unless the operator trusts that endpoint. |
 | The Linux dotenv mask swept with `followlinks=False`, so a symlinked directory inside a granted config tree was never descended into and the token file beneath it stayed readable inside the jail. The mask list also held the walked path rather than the real one, and a mask is a bind mount over a path, so even a found file stayed readable under its real name. macOS was never affected: one unanchored regex matches either path | `sandbox._dotenvs_under`, `sandbox._linux_masked` | Measured on a real Linux host where `~/.claude/skills` is a symlink to a skills repository: `cat` of that skill's `.env` inside the jail returned the token before the change and is refused after it. The sweep now follows directory symlinks with a visited set of realpaths to break loops, and masks realpaths. Both halves fail without the change |
 | A workspace name reached `_PROJECT_DIR` unsanitized, so a traversal made the data dir agent-writable, and `cron.yaml` from there is unjailed shell with the daemon's environment | `agent.workspace_path` | Traversal reproduced, then contained; regression tests for both the Slack and journal entry points |
@@ -85,6 +92,10 @@ upgrade path, so none of that was covered by it.
 | macOS `jail.sb` had four loopback slots and `_loopback_ports` can name five, so with `sandbox.broker_only_loopback` on, the ollama port an ollama turn gets as `OLLAMA_HOST` fell off the end and the overflow only warned | `sandbox_macos._LOOPBACK_SLOTS`, `seatbelt/jail.sb` `_LOOPBACK_ALT4` | A fifth slot. Live on macOS with `broker_only_loopback` on and five services named: all five reachable, the ollama slot included, and an unlisted sixth port refused |
 | The Linux jail mounts `~/.claude` read-only, but bwrap mounts the links inside it and not their targets, so a deployment that keeps `~/.claude/skills` (or a single skill) as a link into another repository gave the agent a skills tree it could not read | `sandbox._claude_link_targets` | The target of each link directly under `~/.claude` and under `skills/`, `agents/` and `commands/` is added read-only. A target `sandbox.extra_paths` would refuse is refused here too, so a link into `~/.ssh` or at `$HOME` reopens nothing. Covered on Linux only; the macOS half is open below |
 | A `DATA_DIR/memory` that is a link into another directory was a dangling link inside the jail: the tmpfs data dir holds the granted target but not the link, so every memory read and write failed | `sandbox._linux_wrap` | The link is recreated with `--symlink`, the same way the uv interpreter link is. The target still needs its own write grant; without one the link resolves and the write is refused, which is the intended result |
+| The taint check let tainted content run four ways. (1) The operator split cut inside quotes, so `./x.sh "a;b" && true` left `./x.sh "a`, which does not lex, and the piece was skipped. (2) A file it could not `lstat` or read passed. (3) A file over `_MAX_CANDIDATE_BYTES` has no content digest, so a renamed copy of a large tainted file passed. (4) Candidates past `_MAX_CANDIDATES` were never checked, so `env A=1 ...x600 ./x.sh` hid the script | `permissions.taint_refusal`, `taint.TaintRegistry._candidate_refusal`, `taint._oversize_sizes_under` | (1) An unlexable piece is checked word by word, split at whitespace and quotes. Refusing it instead was measured against 99,095 real Bash commands: 71,567 had such a piece. (2) to (4) refuse in `enforce` and log in `warn`, and only while the registry holds an entry. (3) refuses only an oversize file whose size equals a tainted oversize file, because `uv`, `node`, `gh`, `codex` and `ollama` all exceed the limit. Every case has a test that fails without its fix, and brokerd has one through the real registry |
+| A daemon restarted from inside an agent turn inherited that turn's egress proxy, command-broker endpoint and token. On 2026-12-18 on the deployed macOS host the proxy died with the old daemon, the restarted jobs daemon started the shared tmux server, and its global environment gave the dead `HTTPS_PROXY` to every later pane: 11 chats and 3 jobs hung on connection refused. A pane env file only exported keys that differed from the daemon's, so nothing overrode it | `sandbox.drop_inherited_turn_env` (called by the slack, telegram, cron, jobs worker and watchdog daemons), `backends/codex._pane_env_file` | A daemon whose environment carries a turn's endpoint variables drops them, loopback proxies and broker capability URLs, and logs the names; an operator's own proxy and a local model URL survive. The pane file exports or unsets every turn-scoped key. A real tmux test starts a server holding a dead proxy and asserts a later pane does not see it; it fails without the fix |
+| The Linux wrap writes a deny placeholder for each absent operator codex entry (`config.toml`, `AGENTS.md`, `hooks.json`) after `codex_state.ensure_home` ran. `ensure_home` had skipped those names because their targets were absent, so the pre-spawn `verify_home` found a real target with no link and refused the turn. This failed closed: the first codex turn on a Linux host without those files was refused, and no turn ran with an unchecked home | `backends/codex._run_codex_exec` | `ensure_home` runs again after `sandbox.wrap` and links the new placeholders. `test_a_placeholder_the_jail_writes_after_ensure_is_linked_before_spawn` fails without it. CI on PR #181 measured 7 refused jailed account tests; on a Linux host all 83 jail and parity tests pass with the fix |
+| On Ubuntu 24.04 and later, the AppArmor profile `bwrap-userns-restrict` confines unprivileged bwrap with `deny capability`. The capabilities still read as held in `/proc/self/status`, but the taint launcher's `noexec` remount and its bounding-set drop both fail with EPERM, so with `security.taint: enforce` every tainted jailed turn was refused (exit 126). It failed closed. Measured on the Linux test host and the CI runner | `sandbox_linux.mount_capability_usable`, `jail_argv(mount_capability=)` | A cached probe uses the retained capabilities once in a real bwrap. Where they do not work, the jail asks for no `CAP_SYS_ADMIN` and the launcher applies the Landlock execute deny (`--force-landlock`). The capability check is unchanged: only the `CAP_SETPCAP` residue is accepted. The live parity test follows the probe, and the Landlock live test now runs inside bwrap. Cost, documented in `docs/how-to/enable-sandboxing.md`: a new file in an ancestor of a taint root does not execute |
 
 ## Open
 
@@ -99,81 +110,65 @@ of enumerate-the-bad, which the profile itself admits. `deny-most` does not have
 is the posture to deploy.
 
 **A planted symlink turns the session grant into a filesystem-wide grant.** With
-`scope_sessions` off, `projects/` is writable, so a turn can create a symlink named with
-its own workspace hash. `_claude_session_paths` realpaths that path when building the
-grant, so turning `scope_sessions` on — the recommended hardening — hands the profile the
-symlink's target. On Linux `_ensure_session_mount_sources` also `mkdir`s through it as the
-unjailed daemon. `_preflight_protected_symlinks` checks only the six `_codex_protected`
-entries.
+`scope_sessions` explicitly off (no longer the default), `projects/` is writable, so a
+turn can create a symlink named with its own workspace hash. `_claude_session_paths`
+realpaths that path when building the grant, so turning `scope_sessions` back on hands
+the profile the symlink's target. On Linux `_ensure_session_mount_sources` also
+`mkdir`s through it as the unjailed daemon. `_preflight_protected_symlinks` checks only
+the six `_codex_protected` entries.
 
 **A command `allow` entry is a prefix match on leading tokens.** Measured: the entry
 `restart cotf-ptt-daemon.service` admitted `restart cotf-ptt-daemon.service
-cotf-slack.service`, so an entry meant for one unit restarts any unit named after it. It
-is harmless today, because no deployment writes per-target entries. An exact-match form
-of entry would close it.
+cotf-slack.service`, so an entry meant for one unit restarts any unit named after it.
+Named sandbox profiles now have an `exact` argv form, but the global `commands.tools`
+allowlist is still prefix-only, so a per-target global entry still over-admits.
 
 ### Egress
 
-**`network-bind` and `network-inbound` are not denied.** `jail.sb` denies outbound only.
-Measured: a jailed process bound `0.0.0.0`, a client outside the sandbox connected over
-the host's LAN address, and the payload left without touching the CONNECT proxy or its
-logs.
-
-Closing it is not free, and the reason is measured rather than assumed. SBPL cannot
-express "bind loopback, refuse the network":
-
-- `(local ip "127.0.0.1:*")` is rejected outright — *host must be `*` or `localhost`*.
-- `(local ip "localhost:*")` permits a `0.0.0.0` bind too, so it does not discriminate.
-- `(deny network-inbound)` blocks the bind itself, loopback included, and an
-  `(allow network-inbound (remote ip "localhost:*"))` does not rescue it: the check
-  happens at bind, before any peer exists.
-
-So it is all-or-nothing, and denying it costs every listener the agent runs, which
-`jail.sb` advertises as supported. Left open deliberately: the LAN path needs an attacker
-already on the network, while the outbound gate holds.
-
-**Loopback is fully open by default.** `sandbox.broker_only_loopback` is off unless set,
-so `_loopback_specs` returns `localhost:*` for every slot. `SessionEgress` and
-`SessionPermissions` start one unauthenticated service per chat, so one session's agent
-can CONNECT through another session's proxy and inherit every host that operator
-approved. Closes by defaulting the setting on, or by authenticating both services the way
-the credential and command brokers already are.
-
-**`--web` launches a browser outside the sandbox.** Every allowlisted `gh` and `acli`
-subcommand accepts `-w/--web`, the allowlist is a leading-prefix gate, and the broker is
-unjailed. The URL is attacker-chosen, so data can ride in the query string. Bounded to
-github.com and the configured Atlassian site.
+No open egress findings at this revision; the loopback, LAN-bind and `--web`
+items that used to live here are in the Fixed table.
 
 ### Execution that outlives the turn
 
+**The taint check still truncates in three places, silently.** `_token_candidates` keeps
+the first `_MAX_GLOB_MATCHES` (256) matches of a glob. `_content_digests_under` stops after
+`_MAX_CONTENT_DIGEST_FILES` files or `_MAX_CONTENT_DIGEST_BYTES` bytes, and an oversize
+file counts toward the byte bound, so one large file can end the scan early.
+`_oversize_sizes_under` scans the tree as it is now, so if the original oversize file is
+deleted after it is copied, the copy passes. Found by the 2026-12-19 coverage review; not fixed.
+
 **`~/.claude/shell-snapshots` is writable and the CLI sources it** on a later Bash tool
 call. The grant is already unsupported by measurement: a jailed turn that provably ran a
-Bash tool wrote no snapshot. Kept only because dropping it touches the pty path, which
-has never run under the jail.
-
-**`~/.claude.json` is writable**, and it holds global `mcpServers` definitions and
-trust-dialog state. Inconsistent with `_PROJECT_WRITE_DENIES`, which denies the
-workspace-local `.mcp.json` for exactly this reason.
+Bash tool wrote no snapshot. Kept only because dropping it touches the pty path, whose jailed form is the
+script-fallback degrade rather than a measured pane run.
 
 **`plugins/cache` is writable for both backends**, and holds the code a manifest points
 at. The `plugins/` root is denied so a manifest cannot be added; the code below it is not.
 
-**Project agent-instruction files are writable.** The terminal project deny block covers
-`.mcp.json`, `.git/hooks` and the shell rc files, and omits `.claude/settings.json`,
-`.claude/settings.local.json`, `.claude/hooks/`, `CLAUDE.md`, `AGENTS.md`, `.envrc`.
-Settings hooks run commands and skip the approval path. Low against this threat model,
-since those hooks still run inside the jail, but it is the same capability `.mcp.json`
-was denied for.
+**`~/.codex/model.json` is writable for every jailed turn, and every thread shares it.**
+`ollama launch codex` (ollama 0.40.13, codex 0.178.0) rewrites this model catalog on each
+launch at `$HOME/.codex`, ignoring `CODEX_HOME`. It then starts codex with
+`-c model_catalog_json=<that path>`. Without the grant, every jailed codex+ollama turn
+died before codex started: `open ~/.codex/model.json: read-only file system`. The
+catalog has a `base_instructions` field that codex uses as its system prompt, so a turn
+can plant instructions for another thread's codex. Each launch rewrites the file first,
+so a planted entry survives only between another thread's ollama write and that codex's
+read. Accepted for now (operator decision, 2026-12-17). The closing fix is a private
+`model.json` per thread, bound over this path on Linux. macOS cannot remap a path, so
+it would refuse codex+ollama under the jail instead. Native codex never reads this
+file.
 
-**`codex_state.shared_link_targets` has no containment check.** It realpaths every entry
-under `~/.codex` and adds the result to the Linux read-only set. An operator who symlinks
-`~/.codex/prompts` to `$HOME` returns the whole home directory read-only, silently.
+**`codex_state.shared_link_targets` has no containment check on Linux.** It realpaths
+every entry under `~/.codex` and adds the result to the Linux read-only set. An operator
+who symlinks `~/.codex/prompts` to `$HOME` returns the whole home directory read-only,
+silently. The macOS half filters targets through the `extra_paths` refusal check
+(`sandbox._codex_link_read_paths`); the Linux grant list does not.
 
 **The upgrade payload has no integrity gate.** No tag pin, no `--verify-signatures`, no
 `--locked` or `--frozen`, so a changed `pyproject.toml` is re-resolved and its build
-backend runs unjailed. Matters most in the documented default posture, `sandbox.mode: off`,
-where an already-compromised turn's file writes become code the operator later runs on
-purpose.
+backend runs unjailed. Matters most where `sandbox.mode: off` (still an existing install's default when
+unset), where an already-compromised turn's file writes become code the operator later
+runs on purpose.
 
 **codex under the jail had no credential handoff.** The daemon hands claude its token
 through the environment. The obvious codex equivalent, `CODEX_ACCESS_TOKEN`, expects an
@@ -196,22 +191,6 @@ has the design and the measurements. Still open:
   file to a turn that is already running; the next turn is masked again.
 
 ### The self-test
-
-**`_runtime_read_paths` resolves `argv[0]` only.** In pty mode `argv[0]` is `claude-pty`,
-which execs a different binary plus tmux, and the five slots are already full. Under
-`deny-most` `$HOME` is opaque, so `claude` is invisible and `execvp` fails. The natural
-operator remedy is a wide `extra_paths` entry, which is the finding above.
-
-**A jailed turn's pane runs on a server the operator can attach to.** The
-`_PANE_SOCKET` allow above is what makes a jailed pty turn visible, and visibility is
-the point of the pane -- but it is also a channel. The socket is cotf's own tmux
-server, so an operator who attaches sees the turn, and a turn that can talk to the
-server can also address *other* sessions on it: `tmux send-keys -t <other>` reaches
-another thread's pane. Accepted for now, because every session on that server belongs
-to this daemon and a turn that wanted to influence another thread has cheaper routes
-through the shared workspace. The narrower shape is one server per thread, which costs
-a tmux process per concurrent turn and loses the single `tmux attach` an operator uses
-today. Not measured.
 
 **The daemon's claude-pty gate on Linux is narrower than the script's.** The lock it
 replaces is a directory in the claude config dir, so it excludes every claude-pty on
@@ -246,15 +225,17 @@ for a repository. Granting `~/.agents` alone cleared the failure with both still
 
 ### Cross-conversation writes
 
-Reads across conversations are a documented property. Writes are not: writing into
+Reads across conversations are a documented property only in the opt-out/unjailed
+posture. Writes are not: writing into
 another conversation's transcript or into shared memory makes a different user's turn
 act.
 
 **`DATA_DIR/memory` is one shared writable tree** across every thread and sender, and the
 system prompt has the agent read it every turn. Not fixed by `scope_sessions`.
 
-**Other threads' claude transcripts are writable** when `scope_sessions` is off, not only
-readable.
+**Other threads' claude transcripts are writable** when `scope_sessions` is explicitly
+off, or the turn is unjailed — not only readable. Scoped (the default) under `jail`,
+the grant covers only the running conversation's store.
 
 ### Frontends and journal
 
@@ -290,19 +271,12 @@ machine, and the label is daemon-internal state; left open.
 
 ### Approvals
 
-These only apply with `permissions.mode: ask`.
-
-**Approval digests collide across whitespace.** `_flatten` is `" ".join(text.split())`, so
-a compound command's canonical form equals a simple command's `shlex.join`. Demonstrated:
-an approved `echo curl <url>` covers `echo\ncurl <url>`, which is two commands, on the
-same standing grant. `apply_patch` flattens the patch body before hashing, so an approved
-line inside an `if` block replays dedented outside it.
-
-**`/decide` and `/notify` carry no bearer token**, unlike the command and credential
-brokers. A `/notify` loop drives Escape keystrokes into the operator's pty pane.
-
-**pty dialog grants use a 48-bit truncated digest** of wrap-damaged pane text, while the
-other two subjects were widened to the full digest.
+These only apply with `permissions.mode: ask`. The digest-collision, truncated
+pty digest and unauthenticated `/decide`+`/notify` findings that used to live
+here are fixed; see the Fixed table. What remains is structural: a card is
+only as good as the operator reading it, `claude_mode: auto` delegates the
+decision to a model, and a jailed claude-pty dialog cannot be driven at all
+(script fallback), so approvals under `jail` need the native backend.
 
 ## Considered while adding tmux panes
 
@@ -352,9 +326,10 @@ exist yet.
 
 ## Accepted, not fixing
 
-**One conversation can read another's transcripts** when `scope_sessions` is off. This is
-the design position, recorded in the security model. Protection at that level is an
-instruction in `_JAIL_GUIDANCE`, not a boundary.
+**One conversation can read another's transcripts** when `scope_sessions` is explicitly
+off, or the turn is unjailed (`off`/`env`). Scoped under `jail` is now the default, so
+this is an opt-out posture, not the design position. In the opt-out state protection is
+an instruction in `_JAIL_GUIDANCE`, not a boundary.
 
 **The threads of one conversation can read each other's transcripts and files** even with
 `scope_sessions` on, since a workspace is the conversation's directory and the grant follows
@@ -362,16 +337,16 @@ it (`protocol.Frontend.workspace_name`). Accepted: a Slack channel's threads sha
 audience, and a DM's threads share their one person. The conversation memory at
 `<workspace>/memory/` is shared on purpose for the same reason.
 
-**`--cap-drop ALL` and `no_new_privs` are absent from the bwrap argv.** Measured inside
-the jail: `CapEff=0`, `CapBnd=0`, `NoNewPrivs=1`. bubblewrap's defaults already cover it.
+**Capability and namespace posture is now explicit, not inherited.** The bwrap argv
+carries `--cap-drop ALL` (retaining only `CAP_SETPCAP` for the in-jail launcher, which
+drops every capability set, bounding included, before exec'ing the agent), host `/tmp`
+is a private tmpfs rather than a read-write bind, and `sandbox.strict_namespaces`
+(on by default) unshares PID, IPC, UTS and cgroup. Setting `strict_namespaces: false`
+restores the older fingerprinting surface as a deliberate, doctor-warned opt-out.
 
-**Host `/tmp` is bound read-write**, `--ro-bind / /` is recursive, and ipc/uts/cgroup are
-not unshared. Fingerprinting surface on a jail whose filesystem is readable by design.
-
-**`process-info*` and `signal` are granted, and the PID namespace is not unshared.**
-Already recorded under "Known limits". Measured: the process table and other processes'
-`cmdline` are readable and signalling is permitted, but `/proc/<pid>/environ` is *not*
-readable — bwrap's user namespace blocks it, so this is not a credential leak.
+**`process-info*` and `signal` are granted on macOS** (narrowed to self/session scope).
+On Linux the PID namespace is unshared by default, so a jailed turn sees only its own
+processes. Already recorded under "Known limits" in the security model.
 
 ## Checked and clear
 
@@ -391,7 +366,9 @@ replay from a partial journal record; submodules and the checkout's own `.git/ho
 
 ## Not covered by any review yet
 
-- claude-pty under the jail, on either platform.
+- claude-pty under the jail end to end on macOS (the Linux script-fallback degrade is
+  the documented behaviour; the macOS profile shape is unit/parity-tested, live
+  verification is `scripts/verify-macos.sh`).
 - MCP servers under the jail.
 - `permissions.mode: ask` end to end: the fourth loopback slot has never been filled by a
   real turn.

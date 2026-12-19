@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,11 +34,98 @@ INSTALL_URL = (
 )
 # The fetched installer bootstraps its sibling files in a second request. Pin
 # that request too, rather than allowing its default `main` ref to drift.
+# --proto/--proto-redir pin both the initial request and every redirect to
+# HTTPS: without them a redirect (or a compromised mirror answering the
+# first hop) could downgrade the fetch of a script we pipe into bash.
 MANUAL_HINT = (
-    f"curl -fsSL {INSTALL_URL} | "
+    f"curl --proto '=https' --proto-redir '=https' -fsSL {INSTALL_URL} | "
     f"CLAUDE_INTERACTIVE_P_REPO={PTY_INSTALL_REPO} "
     f"CLAUDE_INTERACTIVE_P_REF={PTY_INSTALL_COMMIT} bash"
 )
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+# Environment the installer subprocess may inherit. An allowlist, not the
+# daemon's whole environment: install.sh is third-party code fetched over
+# the network, and the daemon env holds bot tokens and API keys it has no
+# business reading (a compromised installer would otherwise exfiltrate
+# them with the same network access it installs over). What remains is
+# what an installer legitimately needs: PATH/HOME, locale, temp dir,
+# proxy settings (still HTTPS-verified end to end), and CLAUDE_CONFIG_DIR,
+# which decides which settings.json the hooks are spliced into.
+# Deliberately absent: every *_TOKEN/*_KEY/secret, CLAUDE_PTY_* and
+# CLAUDE_INTERACTIVE_P_* ambient switches (a stray
+# CLAUDE_INTERACTIVE_P_REF in the environment must not move the pinned
+# bootstrap ref; MANUAL_HINT sets both inline), CA-bundle overrides
+# (SSL_CERT_FILE, CURL_CA_BUNDLE -- a substituted CA defeats the HTTPS
+# pin), and loader/interpreter hooks (LD_*, DYLD_*, BASH_ENV, ENV,
+# NODE_OPTIONS, PYTHON*).
+INSTALLER_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "TMPDIR",
+        "CLAUDE_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
+# The only extra_env keys a caller may layer on: the installer's own
+# documented switches. Anything else is dropped (and logged) rather than
+# forwarded, so no caller can smuggle a token or a ref override through
+# this parameter.
+INSTALLER_EXTRA_ENV_ALLOWLIST = frozenset(
+    {"CLAUDE_PTY_NO_STATUSLINE", "CLAUDE_PTY_YES"}
+)
+
+
+def _installer_env(extra_env: Mapping[str, str] | None) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in INSTALLER_ENV_ALLOWLIST
+    }
+    for key, value in (extra_env or {}).items():
+        if key in INSTALLER_EXTRA_ENV_ALLOWLIST:
+            env[key] = value
+        else:
+            logger.warning(
+                "pty installer: dropping non-allowlisted extra_env key %r", key
+            )
+    return env
+
+
+def _install_url_is_pinned() -> bool:
+    """Shape-check the pinned installer coordinates before fetching.
+
+    The constants are reviewed in-tree; this refuses to run if a future
+    edit (or a monkeypatched constant) turns them into a mutable ref, a
+    non-HTTPS URL, or a different host.
+    """
+    expected = (
+        f"https://raw.githubusercontent.com/{PTY_INSTALL_REPO}/"
+        f"{PTY_INSTALL_COMMIT}/install.sh"
+    )
+    return bool(
+        _COMMIT_RE.match(PTY_INSTALL_COMMIT)
+        and _REPO_RE.match(PTY_INSTALL_REPO)
+        and expected == INSTALL_URL
+    )
 
 
 @dataclass(frozen=True)
@@ -104,9 +192,13 @@ def run_installer(
     """Pipe the canonical install script through bash. Returns (ok, message).
 
     `runner` is injectable for tests so we can avoid actually shelling out.
-    `extra_env` layers over the current environment, which is how the
-    hooks-only refresh reaches install.sh's `CLAUDE_PTY_NO_STATUSLINE` switch.
+    `extra_env` layers over the allowlisted environment (see
+    INSTALLER_ENV_ALLOWLIST -- never the daemon's full env, which holds
+    tokens), which is how the hooks-only refresh reaches install.sh's
+    `CLAUDE_PTY_NO_STATUSLINE` switch.
     """
+    if not _install_url_is_pinned():
+        return False, "installer URL is not the pinned HTTPS commit URL; refusing"
     if not shutil.which("curl"):
         return False, "curl not on PATH"
     if not shutil.which("bash"):
@@ -119,7 +211,7 @@ def run_installer(
             capture_output=True,
             text=True,
             timeout=180,
-            env={**os.environ, **(extra_env or {})},
+            env=_installer_env(extra_env),
         )
     except subprocess.TimeoutExpired:
         return False, "installer timed out after 180s"

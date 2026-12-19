@@ -164,7 +164,15 @@ def test_mount_order_is_depth_then_rank_for_every_pair(tmp_path, monkeypatch, sc
     (opaque < read-only < read-write < write-denied < masked) breaks the tie.
     This is the invariant that keeps `extra_paths: $HOME` from re-exposing the
     data dir, and the codex-grant and state-deny regressions on the macOS side
-    were the same bug class in SBPL ordering."""
+    were the same bug class in SBPL ordering.
+
+    The private /tmp tmpfs is part of the ordering model, not an exception
+    to it: it sits in the fixed prefix at depth 1, before every sorted
+    mount, so a deeper grant under /tmp (the workspace here) binds over it
+    while no grant may re-expose the host /tmp itself -- jail_argv drops
+    read-only/read-write grants of /tmp, /private/tmp and / (and opaque
+    /tmp), and the model below drops exactly those, then asserts none of
+    them is emitted as a bind."""
     if scoped:
         monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", scoped)
     workspace = tmp_path / "ws"
@@ -181,14 +189,21 @@ def test_mount_order_is_depth_then_rank_for_every_pair(tmp_path, monkeypatch, sc
         placeholders=placeholders,
         write_denied_dirs=grants["write_denied_dirs"],
     )
+
+    def modelled(paths, dropped):
+        return [p for p in paths if str(Path(p)) not in dropped]
+
+    opaque = modelled(grants["opaque"], {"/tmp", "/private/tmp"})
+    read_only = modelled(grants["read_only"], {"/tmp", "/private/tmp", "/"})
+    read_write = modelled(grants["read_write"], {"/tmp", "/private/tmp", "/"})
     # The full tuple, not just (depth, rank): jail_argv sorts on (depth, rank,
     # args), and the args list is what breaks a tie between two mounts of the
     # same path depth and the same kind.
     mounts = sorted(
         sandbox_linux._mounts(
-            grants["opaque"],
-            grants["read_only"],
-            grants["read_write"],
+            opaque,
+            read_only,
+            read_write,
             grants["write_denied"],
             grants["masked"],
             placeholders=placeholders,
@@ -202,10 +217,12 @@ def test_mount_order_is_depth_then_rank_for_every_pair(tmp_path, monkeypatch, sc
             f"mount at depth {depth} rank {rank} sorts after depth {next_depth} "
             f"rank {next_rank}"
         )
-    # The argv emits exactly this table, in this order: the fixed prefix, then
-    # the sorted mounts, then the remount pass. A mismatch here means the jail
-    # runs a table the property above did not check.
-    prefix = argv[:11]
+    # The argv emits exactly this table, in this order: the fixed prefix
+    # (root ro-bind, fresh /proc and /dev, private /run and /tmp tmpfs --
+    # both depth 1, ahead of every sorted mount), then the sorted mounts,
+    # then the remount pass. A mismatch here means the jail runs a table
+    # the property above did not check.
+    prefix = argv[:21]
     assert prefix == [
         "bwrap",
         "--ro-bind",
@@ -215,13 +232,34 @@ def test_mount_order_is_depth_then_rank_for_every_pair(tmp_path, monkeypatch, sc
         "/proc",
         "--dev",
         "/dev",
+        "--size",
+        str(sandbox_linux._RUN_TMPFS_SIZE),
         "--tmpfs",
         "/run",
+        "--size",
+        str(sandbox_linux._TMP_TMPFS_SIZE),
+        "--tmpfs",
+        "/tmp",
         "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--cap-add",
+        "CAP_SETPCAP",
     ]
-    emitted = argv[11 : 11 + sum(len(args) for _, _, args in mounts)]
+    emitted = argv[21 : 21 + sum(len(args) for _, _, args in mounts)]
     assert emitted == [arg for _, _, args in mounts for arg in args]
-    assert argv[11 + len(emitted)] == "--remount-ro"
+    assert argv[21 + len(emitted)] == "--remount-ro"
+    # No emitted bind re-exposes the host /tmp (or /) over the private
+    # tmpfs, and the deeper workspace grant under /tmp lands after it.
+    bind_targets = [
+        args[-1]
+        for _, _, args in mounts
+        if args and args[0] in ("--bind", "--bind-try", "--ro-bind", "--ro-bind-try")
+    ]
+    assert "/tmp" not in bind_targets
+    assert "/private/tmp" not in bind_targets
+    assert "/" not in bind_targets
+    assert str(workspace) in bind_targets
 
 
 # --- the fixed prefix and the trailing remount ---
@@ -264,7 +302,9 @@ def test_opaque_paths_are_remounted_read_only_at_the_end(places):
 
 def test_run_is_a_tmpfs_so_dbus_and_the_keychain_go_with_it(places):
     out = sandbox_linux.jail_argv(["true"], **_argv(), placeholders=places)
-    assert out[out.index("--tmpfs") : out.index("--tmpfs") + 2] == ["--tmpfs", "/run"]
+    at = out.index("--tmpfs")
+    assert out[at : at + 2] == ["--tmpfs", "/run"]
+    assert out[at - 2 : at] == ["--size", str(sandbox_linux._RUN_TMPFS_SIZE)]
 
 
 def test_network_namespace_is_always_unshared(places):
@@ -301,15 +341,26 @@ def test_the_agent_runs_under_the_relay_launcher(tmp_path, places):
         python="/py",
     )
     tail = out[out.index("--") + 1 :]
-    assert tail[:3] == ["/py", "-m", "claude_on_the_fly.netns_relay"]
+    # The harden launcher wraps the relay, so seccomp/caps apply to both.
+    assert tail[:5] == [
+        "/py",
+        "-m",
+        "claude_on_the_fly.sandbox_linux",
+        "--taint-noexec",
+        "--harden",
+    ]
+    assert "claude_on_the_fly.netns_relay" in tail
     assert "--map" in tail and "8931=/run/cotf/8931.sock" in tail
     assert tail[-2:] == ["codex", "exec"]
 
 
-def test_no_sockets_means_no_launcher(places):
+def test_no_sockets_means_no_relay_launcher(places):
     out = sandbox_linux.jail_argv(["codex"], **_argv(), placeholders=places)
     assert "claude_on_the_fly.netns_relay" not in out
-    assert out[out.index("--") + 1 :] == ["codex"]
+    # The harden launcher still runs: seccomp, rlimits, cap drop.
+    tail = out[out.index("--") + 1 :]
+    assert tail[-1] == "codex"
+    assert "--harden" in tail
 
 
 def test_socket_path_is_the_shared_convention():

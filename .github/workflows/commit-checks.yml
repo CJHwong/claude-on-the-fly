@@ -42,20 +42,35 @@ jobs:
           # drift away from the one a contributor's hook is built against.
           node-version: '22.23.4'
 
-      # Installed from pinned direct packages rather than a committed
-      # package-lock.json. A lockfile would fix the transitive tree too, but it
-      # needs a package.json beside it, and this is a Python project — a Node
-      # manifest at its root is read by tooling that infers a project's language
-      # from one, and nothing here ships or is imported. The two packages that
-      # decide a verdict are the parser and the ruleset, and both are pinned.
+      # Installed from the committed lockfile in .github/commitlint/
+      # (package.json + package-lock.json, exact pins with integrity
+      # hashes for the whole transitive tree), copied into a fresh
+      # temp dir outside the checkout and restored with `npm ci`.
+      # The manifest lives under .github/, not the repo root: this is
+      # a Python project, and a root package.json is read by tooling
+      # that infers a project's language from one. Nothing here ships
+      # or is imported by the package.
       #
-      # --ignore-scripts: with no lockfile the transitive tree resolves fresh on
-      # every run, on a shared runner. commitlint needs no install script to run.
+      # Temp dir, not the checkout: installing into the working tree
+      # would let a PR that plants node_modules/ or a tampered
+      # package-lock.json in the checkout influence what runs, and
+      # would dirty the tree the later git checks read. `npm ci`
+      # (not `npm install`) fails if manifest and lockfile disagree
+      # and verifies every tarball against the lockfile integrity
+      # hash. --ignore-scripts: commitlint needs no install script,
+      # and a compromised transitive package must not get code
+      # execution at install time. --registry pins the registry so a
+      # stray .npmrc cannot redirect resolution.
       - name: Install commitlint
         run: |
           set -euo pipefail
-          npm install --no-save --ignore-scripts --no-audit --no-fund \
-            @commitlint/cli@21.2.2 @commitlint/config-conventional@21.2.2
+          dir="$(mktemp -d "$RUNNER_TEMP/commitlint.XXXXXX")"
+          cp .github/commitlint/package.json \
+             .github/commitlint/package-lock.json "$dir/"
+          (cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund \
+            --registry=https://registry.npmjs.org/)
+          test -x "$dir/node_modules/.bin/commitlint"
+          echo "COMMITLINT=$dir/node_modules/.bin/commitlint" >> "$GITHUB_ENV"
 
       # Three checks in one job so a contributor fixing commit history sees
       # every problem in one pass rather than one per push. They are separate
@@ -68,10 +83,12 @@ jobs:
       # locally, but only where someone ran `prek install`. This job is
       # what makes the rule hold for everyone.
       #
-      # ./node_modules/.bin/commitlint, not npx: npx falls back to fetching a
-      # package when the local one is missing, which would turn a broken install
-      # step into a silent unpinned download. `commitlint` is also a separately
-      # owned npm name, distinct from `@commitlint/cli`.
+      # "$COMMITLINT" (the temp-dir binary from the install step), not
+      # npx: npx falls back to fetching a package when the local one is
+      # missing, which would turn a broken install step into a silent
+      # unpinned download. `commitlint` is also a separately owned npm
+      # name, distinct from `@commitlint/cli`. The binary runs with the
+      # checkout as cwd, so it still reads .commitlintrc.yaml here.
       - name: Subjects are Conventional Commits
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -90,7 +107,7 @@ jobs:
           # up unrelated commits and lints history this pull request never
           # touched.
           MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-          ./node_modules/.bin/commitlint --from "$MERGE_BASE" --to "$HEAD_SHA" --verbose
+          "$COMMITLINT" --from "$MERGE_BASE" --to "$HEAD_SHA" --verbose
 
       # The step above lints the commits a pull request proposes, which is not
       # necessarily what lands. Squash merging with
@@ -110,7 +127,7 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
-          printf '%s\n' "$PR_TITLE" | ./node_modules/.bin/commitlint --verbose
+          printf '%s\n' "$PR_TITLE" | "$COMMITLINT" --verbose
 
       # Runs even when a check above failed, so one push reports all three.
       - name: No unfolded fixup commits

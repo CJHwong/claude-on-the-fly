@@ -797,19 +797,31 @@ def _pane_env_file(env: dict[str, str], path: Path) -> Path | None:
     Only the keys cotf actually set are written. Forwarding all of `os.environ`
     would be hundreds of pairs, and the ones that matter are exactly the ones
     that differ from what the daemon inherited.
+
+    The turn-scoped keys (proxy, command broker, approvals) are the exception:
+    each is exported or unset whatever the daemon holds, because the shared
+    server's global environment came from whichever process started it. On
+    2026-12-18 that was a daemon holding a dead proxy, and every pane got it.
     """
+    scoped = sandbox.turn_scoped_keys()
     curated = {
         key: value
         for key, value in env.items()
-        if os.environ.get(key) != value and "\0" not in key
+        if (key in scoped or os.environ.get(key) != value) and "\0" not in key
     }
+    unset = sorted(scoped - env.keys())
     try:
-        # Opened through os.open so the mode is set at creation: a write_text
-        # followed by chmod leaves a window where the token is world-readable.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            for key, value in sorted(curated.items()):
-                handle.write(f"export {key}={shlex.quote(value)}\n")
+        # O_NOFOLLOW + fchmod inside write_turn_file: a pre-planted symlink
+        # at the predictable pane name must not redirect the token, and a
+        # pre-existing loose-mode file is tightened before bytes land.
+        tmux.write_turn_file(
+            path,
+            "".join(f"unset {key}\n" for key in unset)
+            + "".join(
+                f"export {key}={shlex.quote(value)}\n"
+                for key, value in sorted(curated.items())
+            ),
+        )
     except OSError as exc:
         logger.warning(
             "codex exec: could not stage the pane env (%s); the pane runs with "
@@ -834,10 +846,7 @@ def _write_pane_script(body: str, path: Path) -> Path:
     0600 and daemon-owned for the same reason the env file is: it carries this
     turn's prompt, and the pane it belongs to is the only reader.
     """
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(body + "\n")
-    return path
+    return tmux.write_turn_file(path, body + "\n")
 
 
 # Names of the tmux server a daemon was started under. Dropped from every spawn
@@ -1050,6 +1059,15 @@ async def _run_codex_in_pane(
             )
             raise _PaneUnavailable
 
+        # Pre-create the tap output through the same O_NOFOLLOW path: the
+        # pipe-pane shell appends by name, and a symlink pre-planted at the
+        # predictable output name would otherwise redirect pane output
+        # (prompt included) wherever it points.
+        try:
+            tmux.write_turn_file(output_path, "")
+        except OSError as exc:
+            logger.warning("codex exec: could not stage pane output (%s)", exc)
+            raise _PaneUnavailable from exc
         # Tap the pane, then release it. A failed tap costs the failure detail, not
         # the run, so it is logged and released anyway rather than wedging the pane.
         tap = await asyncio.create_subprocess_exec(
@@ -1175,6 +1193,12 @@ async def _run_codex_exec(
     # rollout into the shared tree that the jail no longer grants.
     codex_home = codex_state.ensure_home(workspace)
     wrapped = sandbox.wrap(cmd, workspace)
+    # Again, after the wrap. The Linux wrap writes a deny placeholder for each
+    # absent operator entry (config.toml, AGENTS.md, hooks.json), so bwrap has
+    # something to mount over. The first ensure skipped those names because
+    # their targets were absent. Without this pass the pre-spawn check finds a
+    # target with no link and refuses the first turn on such a host.
+    codex_state.ensure_home(workspace)
     logger.debug("codex exec: cwd=%s cmd=%s", workspace, agent.argv_for_log(wrapped))
     curated = sandbox.agent_env()
     # `TMUX` names a server, and a tmux client obeys it over every other hint. A
@@ -1222,6 +1246,15 @@ async def _run_codex_exec(
     )
     follower.start()
     try:
+        # Re-verify the codex home's links/sessions immediately
+        # before spawn (TOCTOU): ensure_home ran before sandbox wrap
+        # and env building, and the home is writable by a lingering
+        # previous turn. A swapped link here is standing orders.
+        if not codex_state.verify_home(workspace):
+            raise RuntimeError(
+                "codex home link verification failed before spawn; "
+                "refusing to run on a swapped home"
+            )
         hosted = pane is not None and interactive is not None
         if hosted:
             try:

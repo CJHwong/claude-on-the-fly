@@ -22,6 +22,10 @@ from claude_on_the_fly import (
 
 @pytest.fixture
 def simulated_codex(tmp_path, monkeypatch, account_sandbox_mode):
+    # The jail's /tmp is private on Linux, so the fake CLI and the test share
+    # state through this one granted directory. The profiles stay ungranted.
+    state = tmp_path / "state"
+    state.mkdir()
     binary_dir = tmp_path / "bin"
     binary_dir.mkdir()
     executable = binary_dir / "codex"
@@ -37,7 +41,8 @@ import sys
 from uuid import uuid4
 
 root = Path(os.environ['COTF_SIMULATION_DIR'])
-mode = (root / 'mode').read_text()
+state = Path(os.environ['COTF_SIMULATION_STATE'])
+mode = (state / 'mode').read_text()
 home = Path(os.environ['CODEX_HOME'])
 account = json.loads((home / 'auth.json').read_text())['simulation_account']
 if os.environ.get('COTF_SIMULATION_JAIL') == '1':
@@ -54,7 +59,7 @@ resuming = 'resume' in arguments
 thread = arguments[arguments.index('resume') + 1] if resuming else str(uuid4())
 prompt = arguments[-1]
 rollout = home / 'sessions' / ('rollout-2026-10-23-' + thread + '.jsonl')
-with (root / 'attempts.jsonl').open('a') as handle:
+with (state / 'attempts.jsonl').open('a') as handle:
     handle.write(json.dumps({'account': account, 'prompt': prompt,
         'resume': resuming, 'thread': thread, 'home': str(home)}) + '\n')
 
@@ -72,7 +77,7 @@ if account == 'first' or mode == 'all-exhausted':
     if mode in ('partial', 'pending'):
         emit('response_item', {'type': 'function_call', 'call_id': 'write-once',
             'name': 'exec_command', 'arguments': '{"cmd":"write marker"}'})
-        counter = root / 'side-effects'
+        counter = state / 'side-effects'
         counter.write_text(str(int(counter.read_text()) + 1) if counter.exists() else '1')
         if mode == 'partial':
             emit('response_item', {'type': 'function_call_output',
@@ -85,7 +90,7 @@ if mode == 'partial':
     assert resuming
     assert 'Continue the interrupted turn' in prompt
     assert 'perform the original write' not in prompt
-    assert (root / 'side-effects').read_text() == '1'
+    assert (state / 'side-effects').read_text() == '1'
 emit('response_item', {'type': 'message', 'role': 'assistant',
     'content': [{'type': 'output_text', 'text': 'Codex simulation complete.'}]})
 emit('event_msg', {'type': 'task_complete', 'last_agent_message': 'Codex simulation complete.'})
@@ -104,7 +109,7 @@ emit('event_msg', {'type': 'task_complete', 'last_agent_message': 'Codex simulat
             {
                 "accounts": registry,
                 "routing": {"defaults": {"codex": ["first", "second"]}},
-                "sandbox": {"mode": account_sandbox_mode},
+                "sandbox": {"mode": account_sandbox_mode, "write_paths": [str(state)]},
             }
         )
     )
@@ -123,6 +128,7 @@ emit('event_msg', {'type': 'task_complete', 'last_agent_message': 'Codex simulat
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.defpath)
     monkeypatch.setenv("COTF_SIMULATION_DIR", str(tmp_path))
+    monkeypatch.setenv("COTF_SIMULATION_STATE", str(state))
     monkeypatch.setenv("AGENT_BACKEND", "codex")
     monkeypatch.setenv("CODEX_CHATGPT_VIA_BROKER", "false")
     workspace = tmp_path / "workspace"
@@ -130,11 +136,12 @@ emit('event_msg', {'type': 'task_complete', 'last_agent_message': 'Codex simulat
     token = sandbox.session_env(
         {
             "COTF_SIMULATION_DIR": str(tmp_path),
+            "COTF_SIMULATION_STATE": str(state),
             "COTF_SIMULATION_JAIL": "1" if account_sandbox_mode == "jail" else "0",
         }
     )
     try:
-        yield tmp_path, workspace
+        yield state, workspace
     finally:
         sandbox.reset_session_env(token)
 

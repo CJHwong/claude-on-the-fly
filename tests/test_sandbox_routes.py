@@ -69,8 +69,10 @@ def test_policy_and_reload(policy):
 )
 def test_bad_rules_are_never_off_by_accident(policy, block):
     policy.write_text(yaml.safe_dump({"sandbox": block}))
-    settings.check_operator_settings()
-    with pytest.raises(sandbox.SandboxModeError):
+    # Strict config refuses an unrecognised key at load; the rest are
+    # refused by the route policy itself. Either way: never off.
+    with pytest.raises((sandbox.SandboxModeError, settings.SettingsError)):
+        settings.check_operator_settings()
         routes.policy()
 
 
@@ -90,7 +92,7 @@ async def test_job_origins_keep_concurrent_routes_separate(short_data_dir, monke
         "claude_on_the_fly.jobs.agent_runner.tmux.hosting_available", lambda: False
     )
     monkeypatch.setattr("claude_on_the_fly.broker.routes_from_keychain", lambda _: [])
-    monkeypatch.setenv("ROUTING_TEST_SECRET", "host")
+    monkeypatch.setenv("ROUTING_TEST_MARKER", "host")
     monkeypatch.delenv(commands.ENDPOINT_ENV, raising=False)
     monkeypatch.setenv("COTF_SANDBOX_EGRESS", "off")
     barrier = asyncio.Barrier(4)
@@ -104,7 +106,7 @@ async def test_job_origins_keep_concurrent_routes_separate(short_data_dir, monke
         seen[kw["prompt"]] = (
             sandbox.mode(),
             commands.TOKEN_ENV in env,
-            env.get("ROUTING_TEST_SECRET"),
+            env.get("ROUTING_TEST_MARKER"),
             commands.ENDPOINT_ENV in env,
         )
         return agent.Response(body="ok")
@@ -148,7 +150,7 @@ async def test_scheduled_commands_and_producers_use_the_definition(
 
     monkeypatch.setattr(cron, "DATA_DIR", tmp_path)
     monkeypatch.setattr(cron, "log_path", lambda n: tmp_path / (n + ".log"))
-    monkeypatch.setenv("ROUTING_TEST_SECRET", "host")
+    monkeypatch.setenv("ROUTING_TEST_MARKER", "host")
     monkeypatch.setenv("COTF_SANDBOX_EGRESS", "off")
     monkeypatch.setattr(sandbox, "verify_boundary", _assert_jailed)
     # Exercise the actual subprocess, substituting only the OS-specific jail.
@@ -165,19 +167,19 @@ async def test_scheduled_commands_and_producers_use_the_definition(
     )
     async with daemon.shell_services():
         await daemon._run_side_effect(
-            cron.CronEntry(name="legacy", command='echo "$ROUTING_TEST_SECRET"'), "when"
+            cron.CronEntry(name="legacy", command='echo "$ROUTING_TEST_MARKER"'), "when"
         )
         await daemon._run_side_effect(
             cron.CronEntry(
                 name="normal",
-                command='echo "${ROUTING_TEST_SECRET-unset}:$COTF_SCHEDULED_AT"',
+                command='echo "${ROUTING_TEST_MARKER-unset}:$COTF_SCHEDULED_AT"',
             ),
             "when",
         )
         await daemon._fire_producer(
             cron.CronEntry(
                 name="tracker",
-                command="""test -n "$COTF_CMD_TOKEN" && test -z "$ROUTING_TEST_SECRET" && printf '{"key":"item"}'""",
+                command="""test -n "$COTF_CMD_TOKEN" && test -z "$ROUTING_TEST_MARKER" && printf '{"key":"item"}'""",
                 prompt="summarize {{ item.key }}",
             ),
             "when",
@@ -224,24 +226,70 @@ def test_independent_defaults_and_host_shell_compatibility(policy):
     assert p.scheduled("unlisted") == p.shell("unlisted") == "off"
 
 
-def test_real_broker_urls_are_limited_to_selected_scope(policy, monkeypatch):
-    from claude_on_the_fly import codex_auth
+async def test_real_broker_urls_are_limited_to_selected_scope(
+    policy, monkeypatch, tmp_path
+):
+    """A real broker template is re-minted per turn: the jail turn sees a
+    scoped URL (never the daemon-wide template, never a mock/unscopable
+    URL passed through), and an off turn nested inside it sees nothing."""
+    import json
+
+    from claude_on_the_fly import broker, codex_auth
 
     monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", "true")
     monkeypatch.setenv("COTF_CODEX_CHATGPT_VIA_BROKER", "1")
     monkeypatch.delenv(codex_auth.BASE_URL_ENV, raising=False)
     monkeypatch.setattr(sandbox, "_claude_oauth_token", lambda: "fixture")
-    with routes.use("jail", {codex_auth.BASE_URL_ENV: "http://127.0.0.1:9124/mock"}):
-        assert codex_auth.published_url() == "http://127.0.0.1:9124/mock"
-        assert (
-            sandbox.agent_env()[codex_auth.BASE_URL_ENV] == codex_auth.published_url()
+    auth = tmp_path / "auth.json"
+    auth.write_text(
+        json.dumps(
+            {
+                "tokens": {
+                    "access_token": "a",
+                    "refresh_token": "r",
+                    "account_id": "acct",
+                }
+            }
         )
-        with routes.use("off", routes.urls()):
-            assert not sandbox.scoped_sessions()
+    )
+    login = codex_auth.ChatGPTLogin(auth, tmp_path / "codex-auth.lock")
+    running = broker.Broker(
+        [
+            broker.Route(
+                prefix=codex_auth.ROUTE_PREFIX,
+                upstream=codex_auth.UPSTREAM,
+                header="authorization",
+                keychain_service="",
+                base_url_env_var=codex_auth.BASE_URL_ENV,
+                methods=codex_auth.ALLOWED_METHODS,
+                allowed_tails=codex_auth.ALLOWED_TAILS,
+                source=login,
+            )
+        ]
+    )
+    await running.start()
+    try:
+        template = running.base_url_env()[codex_auth.BASE_URL_ENV]
+        # Unscopable mock URL: dropped, not published unscoped.
+        with routes.use(
+            "jail", {codex_auth.BASE_URL_ENV: "http://127.0.0.1:9124/mock"}
+        ):
             assert codex_auth.published_url() is None
-            assert not codex_auth.enabled()
-            assert sandbox.agent_env() is None
-        assert sandbox.scoped_sessions()
+            assert codex_auth.BASE_URL_ENV not in sandbox.agent_env()
+        with routes.use("jail", {codex_auth.BASE_URL_ENV: template}):
+            published = codex_auth.published_url()
+            assert published is not None
+            assert published != template
+            assert published.endswith(codex_auth.ROUTE_PREFIX)
+            assert sandbox.agent_env()[codex_auth.BASE_URL_ENV] == published
+            with routes.use("off", routes.urls()):
+                assert not sandbox.scoped_sessions()
+                assert codex_auth.published_url() is None
+                assert not codex_auth.enabled()
+                assert sandbox.agent_env() is None
+            assert sandbox.scoped_sessions()
+    finally:
+        await running.stop()
     with routes.use("jail", shell=True):
         assert "ANTHROPIC_AUTH_TOKEN" not in sandbox.agent_env()
         assert sandbox._codex_auth_denied() is not None
@@ -285,14 +333,14 @@ async def test_mixed_chat_and_compaction_keep_independent_broker_env(
 ):
     from unittest.mock import AsyncMock, MagicMock
 
-    from claude_on_the_fly import broker
     from claude_on_the_fly import orchestrator as orch
     from tests.test_orchestrator import StubFrontend
 
     monkeypatch.setattr(orch, "DATA_DIR", tmp_path)
     monkeypatch.setattr(orch.tmux, "hosting_available", lambda: False)
-    monkeypatch.setattr(broker, "keychain_exists", lambda _: True)
-    monkeypatch.setattr(broker, "read_keychain", lambda _: "fixture")
+    # Privsep: the credential lives in brokerd, provisioned via env;
+    # frontend keychain mocks no longer reach the broker.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
     monkeypatch.setattr(sandbox, "verify_boundary", _assert_jailed)
     monkeypatch.setattr(sandbox, "_claude_oauth_token", lambda: None)
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
@@ -341,7 +389,13 @@ async def test_mixed_chat_and_compaction_keep_independent_broker_env(
             main._process(12, orch.Turn("", compact=True)),
             main._process(13, orch.Turn("other")),
         )
-        assert seen["11"] == seen["12"] == ("jail", True, urls["ANTHROPIC_BASE_URL"])
+        # Per-turn revocable tokens: each turn gets its own scoped URL for
+        # the same route, never the daemon template.
+        for chat in ("11", "12"):
+            mode, present, url = seen[chat]
+            assert (mode, present) == ("jail", True)
+            assert url.endswith("/anthropic") and url != urls["ANTHROPIC_BASE_URL"]
+        assert seen["11"][2] != seen["12"][2]
         assert seen["13"] == ("off", False, None)
         assert manager.env_for.await_count == 2
         assert not cmd._session_workspaces

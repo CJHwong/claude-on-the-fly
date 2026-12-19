@@ -20,6 +20,10 @@ from claude_on_the_fly import (
 
 @pytest.fixture
 def simulated_cli(tmp_path, monkeypatch, account_sandbox_mode):
+    # The jail's /tmp is private on Linux, so the fake CLI and the test share
+    # state through this one granted directory. The profiles stay ungranted.
+    state = tmp_path / "state"
+    state.mkdir()
     binary_dir = tmp_path / "bin"
     binary_dir.mkdir()
     executable = binary_dir / "claude"
@@ -34,7 +38,8 @@ from pathlib import Path
 import sys
 
 root=Path(os.environ['COTF_SIMULATION_DIR'])
-mode=(root/'mode').read_text()
+state=Path(os.environ['COTF_SIMULATION_STATE'])
+mode=(state/'mode').read_text()
 arguments=sys.argv[1:]
 prompt=sys.stdin.read()
 account=Path(os.environ['CLAUDE_CONFIG_DIR']).name
@@ -53,7 +58,7 @@ workspace=Path.cwd().resolve()
 slug=str(workspace).replace('/','-').replace('.','-').replace('_','-')
 transcript=Path(os.environ['CLAUDE_CONFIG_DIR'])/'projects'/slug/(session+'.jsonl')
 transcript.parent.mkdir(parents=True,exist_ok=True)
-with (root/'attempts.jsonl').open('a') as handle:
+with (state/'attempts.jsonl').open('a') as handle:
     handle.write(json.dumps({'account':account,'prompt':prompt,'resume':'--resume' in arguments,'session':session})+'\n')
 
 def emit(record):
@@ -65,7 +70,7 @@ emit({'type':'user','message':{'role':'user','content':prompt}})
 if account=='first' or mode=='all-exhausted':
     if mode in ('partial','pending'):
         emit({'type':'assistant','message':{'role':'assistant','content':[{'type':'tool_use','id':'write-once','name':'Bash','input':{'command':'write marker'}}]}})
-        counter=root/'side-effects'
+        counter=state/'side-effects'
         counter.write_text(str(int(counter.read_text())+1) if counter.exists() else '1')
         if mode=='partial':
             emit({'type':'user','message':{'role':'user','content':[{'type':'tool_result','tool_use_id':'write-once','content':'Marker written once.'}]}})
@@ -76,7 +81,7 @@ if mode=='partial':
     assert '--resume' in arguments
     assert 'Continue the interrupted turn' in prompt
     assert 'perform the original write' not in prompt
-    assert (root/'side-effects').read_text()=='1'
+    assert (state/'side-effects').read_text()=='1'
 emit({'type':'assistant','message':{'role':'assistant','content':[{'type':'text','text':'Simulation complete.'}]}})
 emit({'type':'result','subtype':'success','is_error':False,'result':'Simulation complete.','session_id':session,'total_cost_usd':0,'duration_ms':1})
 """
@@ -93,7 +98,7 @@ emit({'type':'result','subtype':'success','is_error':False,'result':'Simulation 
             for name in ("first", "second")
         },
         "routing": {"defaults": {"claude": ["first", "second"]}},
-        "sandbox": {"mode": account_sandbox_mode},
+        "sandbox": {"mode": account_sandbox_mode, "write_paths": [str(state)]},
     }
     for name in ("first", "second"):
         home = tmp_path / name
@@ -113,17 +118,19 @@ emit({'type':'result','subtype':'success','is_error':False,'result':'Simulation 
     )
     monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.defpath)
     monkeypatch.setenv("COTF_SIMULATION_DIR", str(tmp_path))
+    monkeypatch.setenv("COTF_SIMULATION_STATE", str(state))
     monkeypatch.setenv("AGENT_BACKEND", "claude")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     token = sandbox.session_env(
         {
             "COTF_SIMULATION_DIR": str(tmp_path),
+            "COTF_SIMULATION_STATE": str(state),
             "COTF_SIMULATION_JAIL": "1" if account_sandbox_mode == "jail" else "0",
         }
     )
     try:
-        yield tmp_path, workspace, document, config
+        yield state, workspace, document, config
     finally:
         sandbox.reset_session_env(token)
 

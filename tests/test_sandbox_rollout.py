@@ -60,8 +60,11 @@ def setup(tmp_path, monkeypatch):
     cfg = {
         "sandbox": {
             "profiles": {"reader": rules},
-            "chat": {"slack": {"C1": route}},
-            "scheduler": {"jobs": {"sync": route}},
+            # Two dicts, not one shared object: safe_dump would emit a
+            # YAML anchor/alias for the shared route, and the settings
+            # loader rejects anchors (alias expansion is a DoS shape).
+            "chat": {"slack": {"C1": dict(route)}},
+            "scheduler": {"jobs": {"sync": dict(route)}},
         },
         "commands": {"tools": [{"name": "echo", "allow": ["read", "write"]}]},
     }
@@ -98,8 +101,10 @@ def cli(*args):
     ],
 )
 def test_bad_profiles_fail_closed(setup, profiles):
-    setup({"sandbox": {"profiles": profiles}})
-    with pytest.raises(sandbox.SandboxModeError):
+    # Strict config refuses some shapes at load (unrecognised profile
+    # keys); the rest are refused by the route policy. Never off.
+    with pytest.raises((sandbox.SandboxModeError, settings.SettingsError)):
+        setup({"sandbox": {"profiles": profiles}})
         routes.policy()
 
 
@@ -174,8 +179,10 @@ async def test_profile_credential_exact_operation_and_revocation(setup, monkeypa
         async with ClientSession() as session:
             with routes.use("jail", bro.base_url_env(), target=("job", "sync")):
                 url = routes.urls()["SCOPE_BASE_URL"]
+                # Per-turn revocable tokens: route_url inside a turn is the
+                # scoped form, revoked when the turn ends (asserted below).
                 assert (
-                    routes.urls()["SCOPE_BASE_URL"] == url != bro.route_url("/scoped")
+                    routes.urls()["SCOPE_BASE_URL"] == url == bro.route_url("/scoped")
                 )
                 assert broker.scoped_url("http://localhost:2/a") is None
                 assert broker.scoped_url(f"http://localhost:{bro.port}/bad") is None
@@ -225,7 +232,8 @@ def test_stale_daemon_and_held_queue(setup, capsys):
     assert cli("status") == 0 and "Paused job sync" in capsys.readouterr().out
     assert q.claim() is None
     assert cli("resume", "--job", "sync") == 0
-    assert q.claim() == job
+    claimed = q.claim()
+    assert claimed is not None and claimed.id == job.id and claimed.attempts == 1
     assert not ops.held({"origin": None})
 
 
@@ -360,8 +368,10 @@ def test_preview_two_backends_and_no_script_execution(setup, monkeypatch, capsys
     )
     (done / "item.result.json").write_text("ignored")
     (done / "bad.json").write_text("oops")
-    assert agent.DATA_DIR / "workspaces/cron/sync_123" in sandbox_replay.workspaces(
-        ("job", "sync")
+    # Keyed cron workspaces carry a digest suffix now.
+    assert any(
+        path.name.startswith("sync_123")
+        for path in sandbox_replay.workspaces(("job", "sync"))
     )
 
 

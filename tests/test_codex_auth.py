@@ -107,11 +107,59 @@ def test_enabled_reads_the_setting(monkeypatch):
     assert not codex_auth.enabled()
 
 
-def test_published_url_is_none_until_the_broker_publishes(monkeypatch):
+async def test_published_url_is_none_until_the_broker_publishes(tmp_path, monkeypatch):
+    """New contract (broker-capability hardening): the daemon environment
+    holds only the daemon-wide template, so `published_url` never falls
+    back to it. A URL exists only inside a turn, scoped to that turn by a
+    live broker listener; an unscopable (mock/dead) URL is dropped, not
+    passed through unscoped."""
+    from claude_on_the_fly import broker, sandbox_routes
+
     monkeypatch.delenv(codex_auth.BASE_URL_ENV, raising=False)
     assert codex_auth.published_url() is None
+    # The old fallback: env alone used to publish the unscoped capability.
     monkeypatch.setenv(codex_auth.BASE_URL_ENV, "http://127.0.0.1:1/_session/t/chatgpt")
-    assert codex_auth.published_url() == "http://127.0.0.1:1/_session/t/chatgpt"
+    assert codex_auth.published_url() is None
+
+    login, _ = _login(tmp_path, _fresh(), Endpoint())
+    running = broker.Broker(
+        [
+            broker.Route(
+                prefix=codex_auth.ROUTE_PREFIX,
+                upstream=codex_auth.UPSTREAM,
+                header="authorization",
+                keychain_service="",
+                base_url_env_var=codex_auth.BASE_URL_ENV,
+                methods=codex_auth.ALLOWED_METHODS,
+                allowed_tails=codex_auth.ALLOWED_TAILS,
+                source=login,
+            )
+        ]
+    )
+    await running.start()
+    try:
+        template = running.base_url_env()[codex_auth.BASE_URL_ENV]
+        monkeypatch.setenv(codex_auth.BASE_URL_ENV, template)
+        # Even a real template publishes nothing outside a turn.
+        assert codex_auth.published_url() is None
+        with sandbox_routes.use("jail", {codex_auth.BASE_URL_ENV: template}):
+            published = codex_auth.published_url()
+            assert published is not None
+            assert published != template
+            assert published.endswith(codex_auth.ROUTE_PREFIX)
+            # Stable within the turn (one minted token, cached).
+            assert codex_auth.published_url() == published
+        # The turn token died with the turn; nothing publishes again.
+        assert codex_auth.published_url() is None
+        assert running.revoke(published) is False
+        # A URL no live broker can scope is dropped inside a turn too.
+        with sandbox_routes.use(
+            "jail",
+            {codex_auth.BASE_URL_ENV: "http://127.0.0.1:1/_session/t/chatgpt"},
+        ):
+            assert codex_auth.published_url() is None
+    finally:
+        await running.stop()
 
 
 def test_provider_args_point_the_model_and_chatgpt_calls_at_the_broker():
@@ -366,10 +414,22 @@ async def test_a_transient_failure_keeps_the_current_token_and_retries(
     assert len(endpoint.bodies) == 2
 
 
-async def test_an_unwritable_file_keeps_the_new_token_in_memory(tmp_path, caplog):
+async def test_an_unwritable_file_keeps_the_new_token_in_memory(
+    tmp_path, caplog, monkeypatch
+):
     endpoint = Endpoint()
     login, path = _login(tmp_path, _stale(), endpoint)
-    path.chmod(0o400)
+    # Refuse the in-place rewrite directly instead of chmod 0o400: root is
+    # never refused a write, so the permission-bit version silently tested
+    # the success path (and failed) under a root test runner.
+    real_open = open
+
+    def refuse_auth_write(file, mode="r", *args, **kwargs):
+        if str(file) == str(path) and "r+" in mode:
+            raise PermissionError("read-only file system")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", refuse_auth_write)
     headers = await login.headers()
 
     assert headers["Authorization"] == f"Bearer {endpoint.answer['access_token']}"
@@ -490,7 +550,7 @@ async def test_published_account_url_checks_only_the_selected_login(
 ):
     from types import SimpleNamespace
 
-    from claude_on_the_fly import accounts, broker
+    from claude_on_the_fly import accounts, broker, sandbox_routes
 
     selected = SimpleNamespace(
         name="avery", backend="codex", mode=None, source_home=tmp_path / "avery"
@@ -511,15 +571,27 @@ async def test_published_account_url_checks_only_the_selected_login(
     await running.start()
     try:
         codex_auth.publish_account_urls(running)
-        assert codex_auth.published_url() == running.route_url(
-            "/chatgpt/accounts/avery"
-        )
-        assert running.base_url_env() == {}
-        monkeypatch.setattr(accounts, "current", lambda: missing)
-        with pytest.raises(FileNotFoundError):
-            codex_auth.published_url()
-        monkeypatch.setattr(accounts, "current", lambda: None)
-        assert codex_auth.published_url() == "http://default.invalid/chatgpt"
+        template = running.route_url("/chatgpt/accounts/avery")
+        # Fail-closed outside a turn: the published account template is a
+        # daemon-wide capability and is never handed out unscoped.
+        assert codex_auth.published_url() is None
+        with sandbox_routes.use("jail", {}):
+            published = codex_auth.published_url()
+            assert published is not None
+            assert published != template
+            assert published.endswith("/chatgpt/accounts/avery")
+            # route_url inside the same turn mints/caches the same token.
+            assert published == running.route_url("/chatgpt/accounts/avery")
+            assert running.base_url_env() == {}
+            # Only the selected login is checked: selecting the missing
+            # account is what surfaces its absent auth.json.
+            monkeypatch.setattr(accounts, "current", lambda: missing)
+            with pytest.raises(FileNotFoundError):
+                codex_auth.published_url()
+            monkeypatch.setattr(accounts, "current", lambda: None)
+            # No account selected: no fallback to the daemon-env default.
+            assert codex_auth.published_url() is None
+        assert codex_auth.published_url() is None
     finally:
         await running.stop()
 

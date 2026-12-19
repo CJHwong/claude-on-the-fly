@@ -13,8 +13,15 @@ Packaged `config.yaml` supplies vetted defaults. The operator file is never over
 missing values therefore mean “use this version's default,” while uncommenting a value
 pins an explicit choice across upgrades.
 
-`egress`, `commands`, and `permissions` ship real policy. Most other sections are
-commented examples whose defaults remain in the reader. Environment forms from older
+`egress`, `commands`, `permissions`, `sandbox` (`broker_only_loopback: true`)
+and `limits` (`max_concurrent_turns: 4`) ship real values, so those defaults
+reach existing installs through the merge. Most other sections are commented
+examples whose defaults remain in the reader — and several reader defaults are
+fail-closed (`security.strict_config`, `broker.privsep`, signed job payloads).
+A brand-new install is seeded differently again: `sandbox.mode: env`,
+`permissions.mode: ask`, `security.taint: enforce`, `policy.mode: enforce` are
+written into the seeded file, while an existing file is never rewritten, so
+its sandbox/permissions modes stay as set. Environment forms from older
 versions still win so an upgrade cannot silently remove an existing jail or access rule.
 
 ## Two ways `.env` reaches a process, with opposite precedence
@@ -51,9 +58,14 @@ different claims.
 
 ## Failure boundaries
 
-Sections fail independently. A malformed egress list should not erase command policy,
-and a broken cosmetic setting should not prevent a daemon starting. Security-sensitive
-readers log their fallback direction explicitly.
+Sections fail independently — except security sections, deliberately. A broken
+cosmetic setting should not prevent a daemon starting, and a malformed
+non-security section falls back on its own. But under
+`security.strict_config: enforce` (the default), a malformed security
+section, an unknown security key, or an unparseable file refuses to load:
+degrading there is how a typo used to switch approvals off silently.
+`security.strict_config: warn` restores per-section degrade-and-log for a
+migration window.
 
 The file sits outside agent-writable paths. Otherwise an agent could pre-authorize its
 own host, broker a credentialed CLI, or weaken a readback refusal.

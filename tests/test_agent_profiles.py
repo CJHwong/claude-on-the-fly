@@ -506,14 +506,14 @@ class TestCronProfileKey:
             tmp_path,
             {"name": "a", "cron": "* * * * *", "prompt": "x", "profile": "cheap"},
         )
-        (entry,) = cron.load_config(path)
+        entry = cron.load_config(path)[0]
         assert entry.profile == "cheap"
 
     def test_an_entry_without_one_carries_none(
         self, clean_agent_env, operator_settings, tmp_path: Path
     ) -> None:
         path = cron_config(tmp_path, {"name": "a", "cron": "* * * * *", "prompt": "x"})
-        (entry,) = cron.load_config(path)
+        entry = cron.load_config(path)[0]
         assert entry.profile is None
 
     def test_an_unknown_profile_fails_at_load(
@@ -558,7 +558,7 @@ class TestCronProfileKey:
                 "profile": "cheap",
             },
         )
-        (entry,) = cron.load_config(path)
+        entry = cron.load_config(path)[0]
         assert entry.profile == "cheap"
 
     def test_an_empty_profile_name_is_refused(
@@ -579,7 +579,7 @@ class TestCronProfileKey:
             tmp_path,
             {"name": "a", "cron": "* * * * *", "prompt": "x", "profile": "cheap"},
         )
-        (entry,) = cron.load_config(path)
+        entry = cron.load_config(path)[0]
         queue = FakeQueue()
         daemon = cron.CronDaemon(
             config_path=path,
@@ -740,7 +740,9 @@ class TestPreflightValidatesChannelProfiles:
     def test_an_unknown_platform_refuses(
         self, clean_agent_env, operator_settings
     ) -> None:
-        with pytest.raises(SystemExit, match=r"unknown platform 'slak'"):
+        with pytest.raises(
+            SystemExit, match=r"channel_profiles.*unrecognised key.*'slak'"
+        ):
             self.check(operator_settings, {"slak": {"C0X": "triage"}})
 
     @pytest.mark.parametrize(

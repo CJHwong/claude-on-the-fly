@@ -2644,7 +2644,7 @@ class TestCodexInAPane:
         """
         from claude_on_the_fly import tmux as tmux_mod
 
-        root = Path(tempfile.mkdtemp(prefix="cotf-t-"))
+        root = Path(tempfile.mkdtemp(prefix="cotf-t-", dir="/tmp"))
         monkeypatch.setattr(tmux_mod, "panes_root", lambda: root)
         yield root
         shutil.rmtree(root, ignore_errors=True)
@@ -3197,7 +3197,7 @@ class TestPaneArmEdges:
         scratch files are written under this root while the turn runs."""
         from claude_on_the_fly import tmux as tmux_mod
 
-        root = Path(tempfile.mkdtemp(prefix="cotf-t-"))
+        root = Path(tempfile.mkdtemp(prefix="cotf-t-", dir="/tmp"))
         monkeypatch.setattr(tmux_mod, "panes_root", lambda: root)
         yield root
         shutil.rmtree(root, ignore_errors=True)
@@ -3404,7 +3404,7 @@ class TestHostedTurnCleanup:
         from claude_on_the_fly import tmux as tmux_mod
 
         killed: list[str] = []
-        root = Path(tempfile.mkdtemp(prefix="cotf-t-"))
+        root = Path(tempfile.mkdtemp(prefix="cotf-t-", dir="/tmp"))
         monkeypatch.setattr(tmux_mod, "panes_root", lambda: root)
         monkeypatch.setattr(tmux_mod, "kill", lambda p: killed.append(p.session))
         monkeypatch.setattr(tmux_mod, "alive", lambda _p: True)
@@ -3486,20 +3486,30 @@ class TestFollowerResolvesLate:
         assert seen == ["/tmp"]
 
 
-def test_an_unwritable_codex_home_costs_the_pane_not_the_turn(tmp_path: Path, caplog):
+def test_an_unwritable_codex_home_costs_the_pane_not_the_turn(
+    tmp_path: Path, caplog, monkeypatch
+):
     home = tmp_path / "home"
     home.mkdir()
     (home / "config.toml").write_text("model = 'x'\n")
-    (home / "config.toml").chmod(0o400)
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    try:
-        with caplog.at_level(logging.WARNING, logger=codex_mod.__name__):
-            codex_mod._ensure_workspace_trusted(workspace, home)
-    finally:
-        (home / "config.toml").chmod(0o600)
+    # Refuse the append directly instead of chmod 0o400: root is never
+    # refused a write, so the permission-bit version silently tested the
+    # success path (and failed) under a root test runner.
+    real_open = Path.open
+
+    def refuse_config_append(self, mode="r", *args, **kwargs):
+        if self == home / "config.toml" and "a" in mode:
+            raise PermissionError("read-only file system")
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", refuse_config_append)
+    with caplog.at_level(logging.WARNING, logger=codex_mod.__name__):
+        codex_mod._ensure_workspace_trusted(workspace, home)
 
     assert "could not record workspace trust" in caplog.text
+    assert "trusted" not in (home / "config.toml").read_text()
 
 
 class TestEffortReachesTheInteractiveArgv:
@@ -3881,28 +3891,70 @@ def test_codex_keeps_command_shims_ahead_of_macos_path_helper(monkeypatch, platf
     assert flag not in backend._base_argv(workspace)
 
 
-def test_a_brokered_chatgpt_login_points_every_argv_at_the_broker(monkeypatch):
+async def test_a_brokered_chatgpt_login_points_every_argv_at_the_broker(
+    tmp_path, monkeypatch
+):
     """Both argv builders, and so compaction too, carry the provider overrides
-    once the broker publishes its URL, and neither does before it."""
-    from claude_on_the_fly import codex_auth
+    once the broker publishes its URL inside a turn, and neither does before
+    it. The daemon-env template alone publishes nothing (fail-closed): the
+    argv must carry the per-turn scoped URL, never the daemon-wide token."""
+    from claude_on_the_fly import broker, codex_auth, sandbox_routes
 
     backend = CodexBackend(model="gpt-test")
     workspace = Path("/ws")
     monkeypatch.delenv(codex_auth.BASE_URL_ENV, raising=False)
     assert "model_provider=cotf" not in backend._base_argv(workspace)
 
-    url = "http://127.0.0.1:1/_session/t/chatgpt"
-    monkeypatch.setenv(codex_auth.BASE_URL_ENV, url)
-    overrides = codex_auth.provider_args(url)
-    base = backend._base_argv(workspace)
-    interactive = backend._interactive_argv(workspace, None, "hi")
-    for argv in (base, interactive):
-        start = argv.index("-m")
-        assert argv[start : start + 2 + len(overrides)] == [
-            "-m",
-            "gpt-test",
-            *overrides,
+    auth = tmp_path / "auth.json"
+    auth.write_text(
+        json.dumps(
+            {
+                "tokens": {
+                    "access_token": "a",
+                    "refresh_token": "r",
+                    "account_id": "acct",
+                }
+            }
+        )
+    )
+    login = codex_auth.ChatGPTLogin(auth, tmp_path / "codex-auth.lock")
+    running = broker.Broker(
+        [
+            broker.Route(
+                prefix=codex_auth.ROUTE_PREFIX,
+                upstream=codex_auth.UPSTREAM,
+                header="authorization",
+                keychain_service="",
+                base_url_env_var=codex_auth.BASE_URL_ENV,
+                methods=codex_auth.ALLOWED_METHODS,
+                allowed_tails=codex_auth.ALLOWED_TAILS,
+                source=login,
+            )
         ]
+    )
+    await running.start()
+    try:
+        template = running.base_url_env()[codex_auth.BASE_URL_ENV]
+        monkeypatch.setenv(codex_auth.BASE_URL_ENV, template)
+        # Env template without a turn: no provider overrides (old fallback
+        # would have pointed argv at the unscoped capability).
+        assert "model_provider=cotf" not in backend._base_argv(workspace)
+        with sandbox_routes.use("jail", {codex_auth.BASE_URL_ENV: template}):
+            published = codex_auth.published_url()
+            assert published is not None and published != template
+            overrides = codex_auth.provider_args(published)
+            base = backend._base_argv(workspace)
+            interactive = backend._interactive_argv(workspace, None, "hi")
+            for argv in (base, interactive):
+                start = argv.index("-m")
+                assert argv[start : start + 2 + len(overrides)] == [
+                    "-m",
+                    "gpt-test",
+                    *overrides,
+                ]
+                assert template not in " ".join(argv)
+    finally:
+        await running.stop()
 
 
 def test_an_ollama_launcher_ignores_the_brokered_chatgpt_login(monkeypatch):

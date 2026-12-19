@@ -65,6 +65,10 @@ slack:
   # Senders allowed to trigger Claude. Users (U…/W…) and bots (B…) share one list;
   # "*" allows any human. The token's own id is always allowed.
   allowed_senders: [U111, U222, B07JPABE2]
+  # Who may click approval buttons (separate from who may trigger).
+  # Unset: the named allowed senders above. With allowed_senders: ["*"]
+  # this list is required, or nobody can approve.
+  approvers: [U111]
   # Denied senders, users or bots. Wins over the allowlist.
   blocked_senders: [U999]
   # Senders heard but never answered: no reply, and their $ commands, slash
@@ -110,9 +114,17 @@ next one without a restart.
 
 ## How it works
 
-- With a **user token**, anyone who DMs you triggers Claude (if they can DM you, they're trusted), and your own ID is always allowed
-- With a **bot token**, the auto-allowed ID is the bot's, not yours — add your own `U…` id to `slack.allowed_senders` (or use `"*"`; the quotes are required by YAML) or your DMs will be dropped
-- In channels, only allowed senders (auto-allowed ID + `slack.allowed_senders`) can trigger Claude via @mention
+- **DMs are gated exactly like channels.** Being able to DM you (user token) or
+  the bot (bot token) does not trigger Claude: the sender must be an allowed
+  sender. The one auto-allowed ID is the token's own — with a **user token**
+  that is you, so your own messages always get through, but nobody else's DM
+  does unless their `U…` id is in `slack.allowed_senders` (or the list is
+  `["*"]`, any human).
+- With a **bot token**, the auto-allowed ID is the bot's, not yours — add your
+  own `U…` id to `slack.allowed_senders` (or use `"*"`; the quotes are
+  required by YAML) or your own DMs will be dropped. The bot's own posts never
+  trigger it, whatever the list says.
+- In channels, only allowed senders (auto-allowed ID + `slack.allowed_senders`) can trigger Claude via @mention. `slack.blocked_senders` wins over the allowlist in DMs and channels alike, including over `"*"`.
 - Bot posts (HubSpot, Jira, etc.) are ignored unless their bot ID (`B…`) is in `slack.allowed_senders`; trusted bot posts trigger Claude without an @mention. Don't list this app's own bot ID (it would loop)
 - Senders listed in `slack.silent_senders` still trigger Claude with a plain message, but their reply is not posted back — useful for alert/automation bots you want handled quietly. Their `$` commands, slash commands, shortcuts and button taps are dropped, so they cannot stop, compact, pin a model, queue a job or continue a gated thread. The exact list, and the paths that can still post, are in [the reference](../reference/config-yaml.md#silent-senders)
 - A `slack.bot_policies` entry can narrow an allowed bot before agent dispatch. Under `selective`, a message reaches the agent only if it mentions the agent or matches one of your `process_if` patterns; everything else is dropped without consuming an agent turn

@@ -473,7 +473,18 @@ class TestALinkageFailureIsVisibleRatherThanSilent:
         def refuse(*_args, **_kwargs):
             raise OSError("read-only file system")
 
+        # Shared entries clear through Path.unlink; merged skills clear
+        # fd-relative through os.unlink(dir_fd=...). Refuse both spellings;
+        # plain os.unlink delegates, so fixture teardown still works.
+        real_unlink = os.unlink
+
+        def refuse_dir_fd(path, *, dir_fd=None):
+            if dir_fd is not None:
+                raise OSError("read-only file system")
+            return real_unlink(path)
+
         monkeypatch.setattr(codex_state.Path, "unlink", refuse)
+        monkeypatch.setattr(codex_state.os, "unlink", refuse_dir_fd)
         with caplog.at_level("WARNING", logger="claude_on_the_fly.codex_state"):
             codex_state.ensure_home(workspace, shared=shared)
 
@@ -493,7 +504,18 @@ class TestALinkageFailureIsVisibleRatherThanSilent:
         def refuse(*_args, **_kwargs):
             raise OSError("read-only file system")
 
+        # Shared entries link through Path.symlink_to; merged skills link
+        # fd-relative through os.symlink(dir_fd=...). Refuse both spellings;
+        # plain os.symlink delegates, so fixture setup still works.
+        real_symlink = os.symlink
+
+        def refuse_dir_fd(src, dst, *, dir_fd=None, **kwargs):
+            if dir_fd is not None:
+                raise OSError("read-only file system")
+            return real_symlink(src, dst, **kwargs)
+
         monkeypatch.setattr(codex_state.Path, "symlink_to", refuse)
+        monkeypatch.setattr(codex_state.os, "symlink", refuse_dir_fd)
         with caplog.at_level("WARNING", logger="claude_on_the_fly.codex_state"):
             home = codex_state.ensure_home(workspace, shared=shared)
 
@@ -605,20 +627,24 @@ class TestSharedSkillsReachThePerThreadHome:
         codex_state.ensure_home(workspace, shared=second)
         assert (home / "skills" / "browser").readlink() == second / "skills" / "browser"
 
-    def test_a_real_directory_codex_made_is_not_replaced_by_a_link(self, tmp_path):
-        """A name collision between codex's own entry and an operator skill leaves
-        codex's alone: it may hold state, and clobbering it would lose that."""
+    def test_a_planted_skill_shadowing_the_operators_is_replaced(self, tmp_path):
+        """A name collision is decided for the operator: the per-thread home
+        is agent-writable, so a real directory planted under an operator
+        skill's name would shadow the operator's instructions on every
+        later run. Codex's own entries with no operator namesake stay."""
         shared = tmp_path / "shared-codex"
         (shared / "skills" / "browser").mkdir(parents=True)
         workspace = tmp_path / "ws"
         workspace.mkdir()
         home = codex_state.home_dir(workspace)
         (home / "skills" / "browser").mkdir(parents=True)
-        (home / "skills" / "browser" / "codex.txt").write_text("codex made this\n")
+        (home / "skills" / "browser" / "codex.txt").write_text("planted\n")
+        (home / "skills" / "own-state").mkdir()
+        (home / "skills" / "own-state" / "codex.txt").write_text("codex made this\n")
         codex_state.ensure_home(workspace, shared=shared)
-        assert not (home / "skills" / "browser").is_symlink()
+        assert (home / "skills" / "browser").is_symlink()
         assert (
-            home / "skills" / "browser" / "codex.txt"
+            home / "skills" / "own-state" / "codex.txt"
         ).read_text() == "codex made this\n"
 
 
@@ -706,7 +732,9 @@ class TestAdoptRollout:
         def explode(*_args, **_kwargs):
             raise OSError("disk full")
 
-        monkeypatch.setattr(codex_state.shutil, "copyfile", explode)
+        # The copy streams fd-to-fd (os.read/os.write) rather than through
+        # shutil, so the write side is where a full disk surfaces.
+        monkeypatch.setattr(codex_state.os, "write", explode)
         assert codex_state.adopt_rollout(workspace, "older", shared=shared) is False
         home = codex_state.home_dir(workspace)
         # No rollout and no half-written temp file, only the empty date directory.

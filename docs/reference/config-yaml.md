@@ -16,9 +16,11 @@ Lifecycle terms are defined in [Configuration files and lifecycle](settings.md).
 | `fs` | string / allow reads | `deny-most` narrows home-directory reads; jail only | Next turn |
 | `extra_paths` | list / empty | Up to six read grants for `deny-most`; an entry that resolves to the home directory, an ancestor of it, or a credential store or file the profile denies is logged at ERROR and dropped | Next turn |
 | `write_paths` | list / empty | Up to six write grants for `deny-most`, readable as well as writable. Refuses everything `extra_paths` refuses, plus entries reaching a shell rc, a git config, a systemd or autostart unit, a LaunchAgent, a directory on the daemon's PATH, or an agent config tree (`~/.claude`, `~/.codex`, `~/.agents`). A refused entry is logged at ERROR and dropped. The list catches common mistakes; it is not a substitute for granting the narrowest tree that works. Inside a grant, `.git/hooks`, `.git/config` and the file behind a linked `cron.yaml` or `config.yaml` stay read-only unless named as their own entry | Next turn |
-| `broker_only_loopback` | boolean / false | Limit jail loopback to published broker/proxy ports | Next turn |
+| `egress` | string / `gated` | `gated`: CONNECT proxy asks about hosts outside `egress.allow`; `open`: tunnels any public host without asking (private/metadata/port rules still refuse); `"off"`: no proxy, no outbound HTTPS (brokered model calls still work under `jail`) | Restart required |
+| `broker_only_loopback` | boolean / `true` (bundled; code default when unset everywhere is `false`) | macOS jail only: limit loopback to published broker/proxy ports plus `macos_loopback_ports`. The bundled template ships `true` and merges under your file, so an existing install that never set it gets it on upgrade; only an explicit `false` (or legacy env) re-opens every host loopback service. Linux namespaces are always broker-only, so the key is inert there. An unrecognised value narrows (on) and logs an ERROR | Next turn |
 | `macos_loopback_ports` | list of integers / empty | Allow additional localhost ports in a macOS jail with `broker_only_loopback` enabled. The whole worker can contact any listener on those ports. Ports must be 1 through 65535. The turn fails if the configured ports and dynamic services together exceed five distinct ports. | Next turn |
-| `scope_sessions` | boolean / false | Give each chat thread its own agent session store; jail only | Next turn |
+| `scope_sessions` | boolean / `true` | Give each chat thread its own agent session store, so a jailed turn reads/writes only its own transcripts; jail only in effect. Unset and unrecognised values stay on; only an explicit `false` restores the legacy shared store (every thread can then read every other thread's transcripts). Turning it on carries each codex thread's rollout into its per-workspace home on the next turn | Next turn |
+| `strict_namespaces` | boolean / `true` | Linux jail only: also unshare PID, IPC, UTS and cgroup namespaces, so a jailed turn sees only its own processes. Unset and unrecognised values stay on. Set `false` only on a host whose kernel/AppArmor policy refuses the extra unshares — the jail then fails to start loudly rather than degrading, and doctor warns while it is off | Next turn |
 
 Each route accepts `"off"`, `env` or `jail`. The most specific rule takes
 precedence over the section default, which takes precedence over the global
@@ -96,7 +98,7 @@ shared memory, transcript and same-user trust rules still apply. See the
 
 | Key | Type / default | Values and effect | Lifecycle |
 |---|---|---|---|
-| `backend` | string / `claude` | `claude` or `codex` | Next turn |
+| `backend` | string / `claude` | `claude`, `codex`, or `stub` (scripted test backend, gated — see [Stub backend](#stub-backend)) | Next turn |
 | `claude.mode` | string / `native` | `native`, `pty`, or `ollama` | Next turn |
 | `claude.model` | string / unset | Passed to Claude in native/pty mode | Next turn |
 | `claude.effort` | string / unset | `low`, `medium`, `high`, `xhigh`, `max`; applies in native **and** pty mode, and unset lets the CLI read its own `effortLevel`; an unaccepted level is ignored with a warning | Next turn |
@@ -394,14 +396,37 @@ appends to an earlier turn's.
 | `allow` | list of hostnames or IP addresses / packaged list | Tunnel without asking | Immediate, next CONNECT |
 | `private_allow` | list of hostnames or IP addresses / empty | Permit explicitly listed names to resolve to private or loopback addresses | Immediate, next CONNECT |
 | `never_ask` | list of hostnames or IP addresses / packaged list | Refuse without offering approval | Immediate, next CONNECT |
+| `tunnel_ttl_seconds` / `tunnel_max_bytes` | positive number / grant-aligned, 1 GiB | Per-tunnel lifetime and byte cap; `0`/`off`/`none` disables the byte cap | Next session |
+| `allowed_ports` | list of ports / `[443]` plus listed | CONNECT ports permitted (listed ports add to 443) | Immediate, next CONNECT |
+| `session_max_bytes` | positive integer / 4 GiB | Aggregate bytes one session proxy carries before refusing new CONNECTs; `0`/`off`/`none` disables | Next session |
+| `max_concurrent_tunnels` | positive integer / `64` | Tunnels open at once per session; `0`/`off`/`none` disables | Next session |
+| `preapproved_ttl_seconds` | positive number / `3600` | Lifetime of a pre-approved or ungated tunnel; `0`/`off`/`none` disables | Next session |
+| `idle_timeout_seconds` | positive number / `900` | A tunnel idle this long in both directions closes; `0`/`off`/`none` disables | Next session |
 
 Operator lists are unioned with packaged lists. They cannot subtract packaged model
-hosts or metadata denials. An entry that is not a hostname or an IP address is dropped
-with an error naming it, and the rest of the list applies. A value that is not a list
-falls back to packaged entries. Link-local addresses stay refused even in `private_allow`.
-`allow` alone never bypasses public-address validation; use `private_allow` only for a
-known local service. Every hostname is resolved and pinned before tunnelling. An allowed
-host is a covert channel: TLS payloads are not inspected.
+hosts or metadata denials, and the metadata names are also compiled in, so even a
+damaged bundled template cannot re-open one. Matching is exact-host only: no
+wildcards, no suffix match. An entry that is not a hostname or an IP address is
+dropped with an error naming it, and the rest of the list applies — except a
+type error in `never_ask` (not a list, a non-string entry), which under
+`security.strict_config: enforce` refuses to load rather than silently dropping
+your own never-ask additions; `warn` degrades to the packaged list. A non-list
+`allow`/`private_allow` falls back to packaged entries with an ERROR. Link-local
+addresses stay refused even in `private_allow`. `allow` alone never bypasses
+public-address validation; use `private_allow` only for a known local service, and
+note a `private_allow` entry also waives the `allowed_ports` gate for that host.
+`allowed_ports` only ever adds to 443 — there is no spelling that removes 443.
+The operator is asked before the name is resolved for an unlisted host; after
+approval the answer is private-checked and the address pinned, so DNS rebinding
+between approval and dial does not widen the grant. Policy is re-checked at tunnel
+registration, so removing a host or revoking a grant mid-dial cuts the tunnel
+before bytes cross. Caps: a tunnel lives at most its grant-aligned TTL (or
+`tunnel_ttl_seconds`) and `tunnel_max_bytes`; pre-approved/ungated tunnels live at
+most `preapproved_ttl_seconds`; idle tunnels close after `idle_timeout_seconds`;
+one session proxy carries at most `session_max_bytes` across at most
+`max_concurrent_tunnels` tunnels. `0`/`off`/`none` disables the named bound —
+that is an explicit opt-out of a bound, not a default. An allowed host is a
+covert channel: TLS payloads are not inspected.
 
 ## `commands`
 
@@ -437,7 +462,11 @@ Operator overrides replace packaged entries by name. They do not inherit the pac
 | `timeout_seconds` | positive number / `300` | Operator answer window for subsequent requests | Next turn |
 
 `bypassPermissions` and `dontAsk` are rejected under `ask`. `auto` delegates decisions
-to a model and is not a security boundary. Cron and background jobs remain ungated.
+to a model and is not a security boundary. Cron and background jobs get no
+interactive tool approvals (their turns run `bypassPermissions`): nobody is
+watching to answer. That is not "ungated" overall — a job's egress, command-broker
+and credential-route asks are **refused without asking** (`DenyAllGate`), so a job
+only reaches hosts, commands and routes already pre-authorized in config.
 
 ## `slack`
 
@@ -579,9 +608,22 @@ shortcut list is suppressed; a reply without a suggestions block shows no button
 | `timeout` | number / agent default | Per-job wall clock; `<=0` means unlimited | Restart jobs |
 | `workspace_keep_days` | integer / `30` | Retention for finished one-shot job workspaces; `0` keeps them forever. A job with a session key keeps its workspace indefinitely | Restart jobs |
 | `diagnose_failures` | boolean / `false` | Experimental. Appends deterministic signals read from the run's own transcript to a failed job's alert. codex and claude; another backend alerts exactly as before | Live |
+| `max_attempts` | integer / `3` | Poison-job bound: a job claimed this many times without completing is dead-lettered to `failed/` and the origin is notified/alerted, instead of running again. Below 1 falls back to 3 with a warning | Restart jobs (read at queue construction) |
+| `require_signed` | boolean / `true` | Queue payloads are HMAC-SHA256 signed at enqueue (and re-signed at claim/requeue stamps). An invalid signature is quarantined and never runs, in either mode. An *unsigned* payload is a pre-signing legacy file: required (default) quarantines it like a forgery; `false` is the one-time migration mode — unsigned legacy files run with a warning and are re-signed at claim. Read per operation, so flipping it for a migration needs no restart; an unparseable value fails closed (required). Turn it back on once the legacy queue has drained | Immediate |
+| `queue_key_file` | path / `<data dir>/.jobs-queue.key` | Signing key file, created mode 0600 on first enqueue, deliberately outside the maildir. Every producer and the worker must share the same key file or payloads verify as forgeries. Back it up with the queue: losing it quarantines every queued job; rotating it does the same to jobs signed under the old key | Restart producers and jobs |
+| `retry_backoff_s` | number / `30` | Delay before a requeued (crashed/interrupted) job becomes claimable again; `0` makes it immediately claimable | Restart jobs (read at queue construction) |
+| `producer_item_max_chars` | integer / `4000` | Longest single producer-item string interpolated into a prompt; longer values are truncated, and item values are sanitized/fenced as untrusted data. Out-of-range or non-integer falls back to 4000. Read by `claude-cron` per fire | Next fire |
 | `personas` | mapping / empty | Per-job instructions file, keyed by the job key or `default` | Immediate |
 
 A timeout carried by a cron job overrides the worker default for that job.
+
+Concurrency is capped at two layers, and the effective limit is the smaller:
+`jobs.concurrency` bounds agent processes this worker runs, and
+`limits.max_concurrent_turns` (default 4) is the cross-process pool shared by
+chat daemons and the jobs worker on one data dir — excess turns queue rather
+than spawn. A cron entry's `max_concurrent` is a third, per-entry cap on
+outstanding work; raising it cannot exceed either layer below it. See
+[Background work](../explanation/background-work.md#concurrency-caps).
 
 ## `logs`
 
@@ -637,3 +679,57 @@ reads whatever the prepare step changes, so a fetch is fine and a checkout is no
 `command` alone keeps the single-step behaviour: an opaque command is not split for you.
 
 See [Upgrade safely](../how-to/upgrade-safely.md).
+
+## `security`
+
+| Key | Type / default | Effect | Lifecycle |
+|---|---|---|---|
+| `strict_config` | string / `enforce` | `enforce` (default): broken security config **refuses to load** instead of degrading to weaker bundled defaults, at three places — (1) the whole file: unparseable YAML, duplicate keys, or `config.yaml` not a regular file; (2) unknown keys: an unrecognised top-level section, or an unrecognised nested key inside a security section; (3) a security section that is not a mapping, or a security field whose value cannot be read as its type. Security sections are `accounts`, `routing`, `egress`, `commands`, `permissions`, `sandbox`, `slack`, `telegram`, `security`, `policy`, `jobs`, `broker`, `limits`, `agent`, `verified_reply`. Individual readers add their own refusals on top (e.g. a malformed `egress.never_ask`, an unusable `permissions` block, a bad `commands` tool entry). `warn` restores the old degrade-and-log behaviour for a migration window: the broken piece falls back to bundled/code defaults and everything else still loads. An unrecognised `strict_config` value itself is an error in both modes | Restart required |
+| `taint` | string / `warn` (new installs seed `enforce`) | Execution-risk taint gate for cloned/downloaded content: `enforce` refuses to execute tainted paths until a path+digest-bound approval clears them; `warn` logs; `off` disables | Restart required |
+| `output_sanitize` | string / `on` | Sanitize untrusted output (ANSI/control stripping, secret-shape masking, length caps) before prompts/logs; `off` disables the command-broker pass | Next turn |
+
+## `limits`
+
+| Key | Type / default | Effect | Lifecycle |
+|---|---|---|---|
+| `max_concurrent_turns` | integer / `4` (bundled; unset inherits it, no unlimited spelling) | Cross-process cap on concurrent agent turns: daemons/jobs sharing a data dir share one slot pool (`state/limits/`, strictest declared limit wins; different data dirs share only via a common absolute `COTF_LIMITS_STATE_DIR`); excess turns queue | Restart required |
+| `turn_timeout_seconds` | number / unset | Default turn timeout when a caller passes none | Next turn |
+
+## `policy`
+
+Unified allow/ask/deny manifest, dual-read with the legacy sections; the
+stricter verdict wins and policy can only narrow legacy behaviour.
+
+| Key | Type / default | Effect | Lifecycle |
+|---|---|---|---|
+| `mode` | string / `observe` (new installs seed `enforce`) | `off` ignores the block; `observe` logs what enforcement would change; `enforce` applies deny/ask verdicts and hides denied tools from shim generation | Restart required |
+| `default` / `defaults` | `ask` or `deny` | Verdict for subjects no entry matches (per kind: command, host, credential, tool) | Next turn |
+| `entries` | list / empty | `{name, kind, decision, scope, quota?}` rows; malformed entries raise. A `quota` on an `allow` entry is counted by the caller (one tunnel/request/execution) and refuses past the limit | Next turn |
+
+## `broker`
+
+| Key | Type / default | Effect | Lifecycle |
+|---|---|---|---|
+| `privsep` | string / `enforce` | Where broker credentials live. `enforce` (default, existing installs included): each frontend/jobs daemon spawns `cotf-brokerd` as a child process holding the keychain/codex/env credentials, command execution and approval grants, reached over a peer-credential-checked Unix socket with a per-start token; the frontend holds only a client token and placeholder route templates, and its broker-credential environment is scrubbed. Route-scope widening inside brokerd has no operator channel and fails closed (403) instead of asking. `legacy` is the explicit opt-out: credential and command brokers run in the frontend process, which then holds every broker credential in memory; startup logs a WARNING. An unrecognised value enforces | Restart required |
+| `scope_enforce` | string / `enforce` | Credential-broker route sub-scope (method × path tail, plus allowed query keys). `enforce` (default, new installs included) refuses out-of-scope calls, or asks the operator where an approval channel exists; in privsep mode there is no channel inside brokerd, so it refuses. `warn` only logs scope misses and is an explicit migration opt-in, never the shipped posture | Immediate, next request |
+
+## Approvers
+
+Triggering the agent and approving a widening are separate privileges.
+
+| Key | Type / default | Effect | Lifecycle |
+|---|---|---|---|
+| `slack.approvers` | list of `U…`/`W…` ids / unset | Who may click approval buttons. Unset: the explicitly named allowed senders approve (under a bot token the bot's own id is removed; under a user token your own id stays). If allowed senders contain `*`, approvers must be explicit or **nobody** can approve. An explicit empty list also means nobody. A malformed list (not a list, blank/non-string entry, `*`, or a `B…` bot id) approves nobody. An approver need not be an allowed sender; once the list is written out, an allowed sender is not automatically an approver. `blocked_senders` wins over both. Legacy env: `SLACK_APPROVERS` | Next turn |
+| `telegram.approvers` | list of integer user ids / unset | Who may tap approval buttons. Unset: `telegram.allowed_user_id` approves. Set: only the listed ids approve — even the allowed user cannot, unless listed. An explicit empty list or a malformed list means nobody can approve, and cards are then denied up front rather than posted unanswerable. Legacy env: `TELEGRAM_APPROVERS` | Next turn |
+
+See [Enable tool approvals](../how-to/enable-tool-approvals.md#name-the-approvers)
+for the operator procedure.
+
+## Stub backend
+
+| Key | Type / default | Effect | Lifecycle |
+|---|---|---|---|
+| `agent.backend: stub` | string | Deterministic scripted backend for tests/development; no API, CLI, network, or credentials. Never production. **Gated:** outside the test suite, selecting it is refused unless `COTF_ALLOW_STUB=1` (also `true`/`yes`) is in the daemon's real environment, so a copied test config cannot silently serve scripted replies. It logs a warning on construction | Restart required |
+| `agent.stub.mode` | string / `native` | Only `native` exists; anything else refuses to start | Next turn |
+| `agent.stub.model` | string / `stub` | Model label reported in footers | Next turn |
+| `agent.stub.scenario` | path / unset | Scenario YAML/JSON inside the data dir; escaping paths are refused | Next turn |

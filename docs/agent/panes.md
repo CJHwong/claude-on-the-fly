@@ -70,6 +70,11 @@ Three things follow, and none of them are optional:
   bearer token for the broker that runs credentialed CLIs *outside* the jail — into a
   command line any local `ps` can read. The pane sources a 0600 file written beside the
   workspace's `CODEX_HOME` instead, which is what `claude-pty` has always done.
+- **The server's global environment comes from whichever process started it.** On
+  2026-12-18 that was a jobs daemon restarted from inside a turn, holding that turn's
+  dead egress proxy, and every later pane inherited it. So the file sets or unsets each
+  turn-scoped key (proxy, command broker, approvals) explicitly, and the daemons drop a
+  turn's per-session variables at start-up (`sandbox.drop_inherited_turn_env`).
 - **Teardown is `kill-session`, never `kill-server`.** One server holds every turn, so
   ending it would take the others down. tmux ends the pane's process group with the
   session, so the reap still cannot miss a pane child — a pane is a child of the tmux

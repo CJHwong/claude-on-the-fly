@@ -32,11 +32,15 @@ from claude_on_the_fly import (
 logger = logging.getLogger(__name__)
 
 
-def _never_asking(label: str = "") -> approvals.ApprovalBroker:
+def _never_asking(
+    label: str = "",
+    global_budget: approvals.GlobalApprovalBudget | None = None,
+) -> approvals.ApprovalBroker:
     return approvals.ApprovalBroker(
         approvals.DenyAllGate(),
         policy=approvals.ApprovalPolicy(never_ask=egress.never_ask_subjects()),
         label=label,
+        global_budget=global_budget,
     )
 
 
@@ -56,8 +60,13 @@ class JobBrokers:
 
     def __init__(self, tools: tuple[commands.ShimmedTool, ...] | None = None) -> None:
         self._tools = tools
-        self._credentials: broker.Broker | None = None
+        self._credentials = None  # broker.Broker (legacy) or brokerd.RemoteBroker
         self._commands: commands.CommandBroker | None = None
+        # One ask budget for every broker this worker builds, mirroring
+        # the chat daemon. The gate denies without asking, so the budget
+        # is belt to that braces: if a future gate here ever asks, the
+        # operator-facing ceiling is already wired.
+        self._global_budget = approvals.GlobalApprovalBudget()
 
         self.urls: dict[str, str] = {}
 
@@ -73,16 +82,24 @@ class JobBrokers:
             # when asked for, and nothing else starts.
             if codex_auth.enabled():
                 self._credentials = await broker.start_default_broker(
-                    approvals=_never_asking(), keychain=False
+                    approvals=_never_asking(global_budget=self._global_budget),
+                    keychain=False,
                 )
                 logger.info("jobs: sandbox off, broker=on for the codex ChatGPT login")
             return
         try:
             if not sandbox_routes.is_shell():
+                # Privsep: brokerd hosts credentials and executes
+                # command_run; tool definitions ride along at spawn.
                 self._credentials = await broker.start_default_broker(
-                    approvals=_never_asking()
+                    approvals=_never_asking(global_budget=self._global_budget),
+                    tools=self._tools,
                 )
-            self._commands = commands.CommandBroker(sandbox.shim_dir(), self._tools)
+            self._commands = commands.CommandBroker(
+                sandbox.shim_dir(),
+                self._tools,
+                brokerd_client=getattr(self._credentials, "client", None),
+            )
             await self._commands.start()
         except Exception:
             logger.exception(
@@ -132,8 +149,14 @@ class JobBrokers:
         try:
             if sandbox.egress_proxy_enabled():
                 label = f"job {key}"
+                tunnel_ttl, tunnel_max_bytes = egress.configured_tunnel_limits()
                 proxy = egress.EgressProxy(
-                    _never_asking(label), label=label, ask=sandbox.egress_asks()
+                    _never_asking(label, self._global_budget),
+                    label=label,
+                    ask=sandbox.egress_asks(),
+                    tunnel_ttl_seconds=tunnel_ttl,
+                    tunnel_max_bytes=tunnel_max_bytes,
+                    **egress.configured_session_limits(),
                 )
                 await proxy.start()
                 overrides.update(proxy.proxy_env())
@@ -152,4 +175,12 @@ class JobBrokers:
             if token is not None:
                 command_broker.revoke_token(token)
             if proxy is not None:
+                # Per-turn token revocation, explicitly, before the
+                # listener goes: a surviving child holding the proxy
+                # env must find no valid token even in the window
+                # where the port is still bound. (Jobs have no
+                # permission service -- nobody to ask -- so there is
+                # no approve token to revoke here; the command token
+                # above and this egress token are the pair.)
+                proxy.revoke_token()
                 await proxy.stop()

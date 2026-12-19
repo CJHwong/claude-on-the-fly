@@ -153,6 +153,8 @@ def test_custom_claude_profile_uses_its_own_keychain_service(profiles, monkeypat
         return json.dumps({"claudeAiOauth": {"accessToken": "profile-token"}})
 
     monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
+    monkeypatch.setattr(sandbox, "mode", lambda: "jail")
+    monkeypatch.setattr(sandbox, "_configured_backend", lambda: "claude")
     monkeypatch.setattr(broker, "read_keychain", credential)
     with accounts.use(accounts.Account("first", "claude", first)):
         assert sandbox._claude_oauth_token() == "profile-token"
@@ -246,6 +248,7 @@ def test_mac_wrapper_applies_account_rules_after_base_profile(
         },
     )
     monkeypatch.setattr(sandbox, "mode", lambda: "jail")
+    monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
     monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
     monkeypatch.setattr(sandbox.shutil, "which", lambda name: "/usr/bin/sandbox-exec")
     monkeypatch.setattr(codex_auth, "published_url", lambda: None)
@@ -271,6 +274,8 @@ def test_missing_selected_keychain_login_does_not_fall_back(profiles, monkeypatc
         raise KeyError(service)
 
     monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
+    monkeypatch.setattr(sandbox, "mode", lambda: "jail")
+    monkeypatch.setattr(sandbox, "_configured_backend", lambda: "claude")
     monkeypatch.setattr(broker, "read_keychain", missing)
     with accounts.use(accounts.Account("first", "claude", first)):
         assert sandbox._claude_oauth_token() is None

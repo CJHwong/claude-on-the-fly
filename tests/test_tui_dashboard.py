@@ -2574,9 +2574,13 @@ class TestRefreshNowKey:
         target, seed = opened[0]
         assert target == settings.operator_settings()
         assert target.name == "config.yaml"
-        # The bundled template, comments and all -- that is the point of seeding it.
-        assert "egress:" in str(seed) and "permissions:" in str(seed)
-        assert str(seed).count("#") > 40
+        # Seeding is the daemon's own gated-template path now (J1), so
+        # the editor opens the file on disk with no seed argument; the
+        # commented template -- the point of seeding -- is in the file.
+        assert seed is None
+        text = target.read_text()
+        assert "egress:" in text and "permissions:" in text
+        assert text.count("#") > 40
 
     async def test_a_sandbox_edit_names_the_file_it_touched(
         self, isolated, monkeypatch, no_suspend

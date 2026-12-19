@@ -74,6 +74,38 @@ ALLOWED_TAILS = frozenset(
     }
 )
 ALLOWED_METHODS = frozenset({"GET", "POST"})
+# Exact METHOD+tail pairs, tightening the methods x tails cross product
+# (which granted e.g. GET on the responses endpoint and POST on the
+# models list -- combinations nobody measured). The two always-needed
+# calls are measured (POST responses, GET plugins/featured; see
+# docs/agent/broker.md). The rest follow each endpoint's semantics:
+# analytics is a post, models is a read, and the ps/* plugin/MCP
+# endpoints plus wham/settings keep GET+POST because their exact verb
+# split was not measured and refusing a normal codex call is the worse
+# failure -- DELETE/PUT/PATCH are refused everywhere regardless.
+ALLOWED_OPERATIONS = frozenset(
+    {
+        "POST backend-api/codex/responses",
+        "GET backend-api/plugins/featured",
+        "GET backend-api/codex/models",
+        "POST backend-api/codex/analytics-events/events",
+        "GET backend-api/ps/plugins/installed",
+        "POST backend-api/ps/plugins/installed",
+        "GET backend-api/ps/plugins/list",
+        "POST backend-api/ps/plugins/list",
+        "GET backend-api/ps/plugins/suggested/codex",
+        "POST backend-api/ps/plugins/suggested/codex",
+        "GET backend-api/ps/mcp",
+        "POST backend-api/ps/mcp",
+        "GET backend-api/wham/settings/user",
+        "POST backend-api/wham/settings/user",
+    }
+)
+# The one query key codex is known to send (the models list is
+# version-gated). Any other key is a scope miss: a query string can
+# widen a scoped call past the tail check, so the route carries none
+# beyond this.
+ALLOWED_QUERY_KEYS = frozenset({"client_version"})
 
 # codex's own values, from codex-rs/login/src/auth/manager.rs.
 REFRESH_URL = "https://auth.openai.com/oauth/token"
@@ -122,7 +154,10 @@ def published_url() -> str | None:
             from claude_on_the_fly.broker import scoped_url
 
             selected = scoped_url(url)
-            if selected:
+            if selected and login is not None:
+                # Privsep: login is None -- the ChatGPTLogin object and
+                # its auth.json live in brokerd, which checks/refreshes
+                # per request. Legacy keeps the frontend-side check.
                 login.check()
             return selected
         if enabled():
@@ -130,11 +165,11 @@ def published_url() -> str | None:
                 f"No Codex broker route for account {account.name!r}; restart the daemon"
             )
         return None
-    if sandbox_routes.profile():
-        return sandbox_routes.urls().get(BASE_URL_ENV)
-    return (
-        sandbox_routes.urls().get(BASE_URL_ENV) or os.environ.get(BASE_URL_ENV) or None
-    )
+    # No daemon-environment fallback: os.environ's copy is the daemon-wide
+    # capability template, and returning it unscoped handed a turn a token
+    # that outlives it. The per-turn scoped form arrives via
+    # sandbox_routes.urls(); outside a turn there is nothing to publish.
+    return sandbox_routes.urls().get(BASE_URL_ENV)
 
 
 def provider_args(base_url: str) -> list[str]:
@@ -431,6 +466,8 @@ def route(account: Any = None) -> Any:
         base_url_env_var=BASE_URL_ENV if account is None else "",
         methods=ALLOWED_METHODS,
         allowed_tails=ALLOWED_TAILS,
+        operations=ALLOWED_OPERATIONS,
+        allowed_query_keys=ALLOWED_QUERY_KEYS,
         source=login,
         isolated=account is not None,
     )
@@ -448,7 +485,15 @@ def account_routes() -> list[Any]:
 
 
 def publish_account_urls(running_broker: Any) -> None:
-    """Keep account capabilities in the daemon, outside the inherited environment."""
+    """Keep account capabilities in the daemon, outside the inherited environment.
+
+    Stores the route *template*, never a minted per-turn URL: publish
+    runs inside the startup turn context, so route_url() there would
+    mint a token bound to that startup turn and revoked when it
+    closes. In privsep mode the template is a placeholder and the
+    login source is None (both live in brokerd); published_url scopes
+    the template per real turn via scoped_url.
+    """
     from claude_on_the_fly import accounts
 
     _account_urls.clear()
@@ -458,7 +503,8 @@ def publish_account_urls(running_broker: Any) -> None:
         prefix = f"/chatgpt/accounts/{account.name}"
         selected = running_broker._match(prefix)
         if selected is not None and selected.prefix == prefix:
-            _account_urls[account.name] = (
-                running_broker.route_url(prefix),
-                selected.source,
+            template = (
+                getattr(running_broker, "_template", None)
+                or running_broker._daemon_route_url
             )
+            _account_urls[account.name] = (template(prefix), selected.source)

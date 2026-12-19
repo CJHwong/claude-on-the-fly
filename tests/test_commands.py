@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession
 
-from claude_on_the_fly import commands, logs
+from claude_on_the_fly import commands, logs, settings
 from claude_on_the_fly.commands import (
     ENDPOINT_ENV,
     MAX_STREAM_BYTES,
@@ -556,21 +556,23 @@ def test_unresolvable_argument_cannot_hide_a_later_workspace_escape(
         return resolve(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", inaccessible)
+    # Fail-closed: the unresolvable argument itself is refused, so it can
+    # neither pass nor hide the escape behind it.
     assert (
         commands._unsafe_path_argument(
             ["unreadable", "../other-channel/report"], str(tmp_path)
         )
-        == "../other-channel/report"
+        == "unreadable"
     )
 
 
-def test_a_symlink_loop_argument_is_not_refused(tmp_path):
-    """A path that cannot be resolved cannot be opened by the CLI either, so
-    treating the failure as an escape would refuse a command over an argument that
-    was never going to read anything."""
+def test_a_symlink_loop_argument_is_refused(tmp_path):
+    """Fail-closed: a path the broker cannot resolve is refused. Assuming the
+    CLI would fail on it in the same way is exactly the gap a planted symlink
+    loop opens."""
     (tmp_path / "a").symlink_to(tmp_path / "b")
     (tmp_path / "b").symlink_to(tmp_path / "a")
-    assert commands._unsafe_path_argument(["a"], str(tmp_path)) is None
+    assert commands._unsafe_path_argument(["a"], str(tmp_path)) == "a"
 
 
 async def test_a_planted_symlink_is_refused_over_the_wire(tmp_path):
@@ -1040,10 +1042,17 @@ def test_override_keeping_refusals_does_not_warn(operator_settings, caplog):
     assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
-def test_malformed_commands_section_falls_back_to_bundled(operator_settings, caplog):
+def test_malformed_commands_section_falls_back_to_bundled(
+    operator_settings, caplog, monkeypatch
+):
     """Ignoring it outright would silently remove every shim, which sends the
-    agent looking for another route to the same capability."""
+    agent looking for another route to the same capability; falling back
+    silently would drop the operator's narrower refusals. Strict config
+    (the default) refuses; `warn` keeps the bundled fallback, loudly."""
     operator_settings.write_text("commands:\n  tools: not-a-list\n")
+    with pytest.raises(settings.SettingsError, match="refusing to fall back"):
+        commands.load_tools()
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")
     with caplog.at_level("ERROR", logger="claude_on_the_fly.commands"):
         tools = {t.name: t for t in commands.load_tools()}
     assert "gh" in tools and ("auth", "token") in tools["gh"].readback
@@ -1051,8 +1060,12 @@ def test_malformed_commands_section_falls_back_to_bundled(operator_settings, cap
     assert "ignoring" in errors and "unavailable" in errors
 
 
-def test_unparseable_yaml_falls_back(operator_settings, caplog):
+def test_unparseable_yaml_falls_back(operator_settings, caplog, monkeypatch):
+    # Strict config (default) refuses; warn mode keeps the old fallback.
     operator_settings.write_text("commands:\n  tools:\n    - name: [unclosed\n")
+    with pytest.raises(settings.SettingsError):
+        commands.load_tools()
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")
     with caplog.at_level("ERROR", logger="claude_on_the_fly"):
         tools = commands.load_tools()
     assert any(t.name == "gh" for t in tools)
@@ -1926,17 +1939,19 @@ def test_ordinary_json_arguments_still_run(argv):
 
 
 async def test_a_leading_flag_refusal_says_to_move_the_flag(tmp_path):
-    """`aws --profile prod logs tail` is refused because the broker cannot tell
-    whether `--profile` takes a value. The CLI accepts the flag after the
-    subcommand, so that is the fix to name, not a trip to the operator."""
+    """A leading flag the broker cannot classify hides the subcommand;
+    the CLI accepts it after the subcommand, so that is the fix to
+    name, not a trip to the operator. (`--profile` no longer serves
+    as the example: it is a destination/identity flag, refused in
+    every position -- see the destination-flag cases.)"""
     tool = ShimmedTool(name="echo", allow=(("logs", "tail"),))
     broker, _port = await start(tmp_path, (tool,))
     try:
         leading = await post(
-            broker, {"tool": "echo", "argv": ["--profile", "prod", "logs", "tail", "g"]}
+            broker, {"tool": "echo", "argv": ["--output", "json", "logs", "tail", "g"]}
         )
         moved = await post(
-            broker, {"tool": "echo", "argv": ["logs", "tail", "g", "--profile", "prod"]}
+            broker, {"tool": "echo", "argv": ["logs", "tail", "g", "--output", "json"]}
         )
         assert leading["rc"] == 126 and leading["refused"] is True
         assert "after the subcommand" in leading["stderr"]

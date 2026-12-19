@@ -24,6 +24,9 @@ wheels/
 # Runtime
 workspaces/
 
+# scripts/verify-macos.sh writes one report per run; host details, not source.
+verify-macos-report.*
+
 # hatch-vcs writes the resolved version here at build time
 src/claude_on_the_fly/_version.py
 

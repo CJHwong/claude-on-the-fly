@@ -6,9 +6,13 @@ fail_fast: false
 # by default, which would leave the commit-msg guard below installed-but-never-run
 # — a guard that cannot fire looks identical to a guard that passes.
 default_install_hook_types: [pre-commit, commit-msg]
+# Every rev below is a full commit SHA with the release tag in a comment,
+# never a bare tag: tags are mutable, and these hooks run on a
+# contributor's machine with their ambient credentials at every commit.
+# Dependabot's pre-commit ecosystem watches this file for updates.
 repos:
 -   repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # v6.0.0
     hooks:
     -   id: end-of-file-fixer
     -   id: trailing-whitespace
@@ -24,7 +28,7 @@ repos:
     -   id: debug-statements
     -   id: detect-private-key
 -   repo: https://github.com/gitleaks/gitleaks
-    rev: v8.30.0
+    rev: 6eaad039603a4de39fddd1cf5f727391efe9974e  # v8.30.0 (peeled commit of the annotated tag)
     hooks:
     -   id: gitleaks
         entry: gitleaks detect --verbose --redact
@@ -70,18 +74,25 @@ repos:
         -   '@commitlint/cli@21.2.2'
         -   '@commitlint/config-conventional@21.2.2'
 -   repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.0
+    rev: cb8c523fd4835aba42af70f4cad5568db4df0b6c  # v0.16.0
     hooks:
     # `ruff` is a legacy alias for `ruff-check` upstream.
     -   id: ruff-check
         args: [--fix, --exit-non-zero-on-fix]
     -   id: ruff-format
-# Astral's own hook. It typechecks the whole project in one pass rather than the
-# files a run happens to touch, so `[tool.ty.src]` in pyproject decides the
-# scope instead of the hook's file list.
--   repo: https://github.com/astral-sh/ty-pre-commit
-    rev: v0.0.95
+# Typecheck the whole project in one pass rather than the files a run
+# happens to touch, so `[tool.ty.src]` in pyproject decides the scope
+# instead of the hook's file list. A local system hook, not
+# astral-sh/ty-pre-commit: that wrapper pins its own uv (0.13.6), which
+# pyproject's `tool.uv.required-version` floor now refuses, and the
+# checked ty version is pinned in the entry either way. The uv that
+# runs is the contributor's/CI's -- the same one required-version and
+# the CI setup-uv pin already govern.
+-   repo: local
     hooks:
     -   id: ty
-        # Update the wrapper's uv dependency while retaining the checked ty version.
+        name: ty
         entry: uv check --quiet --preview-features=check-command --ty-version=0.0.64
+        language: system
+        pass_filenames: false
+        types: [python]

@@ -27,6 +27,15 @@ if os.environ.get("COTF_REQUIRE_SEATBELT") and not shutil.which("sandbox-exec"):
     raise RuntimeError("COTF_REQUIRE_SEATBELT is set but sandbox-exec is not on PATH")
 
 
+@pytest.fixture(autouse=True)
+def _non_root_daemon(monkeypatch):
+    """The jail refuses to spawn as root (F1); the suite may run as root
+    in a container, where every wrap would refuse for that reason alone.
+    The refusal itself is tested in test_round1_sandbox.py."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+
 def _seatbelt_or_skip() -> None:
     """Guard for a case that spawns the real seatbelt, rather than asserting argv."""
     if not shutil.which("sandbox-exec"):
@@ -198,15 +207,17 @@ def test_wrap_unchanged_when_not_jail(monkeypatch):
 def test_wrap_jail_builds_sandbox_exec(monkeypatch, tmp_path):
     monkeypatch.setenv("COTF_SANDBOX", "jail")
     monkeypatch.delenv("COTF_SANDBOX_FS", raising=False)
-    monkeypatch.delenv("COTF_SANDBOX_BROKER_ONLY_LOOPBACK", raising=False)
+    monkeypatch.setenv("COTF_SANDBOX_BROKER_ONLY_LOOPBACK", "false")
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/sandbox-exec")
     monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
     out = sandbox.wrap(["claude", "-p"], tmp_path)
     assert out[0] == "sandbox-exec"
-    assert "-f" in out and str(sandbox._JAIL_PROFILE) in out
+    assert ("-f" in out or "-p" in out) and any(
+        str(sandbox._JAIL_PROFILE) in part for part in out
+    )
     assert f"_BASE={sandbox._BASE_PROFILE}" in out
     assert any(a.startswith("_PROJECT_DIR=") for a in out)
-    # Default loopback stays wide open (all ports) so dev servers work.
+    # Broker-only loopback explicitly disabled: loopback stays wide open.
     assert "_LOOPBACK=localhost:*" in out
     # Default base does not reference _EXTRA_*, so none are passed.
     assert not any(a.startswith("_EXTRA_") for a in out)
@@ -620,6 +631,7 @@ def test_linux_hides_the_codex_login_the_broker_holds(tmp_path, monkeypatch):
     codex.mkdir(parents=True)
     auth = codex / "auth.json"
     auth.write_text("{}\n")
+    monkeypatch.setenv(codex_auth.SETTING, "1")
     monkeypatch.setenv(codex_auth.BASE_URL_ENV, "http://127.0.0.1:1/_session/t/chatgpt")
 
     grants = sandbox._linux_grants(tmp_path / "ws")
@@ -635,6 +647,7 @@ def test_linux_masks_no_codex_login_that_is_not_there(tmp_path, monkeypatch):
 
     missing = tmp_path / "no-codex"
     monkeypatch.setattr(sandbox, "_codex_operator_home", lambda: missing)
+    monkeypatch.setenv(codex_auth.SETTING, "1")
     monkeypatch.setenv(codex_auth.BASE_URL_ENV, "http://127.0.0.1:1/_session/t/chatgpt")
     grants = sandbox._linux_grants(tmp_path / "ws")
     assert missing / "auth.json" not in grants["masked"]
@@ -654,8 +667,8 @@ def _clear_loopback_env(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
-def test_loopback_open_by_default(monkeypatch):
-    monkeypatch.delenv("COTF_SANDBOX_BROKER_ONLY_LOOPBACK", raising=False)
+def test_loopback_open_when_broker_only_is_disabled(monkeypatch):
+    monkeypatch.setenv("COTF_SANDBOX_BROKER_ONLY_LOOPBACK", "false")
     assert sandbox._loopback_specs() == ("localhost:*",) * sandbox._LOOPBACK_SLOTS
 
 
@@ -812,6 +825,7 @@ def test_wrap_jail_passes_every_loopback_slot(monkeypatch, tmp_path):
 
 def test_loopback_ports_reads_any_base_url(monkeypatch):
     _clear_loopback_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BACKEND", "codex")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9911/openai")
     assert sandbox._loopback_ports() == ["9911"]
 
@@ -1281,7 +1295,9 @@ async def test_credential_denies_fire_under_a_symlinked_home(monkeypatch, tmp_pa
     linked.symlink_to(real_home)
     monkeypatch.setenv("COTF_SANDBOX", "jail")
     monkeypatch.setenv("HOME", str(linked))
-    argv = sandbox.wrap(["/bin/cat", str(linked / ".aws" / "credentials")], tmp_path)
+    project = real_home / "workspace"
+    project.mkdir()
+    argv = sandbox.wrap(["/bin/cat", str(linked / ".aws" / "credentials")], project)
     proc = await asyncio.create_subprocess_exec(
         *argv,
         env={"HOME": str(linked), "PATH": "/usr/bin:/bin"},
@@ -1306,16 +1322,18 @@ async def test_daemon_env_file_is_denied_to_the_agent(monkeypatch, tmp_path):
     home = Path(os.path.realpath(tmp_path)) / "home"
     data = home / ".claude-on-the-fly"
     (data / "logs").mkdir(parents=True)
-    (data / "memory").mkdir()
+    (data / "memory" / "knowledge").mkdir(parents=True)
     (data / "shims").mkdir()
     (data / ".env").write_text("SLACK_TOKEN=xoxb-CANARY\nTELEGRAM_BOT_TOKEN=CANARY\n")
     (data / "logs" / "slack.log").write_text("CANARY-CONVERSATION\n")
-    (data / "memory" / "note.md").write_text("ordinary agent memory\n")
+    (data / "memory" / "knowledge" / "note.md").write_text("ordinary agent memory\n")
     monkeypatch.setenv("COTF_SANDBOX", "jail")
     monkeypatch.setenv("HOME", str(home))
+    project = home / "workspace"
+    project.mkdir()
 
     async def read(path: Path) -> tuple[int, bytes]:
-        argv = sandbox.wrap(["/bin/cat", str(path)], tmp_path)
+        argv = sandbox.wrap(["/bin/cat", str(path)], project)
         proc = await asyncio.create_subprocess_exec(
             *argv,
             env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
@@ -1333,7 +1351,7 @@ async def test_daemon_env_file_is_denied_to_the_agent(monkeypatch, tmp_path):
     assert b"CANARY-CONVERSATION" not in out, "prior conversations are readable"
 
     # Memory must stay reachable: the agent is meant to read it.
-    rc, out = await read(data / "memory" / "note.md")
+    rc, out = await read(data / "memory" / "knowledge" / "note.md")
     assert rc == 0 and b"ordinary agent memory" in out
 
 
@@ -1612,9 +1630,13 @@ def test_memory_is_writable_under_the_jail(monkeypatch, tmp_path, fs_base):
     memory = agent.MEMORY_DIR / "users" / "someone"
     memory.mkdir(parents=True, exist_ok=True)
     target = memory / "profile.md"
-    done = _run_jailed(
-        ["/bin/sh", "-c", f"echo remembered > {target} && cat {target}"], tmp_path
-    )
+    token = sandbox.session_sender("someone")
+    try:
+        done = _run_jailed(
+            ["/bin/sh", "-c", f"echo remembered > {target} && cat {target}"], tmp_path
+        )
+    finally:
+        sandbox.reset_session_sender(token)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "remembered"
 
@@ -1674,6 +1696,9 @@ _CODEX_MUST_WRITE = (
     "/shell_snapshots",
     "/plugins/cache",
     "/models_cache.json",
+    # Written by `ollama launch codex` on every launch, at this fixed path
+    # whatever CODEX_HOME says, then handed to codex as model_catalog_json.
+    "/model.json",
     "/auth.json",
 )
 
@@ -1741,7 +1766,15 @@ def test_jail_sb_adds_no_read_allow_after_importing_the_base():
         if not line.strip().startswith(";;") and line.strip()
     ]
     allows = [line for line in lines if line.startswith("(allow file-read")]
-    assert not allows, f"jail.sb re-allows reads after the base: {allows}"
+    # Exactly one: the project re-grant after the workspaces deny, with
+    # the dotenv deny re-applied after it in the same file.
+    assert allows == [
+        '(allow file-read* file-write* (subpath (param "_PROJECT_DIR")))'
+    ], f"jail.sb re-allows reads after the base: {allows}"
+    text = sandbox._JAIL_PROFILE.read_text()
+    assert text.index("(allow file-read* file-write*") < text.rindex(
+        "(deny file-read* (regex"
+    )
 
 
 def test_the_cotf_env_is_a_verified_denial():
@@ -1781,7 +1814,9 @@ def test_deny_probe_specs_prove_the_brokered_codex_login_is_hidden(
     for data in (Path.home() / ".claude-on-the-fly", tmp_path / "other-data"):
         monkeypatch.setattr("claude_on_the_fly.agent.DATA_DIR", data)
         monkeypatch.delenv(codex_auth.BASE_URL_ENV, raising=False)
+        monkeypatch.delenv(codex_auth.SETTING, raising=False)
         assert str(codex / "auth.json") not in sandbox._deny_probe_specs()
+        monkeypatch.setenv(codex_auth.SETTING, "1")
         monkeypatch.setenv(codex_auth.BASE_URL_ENV, "http://127.0.0.1:1/_s/t/chatgpt")
         assert sandbox._deny_probe_specs()[-1] == str(codex / "auth.json")
 
@@ -1797,6 +1832,7 @@ def test_jail_argv_passes_an_unused_codex_login_path_by_default(tmp_path, monkey
     monkeypatch.delenv(codex_auth.BASE_URL_ENV, raising=False)
     argv = sandbox.wrap(["true"], tmp_path)
     assert "_CODEX_AUTH=/.cotf-unused-codex-auth" in argv
+    monkeypatch.setenv(codex_auth.SETTING, "1")
     monkeypatch.setenv(codex_auth.BASE_URL_ENV, "http://127.0.0.1:1/_s/t/chatgpt")
     argv = sandbox.wrap(["true"], tmp_path)
     assert f"_CODEX_AUTH={sandbox._codex_operator_home() / 'auth.json'}" in argv
@@ -2030,9 +2066,12 @@ def test_linux_grants_hide_the_data_dir_and_keep_memory(tmp_path):
     assert home in grants["opaque"]
     resolved = [Path(os.path.realpath(p)) for p in grants["opaque"]]
     assert Path(os.path.realpath(agent.DATA_DIR)) in resolved
-    # memory/ is re-granted deeper than the opaque data dir, so the sibling .env
-    # and logs/ stay hidden while the agent's memory stays writable.
-    assert Path(os.path.realpath(agent.MEMORY_DIR)) in grants["read_write"]
+    # knowledge/ is re-granted deeper than the opaque data dir, so the
+    # sibling .env and logs/ stay hidden; the whole memory tree is not
+    # granted, because it holds every sender's profile.
+    memory = Path(os.path.realpath(agent.MEMORY_DIR))
+    assert memory / "knowledge" in grants["read_write"]
+    assert memory not in grants["read_write"]
 
 
 def test_a_symlinked_memory_dir_is_recreated_in_the_jail(linux, monkeypatch, tmp_path):
@@ -2097,7 +2136,13 @@ class TestClaudeConfigLinks:
 def test_linux_grants_protect_what_codex_executes_or_is_told(tmp_path):
     grants = sandbox._linux_grants(tmp_path / "ws")
     codex = Path(os.path.realpath(Path.home())) / ".codex"
-    assert codex in grants["read_write"], "writable so codex can create its own state"
+    # Narrowed to the measured write set, like macOS: the whole tree is
+    # read-only, so a state file codex invents tomorrow is not writable
+    # by default.
+    assert codex not in grants["read_write"]
+    assert codex in grants["read_only"]
+    for name in sandbox._CODEX_RUNTIME_WRITE_DIRS:
+        assert codex / name in grants["read_write"], name
     for name in (
         "config.toml",
         "hooks.json",
@@ -2107,6 +2152,15 @@ def test_linux_grants_protect_what_codex_executes_or_is_told(tmp_path):
         "agents",
     ):
         assert codex / name in grants["write_denied"]
+
+
+def test_linux_grants_let_ollama_write_its_codex_model_catalog(tmp_path):
+    """`ollama launch codex` writes `~/.codex/model.json` before it starts codex,
+    ignoring CODEX_HOME. Measured on a jailed turn: without the grant the launch
+    died with `open ~/.codex/model.json: read-only file system`."""
+    grants = sandbox._linux_grants(tmp_path / "ws")
+    codex = Path(os.path.realpath(Path.home())) / ".codex"
+    assert codex / "model.json" in grants["read_write"]
 
 
 def test_linux_grants_name_which_write_denies_are_directories(tmp_path):
@@ -2761,7 +2815,12 @@ class TestTheSessionBoundaryIsOptIn:
     answers "no rollout found for thread id", which fails the turn outright.
     """
 
-    def test_it_is_off_without_the_setting(self):
+    def test_it_is_on_without_the_setting(self, monkeypatch):
+        # Default flipped (P1-2): unset means scoped; explicit false opts out.
+        monkeypatch.setenv("COTF_SANDBOX", "jail")
+        monkeypatch.delenv("COTF_SANDBOX_SCOPE_SESSIONS", raising=False)
+        assert sandbox.scoped_sessions() is True
+        monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", "0")
         assert sandbox.scoped_sessions() is False
 
     @pytest.mark.parametrize("value", ["1", "true", "yes", "on"])
@@ -2769,7 +2828,8 @@ class TestTheSessionBoundaryIsOptIn:
         monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", value)
         assert sandbox.scoped_sessions() is True
 
-    def test_off_grants_the_claude_store_the_deny_covers(self, tmp_path):
+    def test_off_grants_the_claude_store_the_deny_covers(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", "0")
         """Both profiles deny the store and grant the thread's path inside it, in
         that order, and SBPL is last-match-wins. Granting the store back is what
         nullifies the deny without touching a profile line."""
@@ -2778,7 +2838,10 @@ class TestTheSessionBoundaryIsOptIn:
         _, projects, thread = sandbox._claude_session_paths(workspace)
         assert thread == projects
 
-    def test_off_puts_codex_rollouts_back_in_the_shared_home(self, tmp_path):
+    def test_off_puts_codex_rollouts_back_in_the_shared_home(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", "0")
         from claude_on_the_fly import codex_state, envfile
 
         workspace = tmp_path / "ws"
@@ -2807,6 +2870,7 @@ class TestTheSessionBoundaryIsOptIn:
     def test_off_drops_both_linux_masks(self, tmp_path, monkeypatch):
         """A tmpfs and a read-write bind over one path would leave argv order
         deciding the policy, so the mask goes rather than being fought."""
+        monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", "0")
         monkeypatch.setattr(sandbox, "_platform", lambda: "linux")
         workspace = tmp_path / "ws"
         workspace.mkdir()
@@ -3060,7 +3124,10 @@ def test_the_linux_wrap_creates_the_session_mounts_it_binds(tmp_path, monkeypatc
     workspace = tmp_path / "ws"
     workspace.mkdir()
     directories, files = sandbox._session_mount_sources(workspace)
-    assert not any(path.exists() for path in (*directories, *files))
+    # Memory grants live under the (existing) fake data dir; the session
+    # sources under the fresh config/codex homes must not pre-exist.
+    fresh = [path for path in directories if str(path).startswith(str(tmp_path))]
+    assert not any(path.exists() for path in (*fresh, *files))
     for source in directories:
         source.mkdir(parents=True, exist_ok=True)
     for source in files:
@@ -4102,7 +4169,7 @@ def test_the_codex_write_grant_is_the_sessions_tree_when_unscoped(
     boundary needs, and is exactly what the profile granted before the boundary
     existed. The read side still re-grants the whole tree, so resuming works."""
     monkeypatch.setenv("COTF_SANDBOX", "jail")
-    monkeypatch.delenv("COTF_SANDBOX_SCOPE_SESSIONS", raising=False)
+    monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", "0")
     params = _jail_params(monkeypatch, tmp_path / "ws")
     assert params["codex_home"].name == "sessions"
     assert params["codex_home"] == params["codex_sessions"]
@@ -4222,11 +4289,20 @@ def test_dotenv_sweep_finds_variants_and_prunes_heavy_directories(tmp_path):
         (tmp_path / "sub" / name).write_text("x")
     (tmp_path / "sub" / "ordinary.txt").write_text("x")
     (tmp_path / ".git").mkdir()
-    (tmp_path / ".git" / ".env").write_text("never descended into")
+    (tmp_path / ".git" / ".env").write_text("immediate file, still named")
+    (tmp_path / ".git" / "objects").mkdir()
+    (tmp_path / ".git" / "objects" / ".env").write_text("never descended into")
 
-    found = {path.name for path in sandbox._dotenvs_under([tmp_path])}
-    assert found == {".env", ".env.local", ".env.sync-conflict-x"}
-    assert all(".git" not in path.parts for path in sandbox._dotenvs_under([tmp_path]))
+    found = sandbox._dotenvs_under([tmp_path])
+    assert {path.name for path in found} == {
+        ".env",
+        ".env.local",
+        ".env.sync-conflict-x",
+    }
+    # The pruned directory's immediate dotenv is masked; nothing deeper
+    # inside it is descended into.
+    assert Path(os.path.realpath(tmp_path / ".git" / ".env")) in found
+    assert all("objects" not in path.parts for path in found)
 
 
 def test_dotenv_sweep_refuses_a_grant_it_cannot_cover(tmp_path, caplog):
@@ -4376,13 +4452,12 @@ def test_the_pane_socket_allow_comes_after_the_outbound_deny():
     assert deny > 0 and allow > deny
 
 
-def test_the_pane_socket_param_names_the_server_tmux_actually_uses(monkeypatch):
-    """A literal allow is only as good as the path in it. The jail resolves symlinks
-    on every other path it names, so this one does too -- a DATA_DIR reached through
-    a symlink would otherwise be granted under a name the kernel never sees."""
+def test_the_pane_socket_param_never_names_the_shared_tmux_socket(monkeypatch):
+    """The shared tmux socket is a control plane for every session; the jail
+    must never be granted it (P0-4)."""
     from claude_on_the_fly import tmux
 
-    assert sandbox._pane_socket() == Path(os.path.realpath(tmux.socket_path()))
+    assert sandbox._pane_socket() != Path(os.path.realpath(tmux.socket_path()))
 
 
 # --- codex's prompt history is denied the way claude's is ---

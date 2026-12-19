@@ -464,6 +464,10 @@ class DashboardScreen(Screen):
                     id="log-pane",
                     wrap=False,
                     highlight=False,
+                    # Log lines are data, not markup (D14): a line carrying
+                    # `[bold]` or a stray `[/...]` from a remote sender must
+                    # render literally, never parse. Explicit, not defaulted.
+                    markup=False,
                     # Scroll is driven explicitly per refresh (render.apply_scroll)
                     # so a live update doesn't yank a reader who scrolled up.
                     auto_scroll=False,
@@ -1185,10 +1189,19 @@ class DashboardScreen(Screen):
         from claude_on_the_fly import settings
 
         target = settings.operator_settings()
+        # Seed through the daemon's own path (J1): the gated new-install
+        # template (sandbox env, approvals ask, taint/policy enforce),
+        # published atomically at 0600, never following a planted symlink.
+        # Seeding the raw bundled template here used to create the
+        # *ungated* file (mode off) at umask permissions -- the first
+        # config an operator opened silently chose the weak posture.
+        try:
+            settings.seed_operator_settings()
+        except Exception as exc:  # notify, do not crash the TUI
+            self._notify(f"could not seed {target.name}: {exc}", "error")
+            return
         with self.app.suspend():
-            env_editor.open_in_editor(
-                target, seed=settings.BUNDLED_SETTINGS.read_text(encoding="utf-8")
-            )
+            env_editor.open_in_editor(target)
         self._refresh()
         self._notify(f"edited {target.name}", "information")
 

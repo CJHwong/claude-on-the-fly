@@ -7,7 +7,6 @@ on:
 
 permissions:
   actions: write
-  checks: read
   contents: read
   pull-requests: read
 
@@ -37,11 +36,24 @@ jobs:
             *) exit 0 ;;
           esac
           [[ "$current" == "$HEAD_SHA" ]] || exit 0
-          jobs=$(gh api --paginate "$repo/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "cancelled" or .conclusion == "failure") | select(any(.labels[]; startswith("macos-"))) | .id')
+          # "Never acquired by a runner" is judged from structured job
+          # fields, not annotation text: a job GitHub could not assign
+          # has no runner (runner_name null/empty) and never started
+          # (started_at null). Annotation messages are free text whose
+          # wording GitHub can change without notice — and a job that
+          # actually ran and failed on a macOS runner has both fields
+          # set, so it is never retried by this workflow.
+          jobs=$(gh api --paginate "$repo/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100" --jq '
+            .jobs[]
+            | select(.conclusion == "cancelled" or .conclusion == "failure")
+            | select(any(.labels[]; startswith("macos-")))
+            | select(.runner_name == null or .runner_name == "")
+            | select(.started_at == null)
+            | .id')
           for job in $jobs; do
-            messages=$(gh api "$repo/check-runs/$job/annotations" --jq '.[].message')
-            if [[ "$messages" == *"job was not acquired by Runner of type hosted"* ]]; then
-              gh api --method POST "$repo/actions/jobs/$job/rerun"
-              break
-            fi
+            # Job ids come from the API; still shape-check before the
+            # value reaches a POST path.
+            [[ "$job" =~ ^[0-9]+$ ]] || continue
+            gh api --method POST "$repo/actions/jobs/$job/rerun"
+            break
           done

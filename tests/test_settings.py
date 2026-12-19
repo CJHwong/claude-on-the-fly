@@ -22,9 +22,12 @@ def test_bundled_template_carries_the_sections_that_ship_defaults():
 
 
 def test_the_other_sections_are_present_but_all_commented():
-    """`sandbox:` and `agent:` are documentation, not defaults: the values live in the
-    code that reads them, so an absent key means "whatever this build does" rather
-    than "whatever the template happened to say"."""
+    """Sections outside DEFAULTED_SECTIONS are documentation, not defaults:
+    their values live in the code that reads them, so an absent key means
+    "whatever this build does" rather than "whatever the template happened
+    to say". `sandbox:` (broker_only_loopback) and `limits:` (the turn
+    cap) ship real values so the safe posture reaches existing installs
+    through the bundled merge."""
     document = settings.read_document(settings.BUNDLED_SETTINGS)
     for name in settings.SECTIONS:
         assert name in document, name
@@ -86,14 +89,20 @@ def test_read_document_names_what_is_wrong(tmp_path, document, fragment):
         settings.read_document(path)
 
 
-def test_a_section_that_is_not_a_mapping_is_named(operator_settings, caplog):
+def test_a_section_that_is_not_a_mapping_is_named(
+    operator_settings, caplog, monkeypatch
+):
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")  # degrade path
     operator_settings.write_text("egress: 3\n")
     with caplog.at_level("ERROR", logger="claude_on_the_fly.settings"):
         assert settings.operator("egress") == {}
     assert "`egress:` must be a mapping" in caplog.text
 
 
-def test_an_unusable_file_says_nothing_you_added_is_active(operator_settings, caplog):
+def test_an_unusable_file_says_nothing_you_added_is_active(
+    operator_settings, caplog, monkeypatch
+):
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")  # degrade path
     """Distinct from a bad section on purpose: the reader needs to know whether the
     rest of their file still loaded."""
     operator_settings.write_text("egress: [unclosed\n")
@@ -113,7 +122,10 @@ def test_a_yaml_error_names_the_location_and_problem(tmp_path):
     assert "alias" in message
 
 
-def test_a_bad_section_says_the_others_still_load(operator_settings, caplog):
+def test_a_bad_section_says_the_others_still_load(
+    operator_settings, caplog, monkeypatch
+):
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")  # degrade path
     operator_settings.write_text("egress: 3\ncommands:\n  tools: []\n")
     with caplog.at_level("ERROR", logger="claude_on_the_fly.settings"):
         settings.operator("egress")
@@ -122,10 +134,16 @@ def test_a_bad_section_says_the_others_still_load(operator_settings, caplog):
     assert settings.operator("commands") == {"tools": []}
 
 
-def test_an_unreadable_file_falls_back_rather_than_raising(operator_settings, caplog):
-    """An OSError here (a directory where a file should be, a permission problem)
-    must not take the daemon down with it."""
+def test_an_unreadable_file_falls_back_rather_than_raising(
+    operator_settings, caplog, monkeypatch
+):
+    """A directory where the file should be used to read as absent config,
+    silently dropping every security section. Strict config (the default)
+    refuses; `warn` keeps the old fallback."""
     operator_settings.mkdir()
+    with pytest.raises(settings.SettingsError, match="not a regular file"):
+        settings.operator("egress")
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")
     with caplog.at_level("ERROR", logger="claude_on_the_fly.settings"):
         assert settings.operator("egress") == {}
 
@@ -141,7 +159,9 @@ def test_no_operator_file_is_silent(operator_settings, caplog):
 
 def test_seeding_writes_the_commented_template(operator_settings):
     assert settings.seed_operator_settings() == operator_settings
-    assert operator_settings.read_text() == settings.BUNDLED_SETTINGS.read_text()
+    seeded = operator_settings.read_text()
+    # New installs seed gated defaults, not the raw template.
+    assert 'mode: "ask"' in seeded and 'mode: "env"' in seeded
 
 
 def test_seeding_creates_the_directory(tmp_path, monkeypatch):
@@ -159,8 +179,9 @@ def test_seeding_never_overwrites_the_operators_own_file(operator_settings):
 
 
 def test_a_failed_seed_is_a_warning_not_a_crash(tmp_path, monkeypatch, caplog):
-    """Every loader falls back to the bundled defaults, so a daemon that cannot
-    seed still runs the vetted policy."""
+    """The gated new-install posture lives in the seeded file, so a failed
+    seed under strict config (the default) refuses startup rather than
+    running weaker bundled defaults; `warn` keeps degrade-and-log."""
     data = tmp_path / "data"
     data.mkdir()
     monkeypatch.setattr("claude_on_the_fly.agent.DATA_DIR", data)
@@ -168,7 +189,10 @@ def test_a_failed_seed_is_a_warning_not_a_crash(tmp_path, monkeypatch, caplog):
     def refuse(*args, **kwargs):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr(settings.shutil, "copyfile", refuse)
+    monkeypatch.setattr(settings, "BUNDLED_SETTINGS", tmp_path / "missing.yaml")
+    with pytest.raises(settings.SettingsError, match="could not seed"):
+        settings.seed_operator_settings()
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")
     with caplog.at_level("WARNING", logger="claude_on_the_fly.settings"):
         assert settings.seed_operator_settings() is None
     assert "could not seed" in caplog.text
@@ -184,24 +208,36 @@ def test_startup_check_seeds_and_names_the_path(operator_settings, caplog):
     assert str(operator_settings) in caplog.text
 
 
-def test_startup_check_names_a_misspelled_section(operator_settings, caplog):
+def test_startup_check_names_a_misspelled_section(
+    operator_settings, caplog, monkeypatch
+):
     """YAML accepts `egres:` happily, and it would otherwise do nothing at all
-    with no diagnostic anywhere."""
+    while looking like an allowlist. Strict config (the default) refuses to
+    start and names it; `warn` only logs."""
     operator_settings.write_text("egres:\n  allow: [pypi.org]\n")
+    with pytest.raises(settings.SettingsError, match=r"\['egres'\]"):
+        settings.check_operator_settings()
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")
     with caplog.at_level("ERROR", logger="claude_on_the_fly.settings"):
         settings.check_operator_settings()
     assert "unrecognised top-level key(s) ['egres']" in caplog.text
     assert "which do nothing" in caplog.text
 
 
-def test_startup_check_reports_a_bad_section_type(operator_settings, caplog):
+def test_startup_check_reports_a_bad_section_type(
+    operator_settings, caplog, monkeypatch
+):
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")  # degrade path
     operator_settings.write_text("commands: 3\n")
     with caplog.at_level("ERROR", logger="claude_on_the_fly.settings"):
         settings.check_operator_settings()
     assert "`commands:` must be a mapping" in caplog.text
 
 
-def test_startup_check_reports_an_unparseable_file(operator_settings, caplog):
+def test_startup_check_reports_an_unparseable_file(
+    operator_settings, caplog, monkeypatch
+):
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")  # degrade path
     operator_settings.write_text("egress: [unclosed\n")
     with caplog.at_level("ERROR", logger="claude_on_the_fly.settings"):
         settings.check_operator_settings()
@@ -215,15 +251,16 @@ def test_startup_check_is_quiet_when_the_file_is_fine(operator_settings, caplog)
 
 
 def test_startup_check_returns_when_seeding_failed(tmp_path, monkeypatch, caplog):
-    """No file to validate is not an error: the bundled defaults are in effect."""
+    """A failed seed is a startup refusal under strict config (the
+    default); under `warn` there is no file to validate and the check
+    returns on bundled defaults."""
     data = tmp_path / "data"
     data.mkdir()
     monkeypatch.setattr("claude_on_the_fly.agent.DATA_DIR", data)
-    monkeypatch.setattr(
-        settings.shutil,
-        "copyfile",
-        lambda *a, **k: (_ for _ in ()).throw(OSError("no")),
-    )
+    monkeypatch.setattr(settings, "BUNDLED_SETTINGS", tmp_path / "missing.yaml")
+    with pytest.raises(settings.SettingsError, match="could not seed"):
+        settings.check_operator_settings()
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")
     with caplog.at_level("ERROR", logger="claude_on_the_fly.settings"):
         settings.check_operator_settings()
     assert caplog.text == ""
@@ -263,7 +300,10 @@ def test_a_caller_cannot_mutate_the_cached_document(operator_settings):
     assert settings.operator("egress") == {"allow": ["a.example"]}
 
 
-def test_a_broken_file_is_re_read_so_the_fix_lands(operator_settings, caplog):
+def test_a_broken_file_is_re_read_so_the_fix_lands(
+    operator_settings, caplog, monkeypatch
+):
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")  # degrade path
     """Caching the failure would mean the operator's correction did nothing until
     they restarted, which is the opposite of what they just learned from the log."""
     operator_settings.write_text("egress: [unclosed\n")
@@ -365,8 +405,9 @@ def test_absent_and_empty_stay_distinct(operator_settings):
     ],
 )
 def test_an_unflattenable_field_is_named_and_dropped(
-    operator_settings, caplog, document, fragment
+    operator_settings, caplog, document, fragment, monkeypatch
 ):
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")
     """Failing the daemon over one malformed knob would take a deployment down for a
     typo in a field it may not even use."""
     operator_settings.write_text(document)
@@ -457,6 +498,7 @@ def test_a_missing_bundled_template_is_loud_but_not_fatal(
     FileNotFoundError from whichever caller happened to ask first -- observed as a hard
     crash three frames inside a TUI log refresh. Empty leaves a degraded but coherent
     posture and says so on every read."""
+    monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")
     monkeypatch.setattr(settings, "BUNDLED_SETTINGS", tmp_path / "gone.yaml")
     monkeypatch.setattr(settings, "_DOCUMENTS", {})
     with caplog.at_level("ERROR", logger="claude_on_the_fly.settings"):

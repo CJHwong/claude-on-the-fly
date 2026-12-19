@@ -44,7 +44,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import shutil
+import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,7 +64,8 @@ from claude_on_the_fly import (
 from claude_on_the_fly.agent import ClaudeUnavailableError, current_backend_key
 from claude_on_the_fly.jobs.brokers import JobBrokers
 from claude_on_the_fly.jobs.core import Job, Result
-from claude_on_the_fly.jobs.keys import safe_segment
+from claude_on_the_fly.jobs.keys import is_safe_path_segment, safe_segment
+from claude_on_the_fly.logs import ensure_private_dir
 from claude_on_the_fly.transcript import remove_workspace_sessions
 
 logger = logging.getLogger(__name__)
@@ -80,6 +83,26 @@ logger = logging.getLogger(__name__)
 # live keyed workspace deleting the files inside it as if they were dead runs.
 RUNS_DIRNAME = "__runs"
 
+# Outbox archive retention (D04). `agent.archive_outbox` moves delivered
+# files into `<workspace>/outbox/.sent/<stamp>/` and nothing ever removed
+# them: every attachment a turn ever sent stayed on disk forever. The sweep
+# below is the bound — age first, then a total-size cap oldest-first.
+OUTBOX_ARCHIVE_KEEP_DAYS = 30
+OUTBOX_ARCHIVE_MAX_BYTES = 1024 * 1024 * 1024
+# Keyed-workspace count cap per platform (D12). A keyed workspace is never
+# age-swept (it is the continuity), but distinct keys are unbounded: a
+# producer minting a fresh session_key per poll leaves a workspace per
+# poll. Past the cap the least-recently-touched keyed workspaces go; a key
+# in active use keeps refreshing its mtime and is never the victim.
+KEYED_WORKSPACE_MAX_PER_PLATFORM = 500
+# Aggregate directories under a platform: Slack conversation workspaces
+# live at slack/dm/<user>, slack/channel/<id>, slack/mpim/<id>, so the
+# direct child is a container for many conversations, never one keyed
+# workspace. Pruning it as a keyed workspace would delete every
+# conversation under it at once. The outbox sweep, conversely, must
+# look one level deeper through exactly these names.
+AGGREGATE_DIRNAMES = frozenset({"dm", "channel", "mpim"})
+
 
 def _discard_workspace(workspace: Path) -> None:
     """Remove a finished job's workspace and the session directory the backend
@@ -87,42 +110,387 @@ def _discard_workspace(workspace: Path) -> None:
 
     Session dirs go first, while the workspace path still resolves — see
     `transcript.remove_workspace_sessions`, which is what stops
-    `~/.claude/projects/` from gaining a dead directory per job.
+    `~/.claude/projects/` from gaining a dead directory per job. A
+    symlinked workspace is refused: rmtree would refuse it anyway, and
+    the session removal must not be aimed through a link either.
     """
+    if workspace.is_symlink():
+        logger.warning("jobs: refusing to discard symlinked workspace %s", workspace)
+        return
     remove_workspace_sessions(workspace)
     shutil.rmtree(workspace, ignore_errors=True)
 
 
+def _open_dir(path: Path) -> int | None:
+    """Directory fd for `path`, refusing a symlink at the final component.
+
+    Retention walks agent-writable trees: a planted symlink at any
+    level must not redirect a sweep (which deletes) outside the tree.
+    Every level is opened this way, relative to its parent fd, so a
+    swap between listing and opening is caught by O_NOFOLLOW rather
+    than followed.
+    """
+    try:
+        return os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError:
+        return None
+
+
+def _open_child_dir(parent_fd: int, name: str) -> int | None:
+    try:
+        return os.open(
+            name,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_fd,
+        )
+    except OSError:
+        return None
+
+
+def _child_dirs(fd: int, base: Path) -> list[tuple[str, float]]:
+    """(name, mtime) of real subdirectories of the directory at `fd`.
+
+    Symlinks are excluded by lstat shape, never followed. Sorted by
+    name for deterministic sweeps.
+    """
+    out: list[tuple[str, float]] = []
+    try:
+        entries = list(os.scandir(fd))
+    except OSError:
+        return out
+    for entry in entries:
+        try:
+            info = (base / entry.name).stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            out.append((entry.name, info.st_mtime))
+    return sorted(out)
+
+
+def _sent_dirs(root: Path) -> list[Path]:
+    """Every workspace `outbox/.sent` under `workspaces/`, both depths.
+
+    Ordinary workspaces sit at `<platform>/<workspace>/outbox/.sent`;
+    Slack conversations sit one deeper, at
+    `<platform>/<dm|channel|mpim>/<workspace>/outbox/.sent`, and the
+    old single-depth glob never reached those archives at all. The
+    deeper level is searched only through the aggregate names, so a
+    subdirectory an agent made inside its own workspace is not
+    mistaken for a conversation. Each level is opened dir_fd +
+    O_NOFOLLOW; the returned paths are for reporting, the deletion
+    path re-opens them the same way.
+    """
+    found: list[Path] = []
+    root_fd = _open_dir(root)
+    if root_fd is None:
+        return found
+    try:
+        for platform, _mtime in _child_dirs(root_fd, root):
+            platform_fd = _open_child_dir(root_fd, platform)
+            if platform_fd is None:
+                continue
+            try:
+                for child, _child_mtime in _child_dirs(platform_fd, root / platform):
+                    candidates = [root / platform / child]
+                    if child in AGGREGATE_DIRNAMES:
+                        child_fd = _open_child_dir(platform_fd, child)
+                        if child_fd is None:
+                            continue
+                        try:
+                            candidates = [
+                                root / platform / child / name
+                                for name, _name_mtime in _child_dirs(
+                                    child_fd, root / platform / child
+                                )
+                            ]
+                        finally:
+                            os.close(child_fd)
+                    for workspace in candidates:
+                        sent = workspace / "outbox" / ".sent"
+                        sent_fd = _open_dir(sent)
+                        if sent_fd is not None:
+                            os.close(sent_fd)
+                            found.append(sent)
+            finally:
+                os.close(platform_fd)
+    finally:
+        os.close(root_fd)
+    return sorted(found)
+
+
+def _collect_sent_files(
+    sent: Path,
+) -> tuple[list[tuple[float, int, tuple[str, ...]]], list[tuple[str, ...]]]:
+    """(files, dirs) under `.sent`, as relative part tuples.
+
+    Recursive dir_fd walk, O_NOFOLLOW at every level: a symlinked
+    stamp directory or file is neither followed nor collected, so it
+    is never deleted through. Files carry (mtime, size, parts); dirs
+    are every real subdirectory, for empty-dir reclaim.
+    """
+    files: list[tuple[float, int, tuple[str, ...]]] = []
+    dirs: list[tuple[str, ...]] = []
+
+    def walk(fd: int, base: Path, parts: tuple[str, ...]) -> None:
+        try:
+            entries = list(os.scandir(fd))
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                info = (base / entry.name).stat(follow_symlinks=False)
+            except OSError:
+                continue
+            child_parts = (*parts, entry.name)
+            if stat.S_ISREG(info.st_mode):
+                files.append((info.st_mtime, info.st_size, child_parts))
+            elif stat.S_ISDIR(info.st_mode):
+                dirs.append(child_parts)
+                child_fd = _open_child_dir(fd, entry.name)
+                if child_fd is None:
+                    continue
+                try:
+                    walk(child_fd, base / entry.name, child_parts)
+                finally:
+                    os.close(child_fd)
+
+    sent_fd = _open_dir(sent)
+    if sent_fd is None:
+        return files, dirs
+    try:
+        walk(sent_fd, sent, ())
+    finally:
+        os.close(sent_fd)
+    return files, dirs
+
+
+def _unlink_under(sent: Path, parts: tuple[str, ...]) -> bool:
+    """Unlink `parts` under `.sent`, opening each level O_NOFOLLOW."""
+    fd = _open_dir(sent)
+    if fd is None:
+        return False
+    try:
+        for part in parts[:-1]:
+            child_fd = _open_child_dir(fd, part)
+            if child_fd is None:
+                return False
+            os.close(fd)
+            fd = child_fd
+        # Refuse anything that is no longer a regular file (a swap to
+        # a symlink between collect and delete must not be unlinked
+        # through -- unlink itself does not follow, but the size/mtime
+        # accounting that chose this entry no longer describes it).
+        info = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        os.unlink(parts[-1], dir_fd=fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _rmdir_under(sent: Path, parts: tuple[str, ...]) -> None:
+    fd = _open_dir(sent)
+    if fd is None:
+        return
+    try:
+        for part in parts[:-1]:
+            child_fd = _open_child_dir(fd, part)
+            if child_fd is None:
+                return
+            os.close(fd)
+            fd = child_fd
+        with contextlib.suppress(OSError):
+            os.rmdir(parts[-1], dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def sweep_outbox_archives(
+    data_dir: Path,
+    *,
+    keep_days: int = OUTBOX_ARCHIVE_KEEP_DAYS,
+    max_total_bytes: int = OUTBOX_ARCHIVE_MAX_BYTES,
+    now: float | None = None,
+) -> list[Path]:
+    """Bound every workspace's `outbox/.sent/` archive (D04); return removed.
+
+    The archive function itself lives in `agent.py`; this independent sweep
+    is wired into `sweep_run_workspaces`, the existing jobs-startup
+    retention entry, so it runs without touching the delivery path.
+    Symlinks are never followed or deleted through: only regular files
+    under a real `.sent` directory are candidates, reached by a
+    dir_fd/O_NOFOLLOW walk at both workspace depths (see `_sent_dirs`),
+    and emptied stamp directories are removed. Errors are ignored, as
+    in `logs.prune`.
+    """
+    root = data_dir / "workspaces"
+    if root.is_symlink() or not root.is_dir():
+        return []
+    clock = time.time() if now is None else now
+    cutoff = clock - keep_days * 86400.0 if keep_days > 0 else None
+    # (mtime, size, sent_dir, parts) for every archived regular file.
+    entries: list[tuple[float, int, Path, tuple[str, ...]]] = []
+    sent_dirs = _sent_dirs(root)
+    dirs_by_sent: dict[Path, list[tuple[str, ...]]] = {}
+    for sent in sent_dirs:
+        files, dirs = _collect_sent_files(sent)
+        dirs_by_sent[sent] = dirs
+        entries.extend((mtime, size, sent, parts) for mtime, size, parts in files)
+    entries.sort(key=lambda entry: (entry[0], entry[1], str(entry[2]), entry[3]))
+    removed: list[Path] = []
+    survivors: list[tuple[float, int, Path, tuple[str, ...]]] = []
+    total = 0
+    for mtime, size, sent, parts in entries:
+        if cutoff is not None and mtime < cutoff and _unlink_under(sent, parts):
+            removed.append(sent.joinpath(*parts))
+            continue
+        survivors.append((mtime, size, sent, parts))
+        total += size
+    if max_total_bytes > 0:
+        for _mtime, size, sent, parts in survivors:
+            if total <= max_total_bytes:
+                break
+            if not _unlink_under(sent, parts):
+                continue
+            total -= size
+            removed.append(sent.joinpath(*parts))
+    # Reclaim emptied stamp directories (deepest first), never `.sent`
+    # itself or anything above it.
+    for sent in sent_dirs:
+        for parts in sorted(dirs_by_sent.get(sent, []), key=len, reverse=True):
+            _rmdir_under(sent, parts)
+    return removed
+
+
+def prune_keyed_workspaces(
+    data_dir: Path,
+    *,
+    max_per_platform: int = KEYED_WORKSPACE_MAX_PER_PLATFORM,
+) -> list[Path]:
+    """Cap keyed workspaces per platform, least-recently-touched first (D12).
+
+    Keyed workspaces (direct children of `workspaces/<platform>/`, excluding
+    `__runs/` and the Slack aggregate containers `dm`/`channel`/`mpim`,
+    whose children are conversations rather than one keyed workspace)
+    are continuity, so there is no age bound — only this total count.
+    Deletion reuses `_discard_workspace`, so the backend session
+    directory goes with the workspace. The walk is dir_fd/O_NOFOLLOW
+    at every level.
+    """
+    root = data_dir / "workspaces"
+    if max_per_platform <= 0 or root.is_symlink() or not root.is_dir():
+        return []
+    removed: list[Path] = []
+    root_fd = _open_dir(root)
+    if root_fd is None:
+        return []
+    try:
+        platforms = _child_dirs(root_fd, root)
+        for platform, _mtime in platforms:
+            platform_fd = _open_child_dir(root_fd, platform)
+            if platform_fd is None:
+                continue
+            try:
+                keyed = [
+                    (mtime, root / platform / name)
+                    for name, mtime in _child_dirs(platform_fd, root / platform)
+                    if name != RUNS_DIRNAME and name not in AGGREGATE_DIRNAMES
+                ]
+            finally:
+                os.close(platform_fd)
+            keyed.sort()
+            for _mtime, workspace in keyed[: max(0, len(keyed) - max_per_platform)]:
+                _discard_workspace(workspace)
+                removed.append(workspace)
+                logger.warning(
+                    "jobs: pruned keyed workspace %s over the %d-per-platform cap",
+                    workspace,
+                    max_per_platform,
+                )
+    finally:
+        os.close(root_fd)
+    return removed
+
+
 def sweep_run_workspaces(data_dir: Path, *, days: int) -> list[Path]:
     """Delete one-shot workspaces last touched over `days` ago; return what went.
-    `days` of 0 or less disables the sweep. Blocking; call it off the event loop.
+    `days` of 0 or less disables the age sweep. Blocking; call it off the
+    event loop.
 
-    Scoped to `__runs/`, so a keyed job's workspace is never a candidate however
-    long its key stays quiet. That workspace *is* the continuity for the next job
-    with the same key, and age cannot tell "abandoned" from "waiting" — a ticket
-    nobody touched for two months still wants turn 2 to resume turn 1.
+    Scoped to `__runs/`, so a keyed job's workspace is never an age
+    candidate however long its key stays quiet. That workspace *is* the
+    continuity for the next job with the same key, and age cannot tell
+    "abandoned" from "waiting" — a ticket nobody touched for two months
+    still wants turn 2 to resume turn 1.
 
     Modification time, not the directory name: a run id is a uuid and carries no
     date. A run still executing has a fresh mtime, so it cannot be swept out from
     under itself even if this is called on a live worker.
 
+    This is also the existing startup retention entry, so the total-size
+    bounds ride it (D04/D12): outbox `.sent` archives and the keyed
+    workspace count cap are swept here even when `days<=0` — opting out of
+    age retention is not opting into unbounded growth. Their removals are
+    logged, not returned, keeping this function's contract (the one-shot
+    workspaces that went).
+
     Errors are ignored, as in `logs.prune`: retention must never take the worker
-    down.
+    down. The walk is dir_fd/O_NOFOLLOW at every level, so a symlinked
+    platform or `__runs` cannot aim the sweep outside the tree.
     """
     root = data_dir / "workspaces"
-    if days <= 0 or not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
+        return []
+    try:
+        archived = sweep_outbox_archives(data_dir)
+        if archived:
+            logger.info("jobs: swept %d outbox archive file(s)", len(archived))
+    except Exception:
+        logger.exception("jobs: outbox archive sweep failed")
+    try:
+        prune_keyed_workspaces(data_dir)
+    except Exception:
+        logger.exception("jobs: keyed workspace prune failed")
+    if days <= 0:
         return []
     cutoff = time.time() - days * 86400.0
     removed: list[Path] = []
-    for runs_dir in sorted(root.glob(f"*/{RUNS_DIRNAME}")):
-        for workspace in sorted(runs_dir.iterdir()):
-            try:
-                if not workspace.is_dir() or workspace.stat().st_mtime >= cutoff:
-                    continue
-            except OSError:
+    root_fd = _open_dir(root)
+    if root_fd is None:
+        return []
+    try:
+        for platform, _mtime in _child_dirs(root_fd, root):
+            platform_fd = _open_child_dir(root_fd, platform)
+            if platform_fd is None:
                 continue
-            _discard_workspace(workspace)
-            removed.append(workspace)
+            try:
+                runs_fd = _open_child_dir(platform_fd, RUNS_DIRNAME)
+                if runs_fd is None:
+                    continue
+                try:
+                    candidates = [
+                        root / platform / RUNS_DIRNAME / name
+                        for name, mtime in _child_dirs(
+                            runs_fd, root / platform / RUNS_DIRNAME
+                        )
+                        if mtime < cutoff
+                    ]
+                finally:
+                    os.close(runs_fd)
+            finally:
+                os.close(platform_fd)
+            for workspace in sorted(candidates):
+                _discard_workspace(workspace)
+                removed.append(workspace)
+    finally:
+        os.close(root_fd)
     return removed
 
 
@@ -244,13 +612,23 @@ class OrchestratorAgentRunner:
         # A keyed job's run id IS its session key, which is what makes the
         # workspace and the session uuid below stable across runs. An unkeyed one
         # gets a random id it will never see again.
+        # `platform` is joined into the workspace path verbatim. The queue
+        # refuses a traversal value at enqueue and at claim; this is the
+        # last gate before the path is built, for a job that reached the
+        # runner some other way.
+        if not is_safe_path_segment(job.platform):
+            logger.error("jobs: refusing unsafe platform %r", job.platform)
+            return Result(
+                ok=False, text=f"Job failed: unsafe platform {job.platform!r}"
+            )
         keyed = job.session_key is not None
         run_id = safe_segment(job.session_key) if job.session_key else uuid4().hex
         platform_dir = self.data_dir / "workspaces" / job.platform
         workspace = (
             platform_dir / run_id if keyed else platform_dir / RUNS_DIRNAME / run_id
         )
-        workspace.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(platform_dir)
+        ensure_private_dir(workspace)
         # Host the run in its own tmux server, the same as a chat turn, so the
         # TUI can mirror a job nobody is watching in a conversation. The name
         # carries the key rather than the run id, because the key is what an
@@ -259,11 +637,14 @@ class OrchestratorAgentRunner:
         # None when hosting is off, tmux is absent, or the socket path would not
         # fit an address: every one of those means an unhosted turn, not a failed
         # one.
-        pane = (
-            tmux.pane_for(tmux.job_session_name(run_id))
-            if tmux.hosting_available()
-            else None
-        )
+        if tmux.hosting_available():
+            # Socket directory private before tmux binds in it: the
+            # socket is a command channel to every hosted pane.
+            ensure_private_dir(tmux.panes_root())
+            ensure_private_dir(tmux.socket_path().parent)
+            pane = tmux.pane_for(tmux.job_session_name(run_id))
+        else:
+            pane = None
         env_token = None
         job_services = contextlib.AsyncExitStack()
         try:

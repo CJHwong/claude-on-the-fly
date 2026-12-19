@@ -23,6 +23,19 @@ overrides the file, and warns once naming where it went -- a deployment must not
 its jail to a `config.yaml` it never edited, and an env var silently losing that fight
 would leave nothing to look at.
 
+**Precedence, in one place (J4).** Highest first: (1) a legacy environment
+variable as the process received it -- for a supervised daemon that is
+`DATA_DIR/.env` merged *over* the supervisor's shell (see `envfile.merged`),
+for an in-process CLI it is the shell over `.env` (`envfile.load_into_process`
+does not overwrite); (2) `config.yaml` in DATA_DIR; (3) the bundled template
+defaults; (4) the reading code's own default. An *empty* legacy variable for a
+security field (J3) is treated as unset rather than as a value, so a blank
+`COTF_SANDBOX=` exported by a wrapper cannot silently switch a jail off; the
+deliberate-empty spellings that disable a trigger (`SLACK_JOB_COMMAND=`) are
+not security fields and keep their meaning. Doctor (`checks.check_posture`)
+prints this order and names the legacy variables present in the resolved
+mapping, so the source of a posture is visible rather than inferred.
+
 **Merged per section, not per file.** A malformed `egress:` block logs an ERROR
 naming itself and falls back to the bundled defaults, while `commands:` still
 loads. The whole-file fallback would have been simpler, and wrong: a typo in a
@@ -48,8 +61,9 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import os
-import shutil
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,14 +96,66 @@ SECTIONS = (
     "logs",
     "suggestions",
     "upgrade",
+    "security",
+    "limits",
+    "policy",
+    "broker",
 )
+
+# Sections read from the operator file that are not in the bundled template
+# (so not in SECTIONS, which the template must spell out): known to the
+# unknown-key check, and security-validated like the rest.
+_EXTRA_SECTIONS = frozenset({"verified_reply"})
+
+# Sections whose parse failure must never degrade to a weaker posture. A typo in
+# one of these used to fall back to bundled defaults -- for `permissions:` that
+# meant approvals silently off. Under `security.strict_config: enforce` (the
+# default) a broken security section refuses to load instead; `warn` restores
+# the old degrade-and-log behaviour for a migration window.
+SECURITY_SECTIONS = frozenset(
+    {
+        "accounts",
+        "routing",
+        "egress",
+        "commands",
+        "permissions",
+        "sandbox",
+        "slack",
+        "telegram",
+        "security",
+        "policy",
+        # jobs/broker/limits/agent decide what runs unattended, which
+        # credential routes exist, how much concurrency/time a turn gets,
+        # and which backend (incl. the stub) serves -- a typo degrading any
+        # of them to defaults is a posture change, not a cosmetic one.
+        "jobs",
+        "broker",
+        "limits",
+        "agent",
+        "verified_reply",
+        # upgrade/daemons carry shell commands the supervisor runs
+        # (`upgrade.command`, `daemons.restart_command`): a typo degrading
+        # either to bundled defaults, or an unknown key silently doing
+        # nothing, is a posture change of the same class (J10).
+        "upgrade",
+        "daemons",
+    }
+)
+
+
+class SettingsError(ValueError):
+    """Operator configuration is unusable and strict mode refuses to degrade."""
+
 
 # Sections that ship real values in the bundled template, as opposed to a block of
 # commented keys. `permissions:` is explicit because every field in it either widens
-# what the agent may do or decides whether anyone is asked; the rest keep their
-# defaults in the code that reads them, so an absent key means "whatever this build
-# does", not "whatever the template happened to say".
-DEFAULTED_SECTIONS = ("egress", "commands", "permissions")
+# what the agent may do or decides whether anyone is asked; `sandbox:` ships
+# `broker_only_loopback: true` and `limits:` ships the concurrent-turn cap, both
+# because the safe value must reach existing installs through the bundled merge,
+# not only new seeds. The rest keep their defaults in the code that reads them,
+# so an absent key means "whatever this build does", not "whatever the template
+# happened to say".
+DEFAULTED_SECTIONS = ("egress", "commands", "permissions", "sandbox", "limits")
 
 
 @dataclass(frozen=True)
@@ -129,6 +195,9 @@ FIELDS: dict[str, Field] = {
     "agent.codex.model": Field("CODEX_MODEL"),
     "agent.codex.effort": Field("CODEX_EFFORT"),
     "agent.codex.chatgpt_via_broker": Field("COTF_CODEX_CHATGPT_VIA_BROKER"),
+    "agent.stub.mode": Field("STUB_MODE"),
+    "agent.stub.model": Field("STUB_MODEL"),
+    "agent.stub.scenario": Field("COTF_STUB_SCENARIO"),
     "agent.ollama.model": Field("OLLAMA_MODEL"),
     "agent.ollama.effort": Field("OLLAMA_EFFORT"),
     "agent.ollama.context_window": Field("OLLAMA_CONTEXT_WINDOW"),
@@ -180,7 +249,212 @@ FIELDS: dict[str, Field] = {
     "suggestions.enabled": Field("COTF_SUGGESTIONS_ENABLED"),
     "upgrade.command": Field("COTF_UPGRADE_COMMAND"),
     "upgrade.prepare_command": Field("COTF_UPGRADE_PREPARE_COMMAND"),
+    "security.strict_config": Field("COTF_STRICT_CONFIG"),
+    "security.taint": Field("COTF_TAINT"),
+    "security.output_sanitize": Field("COTF_OUTPUT_SANITIZE"),
+    "limits.max_concurrent_turns": Field("COTF_MAX_CONCURRENT_TURNS"),
+    "limits.turn_timeout_seconds": Field("COTF_TURN_TIMEOUT_SECONDS"),
+    "slack.approvers": Field("SLACK_APPROVERS", sep=","),
+    "telegram.approvers": Field("TELEGRAM_APPROVERS", sep=","),
+    "egress.tunnel_ttl_seconds": Field("COTF_EGRESS_TUNNEL_TTL_SECONDS"),
+    "egress.tunnel_max_bytes": Field("COTF_EGRESS_TUNNEL_MAX_BYTES"),
+    "egress.allowed_ports": Field("COTF_EGRESS_ALLOWED_PORTS", sep=","),
+    "egress.session_max_bytes": Field("COTF_EGRESS_SESSION_MAX_BYTES"),
+    "egress.max_concurrent_tunnels": Field("COTF_EGRESS_MAX_CONCURRENT_TUNNELS"),
+    "egress.preapproved_ttl_seconds": Field("COTF_EGRESS_PREAPPROVED_TTL_SECONDS"),
+    "egress.idle_timeout_seconds": Field("COTF_EGRESS_IDLE_TIMEOUT_SECONDS"),
+    "jobs.max_attempts": Field("JOBS_MAX_ATTEMPTS"),
+    "jobs.require_signed": Field("COTF_JOBS_REQUIRE_SIGNED"),
+    "jobs.queue_key_file": Field("JOBS_QUEUE_KEY_FILE"),
+    "jobs.retry_backoff_s": Field("JOBS_RETRY_BACKOFF_S"),
+    "jobs.producer_item_max_chars": Field("CRON_PRODUCER_ITEM_MAX_CHARS"),
+    "sandbox.strict_namespaces": Field("COTF_SANDBOX_STRICT_NAMESPACES"),
+    "broker.scope_enforce": Field("COTF_BROKER_ROUTE_SCOPE"),
+    "broker.privsep": Field("COTF_BROKER_PRIVSEP"),
+    "policy.mode": Field("COTF_POLICY_MODE"),
 }
+
+# Known second-level keys per security section, beyond the ones FIELDS names.
+# An unknown nested key in a security section (`sandbox.modee: jail`,
+# `policy.entires: [...]`) used to be silently ignored, which is the same
+# failure as a misspelled section one level down: the operator believes a
+# boundary is configured and nothing is. `accounts:` is absent on purpose --
+# its keys are operator-chosen account names, so there is no vocabulary to
+# check against; its values are validated by accounts.py.
+_EXTRA_KNOWN_KEYS: dict[str, frozenset[str]] = {
+    "egress": frozenset({"allow", "private_allow", "never_ask"}),
+    "commands": frozenset({"tools"}),
+    "permissions": frozenset({"mode", "claude_mode", "ttl_seconds", "timeout_seconds"}),
+    "sandbox": frozenset({"profiles", "chat", "scheduler"}),
+    "slack": frozenset({"bot_policies", "personas"}),
+    "telegram": frozenset({"personas"}),
+    "policy": frozenset({"default", "defaults", "entries"}),
+    "routing": frozenset({"defaults", "slack", "telegram"}),
+    "agent": frozenset({"profiles", "channel_profiles"}),
+    "verified_reply": frozenset({"path", "sha256"}),
+    "jobs": frozenset({"personas"}),
+}
+
+
+def _known_keys(section: str) -> frozenset[str] | None:
+    """Second-level keys `section` may carry, or None if unchecked."""
+    if section == "accounts":
+        return None
+    derived = {
+        path.split(".")[1]
+        for path in FIELDS
+        if path.split(".")[0] == section and len(path.split(".")) > 1
+    }
+    return frozenset(derived) | _EXTRA_KNOWN_KEYS.get(section, frozenset())
+
+
+# Known keys below the second level, by dotted path (J10). The second-level
+# check alone left `sandbox.chat.modee: jail` and
+# `agent.claude.modee: pty` silently doing nothing -- the same failure one
+# level down. A path mapped to None is operator-keyed (channel ids, job
+# names, profile names): its keys are the operator's vocabulary, but each
+# *value* is still checked against `_KNOWN_VALUE_KEYS` when one is named.
+# Paths absent here are leaves or already validated by their owning module
+# (policy entries, commands tools, bot policies, account bodies).
+_KNOWN_NESTED_KEYS: dict[str, frozenset[str] | None] = {
+    "sandbox.chat": frozenset({"mode", "slack", "telegram"}),
+    "sandbox.chat.slack": None,
+    "sandbox.chat.telegram": None,
+    "sandbox.scheduler": frozenset({"mode", "jobs"}),
+    "sandbox.scheduler.jobs": None,
+    "sandbox.profiles": None,
+    "agent.claude": frozenset({"mode", "model", "effort"}),
+    "agent.codex": frozenset({"mode", "model", "effort", "chatgpt_via_broker"}),
+    "agent.stub": frozenset({"mode", "model", "scenario"}),
+    "agent.ollama": frozenset({"model", "effort", "context_window", "cache_ttl_min"}),
+    "agent.pty": frozenset({"auto_install", "auto_refresh"}),
+    "agent.profiles": None,
+    "agent.channel_profiles": frozenset({"slack", "telegram"}),
+    "agent.channel_profiles.slack": None,
+    "agent.channel_profiles.telegram": None,
+    "routing.defaults": frozenset({"claude", "codex"}),
+    "routing.slack": frozenset({"channels", "users"}),
+    "routing.telegram": frozenset({"channels", "users"}),
+    "routing.slack.channels": None,
+    "routing.slack.users": None,
+    "routing.telegram.channels": None,
+    "routing.telegram.users": None,
+    "jobs.personas": None,
+    "slack.personas": None,
+    "telegram.personas": None,
+}
+
+# For operator-keyed maps: the keys each mapping value may carry.
+_KNOWN_VALUE_KEYS: dict[str, frozenset[str]] = {
+    "sandbox.chat.slack": frozenset({"mode", "profile"}),
+    "sandbox.chat.telegram": frozenset({"mode", "profile"}),
+    "sandbox.scheduler.jobs": frozenset({"mode", "profile"}),
+    "sandbox.profiles": frozenset(
+        {
+            "extra_paths",
+            "write_paths",
+            "hosts",
+            "tools",
+            "credentials",
+            "macos_loopback_ports",
+        }
+    ),
+    "agent.profiles": frozenset({"backend", "claude", "codex", "stub", "ollama"}),
+}
+
+
+def _nested_problems(path: str, value: object, problems: list[str]) -> None:
+    """Recurse the known-key tree under one security section (J10)."""
+    if not isinstance(value, dict):
+        return
+    known = _KNOWN_NESTED_KEYS.get(path, frozenset())
+    if known is None:
+        body = _KNOWN_VALUE_KEYS.get(path)
+        if body is not None:
+            for key, item in value.items():
+                if isinstance(item, dict):
+                    extra = sorted(str(k) for k in item if k not in body)
+                    if extra:
+                        problems.append(
+                            f"`{path}.{key}:` has unrecognised key(s) "
+                            f"{extra}, which do nothing. Known keys are "
+                            f"{sorted(body)}"
+                        )
+                    # One more level for the profile bodies whose own
+                    # sub-blocks have a vocabulary (agent.claude etc.).
+                    if path == "agent.profiles":
+                        for sub_key, sub in item.items():
+                            _nested_problems(f"agent.{sub_key}", sub, problems)
+        return
+    if known:
+        extra = sorted(str(key) for key in value if key not in known)
+        if extra:
+            problems.append(
+                f"`{path}:` has unrecognised key(s) {extra}, which do "
+                f"nothing. Known keys are {sorted(known)}"
+            )
+    for key, item in value.items():
+        _nested_problems(f"{path}.{key}", item, problems)
+
+
+def _document_problems(
+    document: dict[str, Any], *, include_policy: bool = True
+) -> list[str]:
+    """Unknown-key problems in an operator document (empty when clean).
+
+    Unknown top-level keys always count: `egres:` does nothing while looking
+    like an allowlist. Unknown nested keys count in security sections, where
+    a typo silently drops a boundary; cosmetic sections stay log-only via
+    their own type checks.
+    """
+    problems: list[str] = []
+    unknown = sorted(
+        str(key)
+        for key in document
+        if key not in SECTIONS and key not in _EXTRA_SECTIONS
+    )
+    if unknown:
+        problems.append(
+            f"unrecognised top-level key(s) {unknown}, which do nothing. "
+            f"Sections are {list(SECTIONS)}"
+        )
+    for name in sorted(SECURITY_SECTIONS):
+        if name == "policy" and not include_policy:
+            # policy.gate parses the block itself and applies the mode:
+            # enforce raises on an unknown key, observe only logs. Raising
+            # here, inside every settings read, would break observe mode's
+            # "watch, don't break the legacy path" contract. Startup check
+            # still includes policy.
+            continue
+        section = document.get(name)
+        if not isinstance(section, dict):
+            continue
+        known = _known_keys(name)
+        if known is None:
+            continue
+        extra = sorted(str(key) for key in section if key not in known)
+        if extra:
+            problems.append(
+                f"`{name}:` has unrecognised key(s) {extra}, which do "
+                f"nothing. Known keys are {sorted(known)}"
+            )
+        for key, item in section.items():
+            _nested_problems(f"{name}.{key}", item, problems)
+    return problems
+
+
+def _is_regular_file(path: Path) -> bool:
+    """True when `path` resolves to a regular file (a symlink to one counts).
+
+    A directory, FIFO, device or dangling symlink at config.yaml is an error,
+    not an absent file: reading a FIFO would hang the daemon, and treating a
+    directory as "no config" silently drops every operator boundary.
+    """
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError:
+        return False
+
 
 # Sections and fields that are read once, at startup, because acting on them means
 # binding a socket, writing a PATH shim, or deciding whether a service is
@@ -223,6 +497,13 @@ RESTART_REQUIRED = (
     "telegram.alert_target",
     # The canary runs once, when the Slack daemon starts.
     "slack.startup_canary",
+    "security.strict_config",
+    "security.taint",
+    # Decides whether credentials live in brokerd or in this process;
+    # the brokers are constructed once at startup either way.
+    "broker.privsep",
+    "limits.max_concurrent_turns",
+    "policy.mode",
 )
 
 
@@ -233,37 +514,171 @@ def operator_settings() -> Path:
     return DATA_DIR / FILENAME
 
 
-def read_document(path: Path) -> dict[str, Any]:
-    """Parse a settings file into a mapping. Raises ValueError if it is not one.
+def strict_config() -> str:
+    """`enforce` (default) or `warn`: whether broken security config may degrade.
 
-    An empty file is a mapping with nothing in it, not an error: commenting every
-    line out is a legitimate way to say "bundled defaults, please".
+    Read without going through `resolved()`/`operator()` -- those are the very
+    loaders this switch governs, so consulting them would recurse. The
+    environment wins, matching every other migrated setting. An unrecognised
+    value is itself a configuration error and raises: guessing here would pick
+    a posture the operator never asked for.
+    """
+    value = os.environ.get("COTF_STRICT_CONFIG", "").strip().lower()
+    if not value:
+        path = operator_settings()
+        if _is_regular_file(path):
+            try:
+                document = read_document(path)
+            except (ValueError, OSError):
+                document = {}
+            section = document.get("security")
+            if isinstance(section, dict):
+                raw = section.get("strict_config")
+                if raw is not None:
+                    value = str(raw).strip().lower()
+    if not value:
+        return "enforce"
+    if value not in ("enforce", "warn"):
+        raise SettingsError(
+            f"security.strict_config must be 'enforce' or 'warn', got {value!r}"
+        )
+    return value
+
+
+# Largest magnitude a YAML number in config may carry. Every numeric
+# setting here is a count, a port, a TTL, or an id; none approaches 10^18.
+# Past it, values stop round-tripping through float/str conversions
+# downstream (OverflowError in a reader that expected a config error, or a
+# 5000-digit int whose str() itself raises), so the loader refuses them
+# where the operator can see which file is wrong.
+MAX_CONFIG_NUMBER = 10**18
+_MAX_YAML_DEPTH = 100
+
+
+def _validate_yaml_numbers(value: object) -> None:
+    """Reject non-finite/oversized numbers, cycles, and absurd depth.
+
+    Iterative with an explicit stack and a seen-set: a recursive anchor
+    (``a: &x {b: *x}``) builds a self-referential dict that would send
+    every later deepcopy/JSON dump into RecursionError, and a deeply
+    nested document does the same to the validator if it recurses.
+    """
+    stack: list[tuple[object, int]] = [(value, 0)]
+    seen: set[int] = set()
+    while stack:
+        node, depth = stack.pop()
+        if depth > _MAX_YAML_DEPTH:
+            raise ValueError(f"YAML nested deeper than {_MAX_YAML_DEPTH} levels")
+        if isinstance(node, bool) or node is None or isinstance(node, str):
+            continue
+        if isinstance(node, int):
+            if abs(node) > MAX_CONFIG_NUMBER:
+                raise ValueError(
+                    f"YAML number {node} exceeds the config limit {MAX_CONFIG_NUMBER}"
+                )
+            continue
+        if isinstance(node, float):
+            if not math.isfinite(node) or abs(node) > MAX_CONFIG_NUMBER:
+                raise ValueError(
+                    f"YAML number {node!r} is not finite or exceeds the "
+                    f"config limit {MAX_CONFIG_NUMBER}"
+                )
+            continue
+        if isinstance(node, dict):
+            if id(node) in seen:
+                raise ValueError("YAML document contains a recursive anchor")
+            seen.add(id(node))
+            for key, item in node.items():
+                stack.append((key, depth + 1))
+                stack.append((item, depth + 1))
+            continue
+        if isinstance(node, list | tuple | set):
+            if id(node) in seen:
+                raise ValueError("YAML document contains a recursive anchor")
+            seen.add(id(node))
+            stack.extend((item, depth + 1) for item in node)
+
+
+def load_yaml_no_duplicates(text: str) -> object:
+    """`yaml.safe_load` that refuses duplicate mapping keys.
+
+    YAML's default is last-key-wins, silently: a config that says
+    ``mode: ask`` near the top and ``mode: "off"`` three screens later (a
+    merge accident, a copied block) loads as off with nothing in any log
+    saying a key was shadowed. For files that decide approvals, egress,
+    and schedules, a duplicate key is an operator error to surface, not a
+    precedence rule to apply. Merge keys (``<<``) keep their semantics:
+    only two explicit spellings of one key in one mapping are refused.
+    Raises ValueError (never YAMLError/RecursionError/OverflowError) so
+    callers have one exception type for "this config is unusable".
     """
     import yaml
 
+    class _Loader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def,override]
+            seen: set[tuple[str, str]] = set()
+            for key_node, _value_node in node.value:
+                if key_node.tag == "tag:yaml.org,2002:value":
+                    continue
+                marker = (key_node.tag, str(getattr(key_node, "value", "")))
+                # `<<` merge keys may repeat legitimately via flattening;
+                # explicit duplicates are the ones that shadow.
+                if marker[1] == "<<" and "merge" in marker[0]:
+                    continue
+                if marker in seen:
+                    mark = key_node.start_mark
+                    raise ValueError(
+                        f"duplicate YAML key {marker[1]!r} at line "
+                        f"{mark.line + 1}, column {mark.column + 1}; "
+                        "remove one of the two definitions"
+                    )
+                seen.add(marker)
+            return super().construct_mapping(node, deep=deep)
+
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw = yaml.load(text, Loader=_Loader)
+    except ValueError:
+        raise
     except yaml.YAMLError as exc:
-        # Normalised to ValueError so callers have one exception type to catch. A
-        # YAMLError is not a ValueError, so without this an unparseable file took
-        # the daemon down at startup instead of falling back.
         problem = str(getattr(exc, "problem", "") or exc.__class__.__name__)
         context = str(getattr(exc, "context", "") or "")
         detail = f"{context}: {problem}" if context else problem
         mark = getattr(exc, "problem_mark", None)
         location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
         raise ValueError(f"not valid YAML{location}: {detail}") from None
+    except (RecursionError, OverflowError) as exc:
+        raise ValueError(f"not valid YAML: {type(exc).__name__}: {exc}") from None
+    _validate_yaml_numbers(raw)
+    return raw
+
+
+def read_document(path: Path) -> dict[str, Any]:
+    """Parse a settings file into a mapping. Raises ValueError if it is not one.
+
+    An empty file is a mapping with nothing in it, not an error: commenting every
+    line out is a legitimate way to say "bundled defaults, please".
+    Duplicate keys and oversized/non-finite numbers are refused (see
+    `load_yaml_no_duplicates`).
+    """
+    if not _is_regular_file(path):
+        raise ValueError(f"{path} is not a regular file")
+    try:
+        raw = load_yaml_no_duplicates(path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"not valid UTF-8: {exc}") from None
     if raw is None:
         return {}
     if not isinstance(raw, dict):
         raise ValueError(f"top level must be a mapping, got {type(raw).__name__}")
-    # cast, not annotate: dict is invariant in its key type, so a narrowed
-    # dict[Unknown, Unknown] will not assign to dict[str, Any].
     return cast("dict[str, Any]", raw)
 
 
-# Parsed documents by path, with the (mtime_ns, size) they were parsed at.
-_DOCUMENTS: dict[Path, tuple[int, int, dict[str, Any]]] = {}
+# Parsed documents by path, with the stamp they were parsed at:
+# (mtime_ns, size, inode, ctime_ns). Inode+ctime (J17) catch a same-size,
+# same-mtime replacement -- an editor's atomic rename onto the path, or a
+# restored backup with preserved timestamps -- that (mtime, size) alone
+# read as "unchanged" and served the old policy from cache.
+_DOCUMENTS: dict[Path, tuple[int, int, int, int, dict[str, Any]]] = {}
 
 
 def _cached_document(path: Path) -> dict[str, Any]:
@@ -282,10 +697,10 @@ def _cached_document(path: Path) -> dict[str, Any]:
     the file to explain it.
     """
     stat = path.stat()
-    stamp = (stat.st_mtime_ns, stat.st_size)
+    stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns)
     cached = _DOCUMENTS.get(path)
-    if cached is not None and cached[:2] == stamp:
-        return copy.deepcopy(cached[2])
+    if cached is not None and cached[:4] == stamp:
+        return copy.deepcopy(cached[4])
     # Deliberately not cached on failure: `operator` logs an ERROR every time it
     # reads a broken file, and an operator watching the log for their fix to land
     # needs the next read to actually happen.
@@ -320,15 +735,20 @@ def bundled(name: str) -> dict[str, Any]:
     try:
         document = _cached_document(BUNDLED_SETTINGS)
     except OSError as exc:
-        logger.error(
-            "settings: the bundled template %s is missing or unreadable (%s). This is "
-            "a broken install, not a config mistake: no egress allowlist, no brokered "
-            "commands, and approvals off until it is fixed. Reinstall the package.",
-            BUNDLED_SETTINGS,
-            exc,
+        message = (
+            f"settings: the bundled template {BUNDLED_SETTINGS} is missing or "
+            f"unreadable ({exc}). This is a broken install, not a config mistake: "
+            "no egress allowlist, no brokered commands, and approvals off until "
+            "it is fixed. Reinstall the package."
         )
+        if strict_config() == "enforce":
+            raise SettingsError(message) from exc
+        logger.error("%s", message)
         return {}
     return _section(document, name)
+
+
+_PROBLEMS_WARNED: set[tuple[str, str]] = set()
 
 
 def operator(name: str) -> dict[str, Any]:
@@ -340,11 +760,29 @@ def operator(name: str) -> dict[str, Any]:
     hunting through edits that were fine.
     """
     path = operator_settings()
-    if not path.is_file():
+    if not os.path.lexists(path):
+        return {}
+    if not _is_regular_file(path):
+        message = (
+            f"settings: {path} exists but is not a regular file; refusing "
+            "to treat it as absent config"
+        )
+        if strict_config() == "enforce":
+            raise SettingsError(message)
+        logger.error("%s; bundled defaults are in effect", message)
         return {}
     try:
         document = _cached_document(path)
     except (ValueError, OSError) as exc:
+        # A file that does not parse at all hides every security section in it;
+        # degrading to bundled defaults is exactly how a typo used to switch
+        # approvals off. Refuse in enforce mode.
+        if strict_config() == "enforce":
+            raise SettingsError(
+                f"settings: {path} is unusable ({exc}); refusing to run on "
+                "bundled defaults. Fix the file, or set "
+                "security.strict_config: warn to degrade instead."
+            ) from exc
         logger.error(
             "settings: ignoring all of %s (%s); bundled defaults are in effect, so "
             "nothing you added there is active",
@@ -352,9 +790,25 @@ def operator(name: str) -> dict[str, Any]:
             exc,
         )
         return {}
+    problems = _document_problems(document, include_policy=False)
+    if problems:
+        if strict_config() == "enforce":
+            raise SettingsError(f"settings: {path}: " + "; ".join(problems))
+        for problem in problems:
+            # Once per problem per process: `resolved()` reads every section,
+            # so an unguarded log here repeats a dozen times per setting read.
+            key = (str(path), problem)
+            if key not in _PROBLEMS_WARNED:
+                _PROBLEMS_WARNED.add(key)
+                logger.error("settings: %s: %s", path, problem)
     try:
         return _section(document, name)
     except ValueError as exc:
+        if name in SECURITY_SECTIONS and strict_config() == "enforce":
+            raise SettingsError(
+                f"settings: the `{name}:` section of {path} is unusable ({exc}); "
+                "refusing to fall back to weaker bundled defaults."
+            ) from exc
         logger.error(
             "settings: ignoring the `%s:` section of %s (%s); its bundled defaults "
             "are in effect. Other sections still load.",
@@ -407,7 +861,16 @@ def _flatten(field: Field, value: object) -> str:
         return field.sep.join(str(item).strip() for item in value)
     if isinstance(value, dict):
         raise ValueError("expected a value, got a nested block")
-    return str(value).strip()
+    if isinstance(value, float) and (
+        not math.isfinite(value) or abs(value) > MAX_CONFIG_NUMBER
+    ):
+        raise ValueError(f"number {value!r} is not finite or is too large")
+    if isinstance(value, int) and abs(value) > MAX_CONFIG_NUMBER:
+        raise ValueError(f"number {value} is too large")
+    try:
+        return str(value).strip()
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"unusable value: {exc}") from None
 
 
 def _dig(document: Mapping[str, Any], path: str) -> object:
@@ -456,6 +919,12 @@ def resolved(env: Mapping[str, str] | None = None) -> dict[str, str]:
         try:
             values[field.env] = _flatten(field, value)
         except ValueError as exc:
+            if path.split(".")[0] in SECURITY_SECTIONS and strict_config() == "enforce":
+                raise SettingsError(
+                    f"settings: `{path}` in {operator_settings()} is unusable "
+                    f"({exc}); refusing to substitute a default for a security "
+                    "setting."
+                ) from exc
             logger.error(
                 "settings: ignoring `%s` in %s (%s); the built-in default for %s "
                 "stays in effect",
@@ -468,9 +937,75 @@ def resolved(env: Mapping[str, str] | None = None) -> dict[str, str]:
         override = _from_environment(field.env, env)
         if override is None:
             continue
+        if not override.strip() and _empty_env_is_unset(path):
+            # J3: a blank security variable is a wrapper's accident, not a
+            # decision. `COTF_SANDBOX=` used to override a jailed
+            # config.yaml back to off; treated as unset, the file (or the
+            # bundled default) decides, exactly as if it were absent.
+            continue
         values[field.env] = override
         _warn_legacy(field.env, path)
     return values
+
+
+# Fields where an empty legacy variable means "unset" (J3): every boundary
+# spelling whose blank form would weaken or silently drop the configured
+# posture. Deliberate-empty trigger spellings (`slack.job_command`,
+# `slack.slash_command`, alert targets) are absent on purpose -- blank
+# there is how an operator disables the trigger, and it only ever narrows.
+# `slack.approvers` / `telegram.approvers` are absent for the same reason
+# in the other direction: blank approvers means *nobody* may approve
+# (fail-closed), so treating `TELEGRAM_APPROVERS=""` as unset would
+# silently widen approval back to the allowed user.
+_EMPTY_ENV_UNSET_PREFIXES = (
+    "sandbox.",
+    "security.",
+    "policy.",
+    "broker.",
+    "limits.",
+    "egress.",
+)
+_EMPTY_ENV_UNSET_FIELDS = frozenset(
+    {
+        "jobs.require_signed",
+        "slack.allowed_senders",
+        "slack.blocked_senders",
+        "telegram.allowed_user_id",
+        "agent.backend",
+        "agent.codex.chatgpt_via_broker",
+    }
+)
+
+
+def _empty_env_is_unset(path: str) -> bool:
+    return path in _EMPTY_ENV_UNSET_FIELDS or path.startswith(_EMPTY_ENV_UNSET_PREFIXES)
+
+
+def resolved_sources(
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Where each migrated setting's value came from (J4, for doctor).
+
+    Keyed by the legacy environment-variable name, like `resolved`:
+    ``"environment"`` (a legacy variable, shell or `.env`, won),
+    ``"config.yaml"`` (the operator file), or ``"bundled defaults"``.
+    Settings set nowhere are absent. Names only -- never values -- so a
+    doctor row built from this cannot leak a credential-shaped setting.
+    """
+    sources: dict[str, str] = {}
+    for path, field in FIELDS.items():
+        section = path.split(".")[0]
+        key = path.split(".", 1)[1] if "." in path else ""
+        if _dig(operator(section), key) is not None:
+            sources[field.env] = "config.yaml"
+        elif _dig(bundled(section), key) is not None:
+            sources[field.env] = "bundled defaults"
+        override = _from_environment(field.env, env)
+        if override is not None and not (
+            not override.strip() and _empty_env_is_unset(path)
+        ):
+            sources[field.env] = "environment"
+    return sources
 
 
 # Legacy variables already named in the log. One line per variable per process: the
@@ -537,6 +1072,56 @@ def environment(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return {**_environ_snapshot(env), **resolved(env)}
 
 
+def _suppress_oserror():  # type: ignore[no-untyped-def]
+    import contextlib
+
+    return contextlib.suppress(OSError)
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Best-effort directory fsync so a publish survives a crash."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def permission_problems() -> list[str]:
+    """Over-permissive modes on the policy files and their directory (J8).
+
+    Warnings, not refusals: a shared-host operator may have chosen the
+    mode, and refusing to start over it trades a known exposure for an
+    outage. But `config.yaml` group/world-writable means another local
+    user can rewrite the boundary, and `.env` world-readable hands out
+    the credentials -- neither should pass startup or doctor silently.
+    """
+    problems: list[str] = []
+    path = operator_settings()
+    checks = [
+        (path.parent, 0o022, "data directory is group/world-writable"),
+        (path, 0o022, "config.yaml is group/world-writable"),
+        (path.parent / ".env", 0o077, ".env is group/world-accessible"),
+        (path.parent / "cron.yaml", 0o022, "cron.yaml is group/world-writable"),
+    ]
+    for target, mask, label in checks:
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except OSError:
+            continue
+        if mode & mask:
+            problems.append(
+                f"{label}: {target} is {mode:04o}; chmod "
+                f"{'700' if target == path.parent else '600'} {target}"
+            )
+    return problems
+
+
 def seed_operator_settings() -> Path | None:
     """Copy the bundled template to the operator path if nothing is there yet.
 
@@ -546,18 +1131,157 @@ def seed_operator_settings() -> Path | None:
     have to go find. Never overwrites: an existing file is theirs.
     """
     path = operator_settings()
-    if path.exists():
+    # lexists, not exists: a dangling symlink is something an operator (or an
+    # attacker with a write primitive) placed there, and seeding must never
+    # follow it to write the template over its target.
+    if os.path.lexists(path):
         return None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(BUNDLED_SETTINGS, path)
+        # J8: a data dir this seed creates is 0700 -- it will hold `.env`
+        # and the policy file, and a umask-default 0755 invites every
+        # other local user to read the layout. An existing directory is
+        # the operator's; its mode is warned about, never silently fixed.
+        parent_existed = os.path.lexists(path.parent)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not parent_existed:
+            with _suppress_oserror():
+                os.chmod(path.parent, 0o700)
+        template = BUNDLED_SETTINGS.read_text(encoding="utf-8")
+        # New installs start gated: sandbox env + approvals ask. Existing
+        # installs keep their file untouched (this only runs when no file
+        # exists), so the flip cannot weaken or surprise a running deployment.
+        template = template.replace('  mode: "off"', '  mode: "ask"', 1)
+        template = template.replace('  # mode: "off"', '  mode: "env"', 1)
+        template = template.replace("  # taint: enforce", "  taint: enforce", 1)
+        template = template.replace("  # mode: observe", "  mode: enforce", 1)
+        # Atomic publish (J16): write the whole template to a private
+        # temp file in the same directory, fsync it, then hard-link it
+        # into place. `os.link` fails if the destination exists -- a
+        # file, or a symlink planted after the lexists above -- so the
+        # publish never overwrites and never follows a link, and no
+        # reader ever observes a half-written config.yaml (the old
+        # O_EXCL write exposed the file from its first byte, so a daemon
+        # starting mid-seed could parse a truncated policy).
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        tmp = path.with_name(f".{path.name}.seed-{os.getpid()}")
+        try:
+            fd = os.open(tmp, flags, 0o600)
+        except FileExistsError:
+            return None
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(template)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                return None
+            _fsync_dir(path.parent)
+        finally:
+            with _suppress_oserror():
+                os.unlink(tmp)
     except OSError as exc:
-        # Not fatal. Every loader falls back to the bundled defaults, so a daemon
-        # that cannot seed still runs the vetted policy.
+        # A seed failure in enforce mode refuses startup: the gated new-install
+        # posture lives in the seeded file, and running on bundled defaults
+        # instead is exactly the silent weaker posture strict mode exists to
+        # prevent. `warn` keeps the old degrade-and-log for migration.
+        if strict_config() == "enforce":
+            raise SettingsError(
+                f"settings: could not seed {path} ({exc}); refusing to start "
+                "on bundled defaults. Fix the data dir, or set "
+                "security.strict_config: warn to degrade instead."
+            ) from exc
         logger.warning("settings: could not seed %s (%s)", path, exc)
         return None
     logger.info("settings: seeded %s from the bundled defaults", path)
     return path
+
+
+def _warn_weak_posture(document: dict[str, Any]) -> None:
+    """Name the deliberately-weak settings at startup (J5/J6/J7).
+
+    Doctor rows only help an operator who opens doctor. The settings that
+    remove a boundary outright -- sandbox off, approvals off, taint off,
+    policy off, broker credentials back in-process, unsigned jobs running,
+    strict config degraded to warn, a `*` Slack trigger, open egress --
+    each get one WARNING line at every daemon start, so the choice is
+    visible in the log the operator already tails. Values are read the
+    way the runtime reads them (legacy env over file over bundled), via
+    `resolved`, so the warning cannot disagree with the posture in force.
+    """
+    try:
+        values = resolved()
+    except Exception:  # a broken config already raised/logged above
+        values = {}
+
+    def value(env: str, section: str, key: str, default: str) -> str:
+        if env in values:
+            return values[env].strip().lower()
+        raw = _dig(document, f"{section}.{key}")
+        if raw is None:
+            raw = _dig(bundled(section), key)
+        if raw is None:
+            return default
+        return ("0" if raw is False else str(raw)).strip().lower()
+
+    warnings: list[str] = []
+    sandbox_mode = value("COTF_SANDBOX", "sandbox", "mode", "off")
+    if sandbox_mode in ("", "off", "0", "false"):
+        warnings.append(
+            "sandbox.mode is off: the agent inherits the daemon's full "
+            "environment and host filesystem"
+        )
+    permissions = document.get("permissions")
+    perm_mode = ""
+    if isinstance(permissions, dict) and permissions.get("mode") is not None:
+        raw = permissions["mode"]
+        perm_mode = ("off" if raw is False else str(raw)).strip().lower()
+    else:
+        raw = _dig(bundled("permissions"), "mode")
+        perm_mode = ("off" if raw is False else str(raw or "off")).strip().lower()
+    if perm_mode in ("", "off", "0", "false"):
+        warnings.append("permissions.mode is off: no tool call is gated")
+    if value("COTF_TAINT", "security", "taint", "warn") == "off":
+        warnings.append(
+            "security.taint is off: downloaded/cloned content may execute "
+            "without an approval"
+        )
+    if value("COTF_POLICY_MODE", "policy", "mode", "observe") == "off":
+        warnings.append("policy.mode is off: the unified policy gate is disabled")
+    if value("COTF_BROKER_PRIVSEP", "broker", "privsep", "enforce") == "legacy":
+        warnings.append(
+            "broker.privsep is legacy: broker credentials live in this frontend process"
+        )
+    if value("COTF_JOBS_REQUIRE_SIGNED", "jobs", "require_signed", "true") in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        warnings.append(
+            "jobs.require_signed is off: unsigned legacy job files will run"
+        )
+    if value("COTF_STRICT_CONFIG", "security", "strict_config", "enforce") == "warn":
+        warnings.append(
+            "security.strict_config is warn: a broken security section "
+            "degrades to bundled defaults instead of refusing to start"
+        )
+    slack_allowed = value("SLACK_ALLOWED_SENDER_IDS", "slack", "allowed_senders", "")
+    if "*" in {part.strip() for part in slack_allowed.split(",")}:
+        warnings.append(
+            "slack.allowed_senders is `*`: anyone in the workspace may "
+            "trigger the agent"
+        )
+    if value("COTF_SANDBOX_EGRESS", "sandbox", "egress", "gated") == "open":
+        warnings.append(
+            "sandbox.egress is open: any public host is tunnelled without asking"
+        )
+    for warning in warnings:
+        logger.warning("settings: weak posture: %s", warning)
+    for problem in permission_problems():
+        logger.warning("settings: %s", problem)
 
 
 def check_operator_settings() -> None:
@@ -571,29 +1295,48 @@ def check_operator_settings() -> None:
     seed_operator_settings()
     path = operator_settings()
     logger.info("settings: policy from %s", path)
-    if not path.is_file():
+    if not os.path.lexists(path):
+        return
+    if not _is_regular_file(path):
+        message = f"settings: {path} exists but is not a regular file"
+        if strict_config() == "enforce":
+            raise SettingsError(
+                f"{message}; refusing to start treating it as absent config."
+            )
+        logger.error("%s; bundled defaults in effect", message)
         return
     try:
         document = _cached_document(path)
     except (ValueError, OSError) as exc:
+        if strict_config() == "enforce":
+            raise SettingsError(
+                f"settings: {path} is unusable ({exc}); refusing to start on "
+                "bundled defaults. Fix the file, or set "
+                "security.strict_config: warn to degrade instead."
+            ) from exc
         logger.error(
             "settings: %s is unusable (%s); bundled defaults in effect", path, exc
         )
         return
-    unknown = sorted(key for key in document if key not in SECTIONS)
-    if unknown:
-        logger.error(
-            "settings: %s has unrecognised top-level key(s) %s, which do nothing. "
-            "Sections are %s.",
-            path,
-            unknown,
-            list(SECTIONS),
-        )
+    problems = _document_problems(document)
+    if problems:
+        if strict_config() == "enforce":
+            raise SettingsError(
+                f"settings: {path} has " + "; ".join(problems) + ". "
+                "Refusing to start: an unrecognised key is a boundary the "
+                "operator believes is set and is not. Fix the spelling, or "
+                "set security.strict_config: warn to degrade instead."
+            )
+        for problem in problems:
+            logger.error("settings: %s has %s.", path, problem)
     for name in SECTIONS:
         try:
             _section(document, name)
         except ValueError as exc:
+            if name in SECURITY_SECTIONS and strict_config() == "enforce":
+                raise SettingsError(f"settings: {path}: {exc}") from exc
             logger.error("settings: %s: %s", path, exc)
+    _warn_weak_posture(document)
     _remember_restart_state()
 
 

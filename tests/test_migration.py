@@ -132,7 +132,10 @@ class TestCodex:
         assert moved.is_file()
         assert not rollout.exists()
 
-    def test_shared_home_rewrites_only_the_mapping(self, old_workspace, new_workspace):
+    def test_shared_home_rewrites_only_the_mapping(
+        self, old_workspace, new_workspace, monkeypatch
+    ):
+        monkeypatch.setenv("COTF_SANDBOX_SCOPE_SESSIONS", "0")
         rollout = _codex_session(old_workspace)
         migration.migrate_thread(old_workspace, new_workspace, [UUID], "1-2")
         assert codex_state.read_thread_id(new_workspace, UUID) == "thread-1"

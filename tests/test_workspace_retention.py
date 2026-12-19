@@ -38,11 +38,14 @@ def test_preview_and_apply(tmp_path, monkeypatch, capsys):
     (work / "linked-dir").symlink_to(tmp_path)
     monkeypatch.setattr(sys, "argv", ["sweep"])
     assert retention.main() == 0
-    assert "Eligible: 1 files, 7 bytes" in capsys.readouterr().out
+    # stale, the settings-class .claude/settings.json (eligible
+    # immediately: planted execution-control config), and inbox/upload
+    # (inbox is retention-swept by age, no longer protected wholesale).
+    assert "Eligible: 3 files, 21 bytes" in capsys.readouterr().out
     assert (work / "stale").exists()
     monkeypatch.setattr(sys, "argv", ["sweep", "--apply"])
     assert retention.main() == 0
-    assert "Removed: 1 files, 7 bytes" in capsys.readouterr().out
+    assert "Removed: 3 files, 21 bytes" in capsys.readouterr().out
     assert not (work / "stale").exists()
     assert (work / "checkout/work").exists()
     assert retention.sweep(tmp_path, 30, apply=True) == (0, 0)

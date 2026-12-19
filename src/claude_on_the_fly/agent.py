@@ -11,22 +11,24 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
+import secrets
 import shutil
 import stat
-import tempfile
 import time
+import unicodedata
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol, cast
+from typing import NamedTuple, Protocol, cast
 
 import yaml
 
-from claude_on_the_fly import sandbox, settings
+from claude_on_the_fly import limits, sandbox, settings
 from claude_on_the_fly.processes import kill_process_group
 from claude_on_the_fly.verified_reply import Delivery
 
@@ -150,6 +152,65 @@ WORKSPACE_MEMORY_DIRNAME = "memory"
 OUTBOX_ARCHIVE = ".sent"
 MAX_ATTACHMENTS = 10
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+# Inbound (frontend -> inbox) limits, for the Slack/Telegram download paths.
+# Per-message count is the frontend's to enforce before downloading anything;
+# the per-workspace totals are enforced here (`check_inbox_quota`,
+# `inbox_path`, `write_attachment`, `install_download`) and by retention.
+MAX_ATTACHMENTS_PER_MESSAGE = 10
+MAX_INBOX_FILES = 1000
+MAX_INBOX_BYTES = 200 * 1024 * 1024
+# A normalized attachment basename never exceeds this many UTF-8 bytes, so a
+# numeric clash suffix (`-2`, `-3`, ...) and the install temp name still fit
+# comfortably under the usual 255-byte component limit.
+MAX_ATTACHMENT_NAME_BYTES = 180
+# Prefix that defuses a reserved attachment name (`CLAUDE.md` arrives as
+# `attachment-CLAUDE.md`): still recognisable, no longer a name any tool
+# loads as instructions/config/credentials.
+ATTACHMENT_NAME_PREFIX = "attachment-"
+# Names an upload must never land under verbatim, compared case-insensitively.
+# Persona/instruction files, agent-CLI config, dotenv/credential files, and
+# this daemon's own config. Any other dotfile is prefixed too (see
+# `normalize_attachment_name`), so this list is the explicit floor, not the
+# whole defence.
+RESERVED_ATTACHMENT_NAMES = frozenset(
+    {
+        "claude.md",
+        "agents.md",
+        "soul.md",
+        "memory.md",
+        "system_prompt.md",
+        ".env",
+        "settings.json",
+        "settings.local.json",
+        "hooks.json",
+        ".mcp.json",
+        "mcp.json",
+        "config.toml",
+        "config.json",
+        "config.yaml",
+        "config.yml",
+        "cron.yaml",
+        ".gitignore",
+        ".git",
+        ".claude",
+        ".codex",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        "credentials",
+        "credentials.json",
+        "id_rsa",
+        "id_ed25519",
+        "authorized_keys",
+    }
+)
+# Windows device names: a stem of one of these is reserved on that platform
+# even with an extension (`nul.txt` still names the device there).
+_WINDOWS_DEVICE_STEMS = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{digit}" for digit in range(1, 10)}
+    | {f"lpt{digit}" for digit in range(1, 10)}
+)
 OUTBOX_INSTRUCTION = (
     "<IMPORTANT>\n"
     "You CAN send files to the user, not only text. To deliver a file (a report, "
@@ -216,13 +277,388 @@ def unique_path(directory: Path, name: str) -> Path:
     return candidate
 
 
-def inbox_path(workspace: Path, name: str) -> Path:
-    """A free path under `inbox/` for an upload called `name`. Flat rather than
-    per thread, because a thread folder per upload made the workspace unreadable
-    for the human it belongs to; a clash gets a numeric suffix instead."""
+def _truncate_name_bytes(name: str, max_bytes: int) -> str:
+    """`name` cut to `max_bytes` UTF-8 bytes, keeping a short extension.
+
+    The cut is on a codepoint boundary (never a partial UTF-8 sequence) and
+    the extension survives when it is plausibly one (a final dot with a
+    short suffix), because the extension is what tells the agent and the
+    human what the upload is. A name that is all extension (`.env`) keeps
+    its head instead.
+    """
+    if len(name.encode("utf-8")) <= max_bytes:
+        return name
+    stem, dot, suffix = name.rpartition(".")
+    extension = f".{suffix}" if dot and stem and len(suffix.encode()) <= 16 else ""
+    budget = max_bytes - len(extension.encode("utf-8"))
+    kept: list[str] = []
+    used = 0
+    for char in name[: len(name) - len(extension)] if extension else name:
+        width = len(char.encode("utf-8"))
+        if used + width > budget:
+            break
+        kept.append(char)
+        used += width
+    return "".join(kept).rstrip(" .") + extension
+
+
+def is_reserved_attachment_name(name: str) -> bool:
+    """Whether `name` (a basename) must not land in the inbox verbatim."""
+    lowered = name.lower()
+    if lowered in RESERVED_ATTACHMENT_NAMES:
+        return True
+    if lowered.startswith(".env.") or lowered.startswith(".env_"):
+        return True
+    if lowered.startswith("settings.") and lowered.endswith(".json"):
+        return True
+    stem = lowered.split(".", 1)[0]
+    return stem in _WINDOWS_DEVICE_STEMS
+
+
+def normalize_attachment_name(name: object) -> str:
+    """One upload's filename reduced to a safe inbox basename.
+
+    The name is sender-chosen and reaches three grammars at once: the
+    filesystem, the `[File saved: inbox/<name>]` prompt line, and whatever
+    tool later opens it. So this is a whitelist, not a blacklist: Unicode
+    letters/numbers/marks plus space, `.`, `-`, `_` survive; everything
+    else -- path separators, NUL and other control characters, newlines,
+    brackets of every kind, quotes/backticks, bidi overrides (RLO and
+    friends), zero-width characters -- becomes `_`, one underscore per
+    rejected character, so nothing can forge prompt structure or visually
+    reorder the name. Only the basename is used (`../../etc/passwd` and
+    `C:\\\\x\\\\passwd` both arrive as `passwd`).
+
+    A reserved name (`CLAUDE.md`, `.env`, `settings.json`, ...) or any
+    other dotfile gets `ATTACHMENT_NAME_PREFIX` instead of landing under a
+    name a tool would load as instructions or config. The result is
+    truncated to `MAX_ATTACHMENT_NAME_BYTES` UTF-8 bytes with its
+    extension kept, and an empty/dots-only name becomes `attachment`.
+    Idempotent: normalizing a normalized name returns it unchanged, which
+    is what lets `write_attachment`/`install_download` refuse a
+    non-normalized inbox destination instead of silently renaming it.
+    """
+    raw = str(name) if name is not None else ""
+    base = re.split(r"[/\\]+", raw)[-1]
+    cleaned = "".join(
+        char
+        if char in " .-_" or unicodedata.category(char)[0] in ("L", "N", "M")
+        else "_"
+        for char in base
+    )
+    cleaned = cleaned.strip(" ")
+    # Trailing dots/spaces are stripped by some filesystems, which would
+    # turn `CLAUDE.md.` back into the reserved name on disk.
+    cleaned = (
+        cleaned.rstrip(" .") if not cleaned.startswith(".") else cleaned.rstrip(" ")
+    )
+    if not cleaned or set(cleaned) <= {".", "_", "-", " "}:
+        cleaned = "attachment"
+    if cleaned.startswith(".") or is_reserved_attachment_name(cleaned):
+        cleaned = ATTACHMENT_NAME_PREFIX + cleaned
+    return _truncate_name_bytes(cleaned, MAX_ATTACHMENT_NAME_BYTES)
+
+
+# Descriptive alias for frontend callers.
+sanitize_attachment_name = normalize_attachment_name
+
+
+class InboxQuotaExceeded(ValueError):
+    """The workspace inbox is at its file-count or total-bytes cap."""
+
+
+class InboxUsage(NamedTuple):
+    files: int
+    bytes: int
+
+
+_DIR_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+)
+
+
+def _open_contained_dir_fd(root: Path, parent: Path, *, create: bool = True) -> int:
+    """An fd for `parent`, opened component by component below `root`.
+
+    Every component below `root` is created (when `create`) and opened with
+    `openat(O_NOFOLLOW|O_DIRECTORY)` relative to the previous component's
+    fd, so a symlink an agent planted -- or swaps in mid-operation -- at
+    any level fails the open instead of redirecting the daemon's write.
+    There is no check-then-use window: the fd *is* the directory every
+    later `dir_fd=` operation lands in, whatever the path names do
+    afterwards. Components at or above `root` are the operator's own
+    layout (DATA_DIR itself may sit behind a symlink) and are followed.
+    The caller owns the returned fd and must close it.
+    """
+    root_abs = Path(os.path.abspath(root))
+    parent_abs = Path(os.path.abspath(parent))
+    try:
+        relative = parent_abs.relative_to(root_abs)
+    except ValueError as exc:
+        raise OSError(f"parent {parent} is outside workspace {root}") from exc
+    if create:
+        root_abs.mkdir(parents=True, exist_ok=True)
+    fd = os.open(root_abs, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for index, part in enumerate(relative.parts):
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
+            try:
+                child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                raise OSError(
+                    "refusing symlinked or non-directory parent component: "
+                    f"{root_abs.joinpath(*relative.parts[: index + 1])}"
+                ) from exc
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _inbox_usage_fd(inbox_fd: int) -> InboxUsage:
+    """Files/bytes under an open inbox fd, without following symlinks.
+
+    Recursive (an agent can plant subdirectories in its own inbox to hide
+    bulk from a flat count) and fd-relative throughout. The scan stops
+    early once either cap is exceeded -- the exact total past the cap does
+    not change any decision, and an unbounded scan of an agent-filled tree
+    would itself be the denial of service. Counts past a cap are therefore
+    a lower bound, which is all `check_inbox_quota` needs.
+    """
+    files = 0
+    total = 0
+    stack = [os.dup(inbox_fd)]
+    try:
+        while stack:
+            dir_fd = stack.pop()
+            try:
+                with os.scandir(dir_fd) as entries:
+                    for entry in entries:
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            try:
+                                stack.append(
+                                    os.open(entry.name, _DIR_FLAGS, dir_fd=dir_fd)
+                                )
+                            except OSError:
+                                files += 1
+                            continue
+                        files += 1
+                        if stat.S_ISREG(info.st_mode):
+                            total += info.st_size
+                        if files > MAX_INBOX_FILES or total > MAX_INBOX_BYTES:
+                            return InboxUsage(files, total)
+            finally:
+                os.close(dir_fd)
+    finally:
+        for leftover in stack:
+            with contextlib.suppress(OSError):
+                os.close(leftover)
+    return InboxUsage(files, total)
+
+
+def inbox_usage(workspace: Path) -> InboxUsage:
+    """Current per-workspace inbox totals (0/0 when there is no inbox yet).
+
+    Raises OSError if `inbox/` is a planted symlink or non-directory:
+    usage of somewhere else is not this workspace's usage, and answering
+    0 would wave the next download through the quota.
+    """
     inbox = workspace / INBOX_DIRNAME
-    inbox.mkdir(parents=True, exist_ok=True)
-    return unique_path(inbox, Path(name).name)
+    if not os.path.lexists(inbox):
+        return InboxUsage(0, 0)
+    fd = _open_contained_dir_fd(workspace, inbox, create=False)
+    try:
+        return _inbox_usage_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def check_inbox_quota(
+    workspace: Path, incoming_bytes: int = 0, incoming_files: int = 1
+) -> InboxUsage:
+    """Refuse (InboxQuotaExceeded) if an incoming upload breaks the caps.
+
+    Frontends call this before downloading when they know the size, and
+    `inbox_path`/`write_attachment`/`install_download` enforce the same
+    caps at reservation/install time, so skipping the early call cannot
+    bypass them -- it only wastes the download. Returns the usage the
+    decision was based on.
+    """
+    usage = inbox_usage(workspace)
+    if usage.files + incoming_files > MAX_INBOX_FILES:
+        raise InboxQuotaExceeded(
+            f"inbox file cap reached ({usage.files}/{MAX_INBOX_FILES} files); "
+            "refusing another upload"
+        )
+    if usage.bytes + incoming_bytes > MAX_INBOX_BYTES:
+        raise InboxQuotaExceeded(
+            f"inbox size cap reached ({usage.bytes}/{MAX_INBOX_BYTES} bytes); "
+            "refusing another upload"
+        )
+    return usage
+
+
+def _check_contained_parent(root: Path, parent: Path) -> None:
+    """Refuse a parent chain below `root` that a jailed agent redirected.
+
+    The workspace is agent-writable, so `inbox/`, `memory/` or `outbox/` can
+    be a symlink the agent planted pointing anywhere the daemon can write;
+    a plain `mkdir(parents=True)` / `os.replace` into it would follow the
+    link and land the daemon's write outside the workspace. Every existing
+    component below `root` is lstat-checked (symlink or non-directory
+    refuses), and the resolved parent must stay inside the resolved root.
+    Components at or above `root` are the operator's own layout (DATA_DIR
+    itself may sit behind a symlink) and are not judged here.
+    """
+    root_abs = Path(os.path.abspath(root))
+    parent_abs = Path(os.path.abspath(parent))
+    try:
+        relative = parent_abs.relative_to(root_abs)
+    except ValueError as exc:
+        raise OSError(f"parent {parent} is outside workspace {root}") from exc
+    current = root_abs
+    for part in relative.parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise OSError(
+                f"refusing symlinked or non-directory parent component: {current}"
+            )
+    resolved_root = root_abs.resolve()
+    if not parent_abs.resolve().is_relative_to(resolved_root):
+        raise OSError(f"resolved parent {parent} escapes workspace {root}")
+
+
+def ensure_contained_dir(root: Path, *parts: str) -> Path:
+    """Create `root/parts...` segment by segment, refusing planted symlinks.
+
+    For the daemon-owned directories inside an agent-writable workspace
+    (`inbox/`, `memory/`, `outbox/<session>/`, the `.sent` archive): each
+    segment is created and opened fd-relative with `O_NOFOLLOW`
+    (`_open_contained_dir_fd`), so a symlink swapped in at any level fails
+    closed instead of redirecting the daemon's next write.
+    """
+    for part in parts:
+        if part in ("", ".", "..") or "/" in part or "\\" in part or "\0" in part:
+            raise ValueError(f"unsafe directory segment: {part!r}")
+    current = root.joinpath(*parts) if parts else root
+    fd = _open_contained_dir_fd(root, current)
+    os.close(fd)
+    return current
+
+
+def _attachment_root(path: Path, workspace: Path | None) -> Path:
+    """The containment root for an attachment destination.
+
+    Callers that know the workspace pass it; the frontend callers that
+    predate the parameter hand over `workspace/inbox/<name>`, whose root is
+    two levels up, and a bare `dir/<name>` destination is contained by
+    `dir`'s parent so a symlinked `dir` itself is still refused.
+    """
+    if workspace is not None:
+        return workspace
+    parent = path.parent
+    if parent.name in (INBOX_DIRNAME, OUTBOX_DIRNAME, WORKSPACE_MEMORY_DIRNAME):
+        return parent.parent
+    return parent.parent if parent.parent != parent else parent
+
+
+def inbox_path(workspace: Path, name: str) -> Path:
+    """Reserve a path under `inbox/` for an upload called `name`.
+
+    The name is normalized (`normalize_attachment_name`: whitelist,
+    reserved-name prefix, truncation), the per-workspace inbox quota is
+    checked, and the destination is *reserved* by creating an empty
+    placeholder with `O_CREAT|O_EXCL` under the inbox dir fd. Reservation
+    is the point: two concurrent uploads of `report.pdf` used to both be
+    handed the same free path and the second install silently overwrote
+    the first. Now the loser of the race gets `report-2.pdf`. Flat rather
+    than per thread, because a thread folder per upload made the
+    workspace unreadable for the human it belongs to.
+
+    The placeholder is replaced atomically by `write_attachment` /
+    `install_download`. If the download fails before install, the caller
+    should `release_inbox_placeholder` it; a leftover is only an empty
+    file, and retention eventually sweeps it.
+    """
+    normalized = normalize_attachment_name(name)
+    inbox = workspace / INBOX_DIRNAME
+    dir_fd = _open_contained_dir_fd(workspace, inbox)
+    try:
+        usage = _inbox_usage_fd(dir_fd)
+        if usage.files + 1 > MAX_INBOX_FILES or usage.bytes >= MAX_INBOX_BYTES:
+            raise InboxQuotaExceeded(
+                f"inbox cap reached ({usage.files}/{MAX_INBOX_FILES} files, "
+                f"{usage.bytes}/{MAX_INBOX_BYTES} bytes); refusing another upload"
+            )
+        stem, dot, suffix = normalized.rpartition(".")
+        if not dot or not stem:
+            stem, suffix = normalized, ""
+        else:
+            suffix = f".{suffix}"
+        counter = 1
+        while True:
+            candidate = normalized if counter == 1 else f"{stem}-{counter}{suffix}"
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_WRONLY
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+            except FileExistsError:
+                counter += 1
+                continue
+            os.close(fd)
+            return inbox / candidate
+    finally:
+        os.close(dir_fd)
+
+
+def release_inbox_placeholder(path: Path) -> bool:
+    """Remove an `inbox_path` placeholder after a failed download.
+
+    Only an empty, single-link regular file is removed -- anything with
+    content is a real upload (or the agent's file) and is left alone.
+    Returns whether the placeholder was removed. Safe to call on a path
+    that is already gone.
+    """
+    try:
+        dir_fd = _open_contained_dir_fd(path.parent.parent, path.parent, create=False)
+    except OSError:
+        return False
+    try:
+        try:
+            info = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_nlink != 1:
+            return False
+        try:
+            os.unlink(path.name, dir_fd=dir_fd)
+        except OSError:
+            return False
+        return True
+    finally:
+        os.close(dir_fd)
 
 
 # The per-turn suggestions block the orchestrator appends to chat prompts, and
@@ -300,6 +736,17 @@ def collect_outbox(outbox: Path) -> list[Path]:
         if not stat.S_ISREG(path_stat.st_mode):
             logger.warning("outbox: refusing non-regular file %s", path.name)
             continue
+        if path_stat.st_nlink > 1:
+            # A hard link is a second name for an inode outside the outbox
+            # (a credential file, another workspace's data): uploading it
+            # would exfiltrate content the agent could not otherwise send,
+            # and lstat alone cannot tell where the other name lives.
+            logger.warning(
+                "outbox: refusing hard-linked file %s (st_nlink=%d)",
+                path.name,
+                path_stat.st_nlink,
+            )
+            continue
         files.append(path)
     collected: list[Path] = []
     for index, path in enumerate(files):
@@ -343,6 +790,8 @@ def read_attachment(path: Path) -> bytes:
         path_stat = os.fstat(fd)
         if not stat.S_ISREG(path_stat.st_mode):
             raise OSError(f"attachment is not a regular file: {path}")
+        if getattr(path_stat, "st_nlink", 1) > 1:
+            raise OSError(f"attachment is hard-linked, refusing: {path}")
         if path_stat.st_size > MAX_ATTACHMENT_BYTES:
             raise ValueError(f"attachment exceeds {MAX_ATTACHMENT_BYTES} bytes: {path}")
         chunks: list[bytes] = []
@@ -361,37 +810,228 @@ def read_attachment(path: Path) -> bytes:
         os.close(fd)
 
 
-def write_attachment(path: Path, data: bytes) -> None:
+def _is_inbox_destination(path: Path, workspace: Path | None) -> bool:
+    if path.parent.name != INBOX_DIRNAME:
+        return False
+    if workspace is None:
+        return True
+    return Path(os.path.abspath(path.parent)) == Path(
+        os.path.abspath(workspace / INBOX_DIRNAME)
+    )
+
+
+def _validate_attachment_destination(path: Path, workspace: Path | None) -> None:
+    """Refuse a destination name that did not come through normalization.
+
+    Only inbox destinations are judged: that is where sender-chosen names
+    land, and silently renaming here would desync the path the frontend
+    reports to the agent from the file on disk. `inbox_path` (or
+    `normalize_attachment_name`) is the way in; a reserved/bracketed/
+    control-carrying name arriving here is a caller bug or a bypass.
+    """
+    if not path.name or "\0" in path.name:
+        raise ValueError(f"unsafe attachment destination: {path}")
+    if _is_inbox_destination(path, workspace) and (
+        normalize_attachment_name(path.name) != path.name
+    ):
+        raise ValueError(
+            f"attachment name is not normalized: {path.name!r}; "
+            "reserve it with inbox_path() first"
+        )
+
+
+def _inbox_install_headroom(dir_fd: int, dest_name: str, incoming: int) -> int:
+    """Bytes this install may add, enforcing the inbox quota on the dir fd.
+
+    The destination placeholder `inbox_path` reserved already counts as a
+    file, and replacing an existing file only adds the size difference, so
+    both are netted out. Returns the headroom so a streaming install can
+    stop early if the source grows past what was checked.
+    """
+    usage = _inbox_usage_fd(dir_fd)
+    existing_bytes = 0
+    existing_file = False
+    try:
+        info = os.stat(dest_name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        existing_file = True
+        if stat.S_ISREG(info.st_mode):
+            existing_bytes = info.st_size
+    if usage.files + (0 if existing_file else 1) > MAX_INBOX_FILES:
+        raise InboxQuotaExceeded(
+            f"inbox file cap reached ({usage.files}/{MAX_INBOX_FILES} files); "
+            "refusing another upload"
+        )
+    headroom = MAX_INBOX_BYTES - (usage.bytes - existing_bytes)
+    if incoming > headroom:
+        raise InboxQuotaExceeded(
+            f"inbox size cap reached ({usage.bytes}/{MAX_INBOX_BYTES} bytes); "
+            "refusing another upload"
+        )
+    return headroom
+
+
+def _open_install_temp(dir_fd: int) -> tuple[int, str]:
+    """A fresh 0600 temp file inside the destination directory fd."""
+    while True:
+        temp_name = f".cotf-attach-{secrets.token_hex(8)}"
+        try:
+            fd = os.open(
+                temp_name,
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_WRONLY
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=dir_fd,
+            )
+        except FileExistsError:
+            continue
+        return fd, temp_name
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def write_attachment(path: Path, data: bytes, workspace: Path | None = None) -> None:
     """Atomically install downloaded bytes without following the destination.
 
-    Replacing a destination path is intentional: repeated uploads with the same
-    filename keep their existing behavior. `os.replace` replaces a symlink itself,
-    rather than opening its target, so an agent-created link cannot redirect the
-    write outside the workspace.
+    Fd-based throughout: the parent chain below the workspace is opened
+    component by component with `openat(O_NOFOLLOW)` (`_open_contained_dir_fd`),
+    the bytes go to an `O_EXCL` temp file in that directory fd, and the
+    install is a `renameat` within the same fd. No path is re-resolved
+    after validation, so an agent swapping `inbox/` for a symlink (or the
+    destination for a link) mid-write cannot redirect the bytes: the
+    rename replaces whatever name stands in the held directory, symlink
+    itself included, never its target.
+
+    Inbox destinations additionally enforce the per-workspace quota and
+    must carry a normalized name (see `_validate_attachment_destination`).
     """
     if len(data) > MAX_ATTACHMENT_BYTES:
         raise ValueError(f"attachment exceeds {MAX_ATTACHMENT_BYTES} bytes: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temp_path = Path(temp_name)
+    _validate_attachment_destination(path, workspace)
+    root = _attachment_root(path, workspace)
+    dir_fd = _open_contained_dir_fd(root, path.parent)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        os.chmod(temp_path, 0o600)
-        os.replace(temp_path, path)
-    except BaseException:
-        temp_path.unlink(missing_ok=True)
-        raise
+        if _is_inbox_destination(path, workspace):
+            _inbox_install_headroom(dir_fd, path.name, len(data))
+        fd, temp_name = _open_install_temp(dir_fd)
+        try:
+            try:
+                _write_all(fd, data)
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            os.replace(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_name, dir_fd=dir_fd)
+            raise
+    finally:
+        os.close(dir_fd)
 
 
-def install_download(source: Path, destination: Path) -> None:
-    """Move one downloader-created file into place without following links."""
-    source_stat = source.lstat()
-    if not stat.S_ISREG(source_stat.st_mode):
-        raise OSError(f"download is not a regular file: {source}")
-    if source_stat.st_size > MAX_ATTACHMENT_BYTES:
-        raise ValueError(f"attachment exceeds {MAX_ATTACHMENT_BYTES} bytes: {source}")
-    os.replace(source, destination)
+def install_download(
+    source: Path, destination: Path, workspace: Path | None = None
+) -> None:
+    """Move one downloader-created file into place without following links.
+
+    The source is opened once with `O_NOFOLLOW` and validated on that fd
+    (regular, single-link, within the size cap); its bytes are then
+    streamed -- bounded, with early stop -- into an `O_EXCL` temp in the
+    destination directory fd and `renameat`-installed, exactly like
+    `write_attachment`. Copying from the held fd instead of renaming the
+    source path means a source swapped for a symlink/hardlink after the
+    downloader wrote it cannot smuggle another file's content in, and a
+    cross-filesystem move needs no fallback path. The source name is
+    unlinked afterwards only if it still names the inode that was read.
+    On any refusal the source is left in place.
+    """
+    _validate_attachment_destination(destination, workspace)
+    source_fd = os.open(
+        source,
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0),
+    )
+    try:
+        source_stat = os.fstat(source_fd)
+        if not stat.S_ISREG(source_stat.st_mode):
+            raise OSError(f"download is not a regular file: {source}")
+        if source_stat.st_nlink > 1:
+            raise OSError(f"download is hard-linked, refusing: {source}")
+        if source_stat.st_size > MAX_ATTACHMENT_BYTES:
+            raise ValueError(
+                f"attachment exceeds {MAX_ATTACHMENT_BYTES} bytes: {source}"
+            )
+        root = _attachment_root(destination, workspace)
+        dir_fd = _open_contained_dir_fd(root, destination.parent)
+        try:
+            limit = MAX_ATTACHMENT_BYTES
+            if _is_inbox_destination(destination, workspace):
+                limit = min(
+                    limit,
+                    _inbox_install_headroom(
+                        dir_fd, destination.name, source_stat.st_size
+                    ),
+                )
+            fd, temp_name = _open_install_temp(dir_fd)
+            try:
+                total = 0
+                try:
+                    while True:
+                        chunk = os.read(source_fd, min(1024 * 1024, limit + 1 - total))
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > limit:
+                            if limit < MAX_ATTACHMENT_BYTES:
+                                raise InboxQuotaExceeded(
+                                    "inbox size cap reached; refusing another upload"
+                                )
+                            raise ValueError(
+                                f"attachment exceeds {MAX_ATTACHMENT_BYTES} bytes: "
+                                f"{source}"
+                            )
+                        _write_all(fd, chunk)
+                    os.fchmod(fd, 0o600)
+                finally:
+                    os.close(fd)
+                os.replace(
+                    temp_name, destination.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
+                )
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp_name, dir_fd=dir_fd)
+                raise
+        finally:
+            os.close(dir_fd)
+    finally:
+        os.close(source_fd)
+    # Best-effort source cleanup, inode-checked through its parent fd so a
+    # swapped name is never unlinked in the download's place.
+    try:
+        parent_fd = os.open(source.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            current = os.stat(source.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) == (
+                source_stat.st_dev,
+                source_stat.st_ino,
+            ):
+                os.unlink(source.name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    except OSError as exc:
+        logger.warning("install_download: could not remove %s: %s", source, exc)
 
 
 def archive_outbox(workspace: Path, files: list[Path]) -> None:
@@ -403,11 +1043,10 @@ def archive_outbox(workspace: Path, files: list[Path]) -> None:
     if not files:
         return
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    archive = workspace / OUTBOX_DIRNAME / OUTBOX_ARCHIVE / stamp
     try:
-        archive.mkdir(parents=True, exist_ok=True)
+        archive = ensure_contained_dir(workspace, OUTBOX_DIRNAME, OUTBOX_ARCHIVE, stamp)
     except OSError as exc:
-        logger.warning("outbox: cannot create archive dir %s: %s", archive, exc)
+        logger.warning("outbox: cannot create archive dir under %s: %s", workspace, exc)
         return
     for path in files:
         try:
@@ -426,6 +1065,30 @@ def _link_persona(source: Path, target: Path) -> None:
 
 # Filenames each agent CLI reads as project-level persona/instructions.
 PERSONA_FILENAMES = ("CLAUDE.md", "AGENTS.md")
+
+
+def _jail_writable_roots() -> tuple[Path, ...]:
+    """Trees a jailed turn can write: shared memory and every workspace.
+
+    A persona resolved from either is standing orders the agent can rewrite
+    for its next run, so neither the configured path nor its symlink target
+    may land there. Both spellings (lexical and resolved) are returned
+    because DATA_DIR may itself be reached through a symlink.
+    """
+    roots: list[Path] = []
+    for name in ("memory", "workspaces"):
+        roots.append(Path(os.path.normpath(DATA_DIR / name)))
+        roots.append((DATA_DIR / name).resolve())
+    return tuple(roots)
+
+
+def _in_jail_writable_tree(path: Path) -> bool:
+    lexical = Path(os.path.normpath(path if path.is_absolute() else DATA_DIR / path))
+    resolved = path.resolve()
+    return any(
+        lexical.is_relative_to(root) or resolved.is_relative_to(root)
+        for root in _jail_writable_roots()
+    )
 
 
 def _persona_path(platform: str, key: str, value: object) -> Path | None:
@@ -470,6 +1133,17 @@ def _persona_path(platform: str, key: str, value: object) -> Path | None:
             key,
             value,
             root,
+        )
+        return None
+    if _in_jail_writable_tree(path):
+        logger.error(
+            "%s.personas: `%s` -> %s is inside a jail-writable tree "
+            "(memory/ or workspaces/), where a turn could rewrite its own "
+            "standing orders; ignoring it, so this chat falls through to "
+            "its next key",
+            platform,
+            key,
+            path,
         )
         return None
     if not path.is_file():
@@ -538,11 +1212,20 @@ def ensure_persona(workspace: Path, source: Path | None = None) -> None:
     from `persona_for`. Idempotent: no-op when the link is already correct,
     replaces wrong symlinks or pre-existing files.
 
-    With nothing to link, links this function created before are removed. A stale
-    one would otherwise outlive the config entry that asked for it, leaving a chat
-    on a persona no file in DATA_DIR still names.
+    With nothing to link, whatever stands at a persona name is isolated: a
+    stale link would outlive the config entry that asked for it, and a real
+    CLAUDE.md/AGENTS.md in an agent-writable workspace is standing orders a
+    previous turn planted for the next one. Quarantined, not deleted, so
+    the content survives for the operator to inspect.
     """
     source = source or DATA_DIR / "CLAUDE.md"
+    if _in_jail_writable_tree(source):
+        logger.error(
+            "persona: %s is inside a jail-writable tree; refusing to link it",
+            source,
+        )
+        _unlink_personas(workspace)
+        return
     if not source.is_file():
         _unlink_personas(workspace)
         return
@@ -551,27 +1234,45 @@ def ensure_persona(workspace: Path, source: Path | None = None) -> None:
 
 
 def _unlink_personas(workspace: Path) -> None:
-    """Remove persona symlinks pointing into DATA_DIR. A real file at either name
-    is the agent's or the operator's own and is left alone.
-
-    Ownership is judged from where the link points, not from where that target
-    ends up. `resolve()` would follow a symlinked `personas/` out to its real
-    location, decide the link was somebody else's, and leave a chat on a persona
-    no config still names -- the exact stale link this function exists to remove.
+    """Isolate whatever stands at a persona name when no operator persona
+    applies: symlinks are unlinked (wherever they point -- a link into
+    `memory/` is exactly the planted-standing-orders shape), and a real
+    file or directory is moved under `.cotf-quarantine/` in the workspace
+    so the CLI no longer reads it as instructions but nothing is deleted.
     """
-    # Both spellings of the data root, because the two writers disagree: a per-chat
-    # link is written from the resolved root by `_persona_path`, the global one from
-    # DATA_DIR as configured by `ensure_persona`. On a host where DATA_DIR is itself
-    # reached through a symlink (/var on macOS) those are different strings for the
-    # same directory, and checking only one of them would strand the other's links.
-    roots = {DATA_DIR.resolve(), Path(os.path.normpath(DATA_DIR))}
     for filename in PERSONA_FILENAMES:
         target = workspace / filename
-        if not target.is_symlink():
+        try:
+            info = target.lstat()
+        except OSError:
             continue
-        pointed_at = Path(os.path.normpath(target.parent / os.readlink(target)))
-        if any(pointed_at.is_relative_to(root) for root in roots):
-            target.unlink()
+        try:
+            if stat.S_ISLNK(info.st_mode):
+                target.unlink()
+                logger.warning("persona: removed unconfigured persona link %s", target)
+                continue
+            quarantine = ensure_contained_dir(workspace, ".cotf-quarantine")
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            destination = unique_path(quarantine, f"{filename}.{stamp}")
+            os.replace(target, destination)
+            logger.warning(
+                "persona: quarantined unconfigured %s to %s; no operator "
+                "persona applies to this workspace",
+                target,
+                destination,
+            )
+        except OSError as exc:
+            logger.error(
+                "persona: could not isolate %s (%s); removing it so it is "
+                "not read as standing orders",
+                target,
+                exc,
+            )
+            with contextlib.suppress(OSError):
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
 
 
 STATS_MODES = ("off", "summary", "detailed")
@@ -709,6 +1410,21 @@ def build_system_prompt(
     guidance = sandbox.agent_guidance(workspace)
     if guidance:
         prompt = f"{prompt}\n\n{guidance}"
+    # P2-2 claim memory: titles of approved claims only; proposed claims and
+    # full text stay out of the prompt until an approver promotes them.
+    # Under state/, not memory/: memory/ is granted read-write to jailed
+    # turns, so claims there could be forged by the agent they describe.
+    # state/ is denied to the jail on both platforms.
+    claims_root = DATA_DIR / "state" / "claims"
+    if claims_root.is_dir():
+        try:
+            from claude_on_the_fly.claims import ClaimStore
+
+            index = ClaimStore(claims_root).render_index()
+        except Exception:
+            index = ""
+        if index.strip():
+            prompt = f"{prompt}\n\nApproved memory claims (titles):\n{index}"
     return prompt
 
 
@@ -1663,7 +2379,7 @@ async def cached_skills(
 # override safe: the answer travels as an argument, so two jobs interleaved in
 # one process cannot read each other's.
 
-_BACKENDS = ("claude", "codex")
+_BACKENDS = ("claude", "codex", "stub")
 _MODES = ("native", "ollama", "pty")
 
 
@@ -1902,7 +2618,37 @@ def resolve_profile(name: str | None = None) -> AgentProfile:
     ).lower()
     if backend not in _BACKENDS:
         raise ValueError(
-            f"Unknown AGENT_BACKEND: {backend!r} (supported: claude, codex)"
+            f"Unknown AGENT_BACKEND: {backend!r} (supported: claude, codex, stub)"
+        )
+
+    if backend == "stub":
+        # Production gate: scripted replies must never serve real traffic
+        # because a test config was copied. Explicit COTF_ALLOW_STUB=1, or
+        # running under pytest, is required.
+        from claude_on_the_fly.backends.stub import stub_allowed
+
+        if not stub_allowed():
+            raise ValueError(
+                "agent.backend=stub is refused outside tests: set "
+                "COTF_ALLOW_STUB=1 to opt in explicitly, or choose a real "
+                "backend (claude, codex)"
+            )
+        # The stub has no CLI, no mode, and no account: native only, and a
+        # non-native mode is a config error rather than a silent ignore.
+        stub_block = overlay.get("stub")
+        stub_mode = _overlay_str(
+            stub_block, "mode", f"{where}.stub", settings.get("STUB_MODE", "native")
+        ).lower()
+        if stub_mode != "native":
+            raise ValueError(f"Unknown STUB_MODE: {stub_mode!r} (supported: native)")
+        return AgentProfile(
+            backend="stub",
+            mode="native",
+            model=_overlay_str(
+                stub_block, "model", f"{where}.stub", settings.get("STUB_MODEL", "stub")
+            ).strip()
+            or "stub",
+            effort="",
         )
 
     block = overlay.get(backend)
@@ -1976,9 +2722,17 @@ def get_backend(profile: AgentProfile | None = None) -> AgentBackend:
     """
     from claude_on_the_fly import accounts
 
-    resolved = accounts.resolve_profile(
-        profile if profile is not None else resolve_profile()
-    )
+    base = profile if profile is not None else resolve_profile()
+    if base.backend == "stub":
+        # Gate here as well as in resolve_profile/StubBackend: a profile
+        # built by hand and passed in never went through resolve_profile.
+        # No account, no credential, no CLI: account routing must never
+        # demand a profile for a backend that cannot spend anything.
+        from claude_on_the_fly.backends.stub import require_stub_allowed
+
+        require_stub_allowed()
+        return _build_stub_backend(base)
+    resolved = accounts.resolve_profile(base)
     if resolved.backend == "claude":
         return _build_claude_backend(resolved)
     return _build_codex_backend(resolved)
@@ -2022,9 +2776,13 @@ def resolve_session_log(workspace: Path, session_uuid: str) -> Path | None:
     """
     from claude_on_the_fly.backends.claude import ClaudeBackend
     from claude_on_the_fly.backends.codex import CodexBackend
+    from claude_on_the_fly.backends.stub import StubBackend
 
-    for build in (ClaudeBackend, CodexBackend):
+    for build in (StubBackend, ClaudeBackend, CodexBackend):
         try:
+            # StubBackend construction is gated (refused outside tests
+            # without COTF_ALLOW_STUB=1); that refusal just means no stub
+            # session log is visible to this process, not an error.
             path = build().session_log_path(workspace, session_uuid)
         except Exception:
             continue
@@ -2114,6 +2872,12 @@ def _build_claude_backend(profile: AgentProfile) -> AgentBackend:
     )
 
 
+def _build_stub_backend(profile: AgentProfile) -> AgentBackend:
+    from claude_on_the_fly.backends.stub import StubBackend
+
+    return StubBackend(model=profile.model)
+
+
 def _build_codex_backend(profile: AgentProfile) -> AgentBackend:
     from claude_on_the_fly.backends.codex import CodexBackend
 
@@ -2124,6 +2888,144 @@ def _build_codex_backend(profile: AgentProfile) -> AgentBackend:
     return CodexBackend(
         pty=profile.mode == "pty", model=profile.model, effort=profile.effort
     )
+
+
+_TURN_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
+
+
+def _turn_limit() -> int | None:
+    """Configured concurrent-turn cap. Unset = unlimited (legacy).
+
+    An explicit limit <= 0 is an error, not a synonym for unlimited: a typo
+    that silently removes the cap is how a daemon ends up hosting unbounded
+    concurrent CLIs. Omit the key for unlimited.
+    """
+    raw = settings.get("COTF_MAX_CONCURRENT_TURNS", "").strip()
+    if not raw:
+        return None
+    try:
+        limit = int(raw)
+    except ValueError:
+        raise settings.SettingsError(
+            f"limits.max_concurrent_turns must be an integer, got {raw!r}"
+        ) from None
+    if limit <= 0:
+        raise settings.SettingsError(
+            f"limits.max_concurrent_turns must be a positive integer, got "
+            f"{limit}; omit the key for unlimited concurrency"
+        )
+    return limit
+
+
+def _turn_semaphore(limit: int | None = None) -> asyncio.Semaphore | None:
+    """This process's share of the concurrent-turn cap (P2-4).
+
+    The semaphore alone was the whole cap, which made the limit per-daemon:
+    chat daemon + jobs worker + a second daemon each allowed `limit` turns.
+    It is now the first of two layers -- it keeps in-process queue order --
+    and `_acquire_turn_slot` takes a cross-process slot from
+    `limits.CrossProcessLimiter` underneath it, which is the layer that
+    actually bounds the machine-wide total.
+    """
+    if limit is None:
+        limit = _turn_limit()
+        if limit is None:
+            return None
+    if limit not in _TURN_SEMAPHORES:
+        _TURN_SEMAPHORES[limit] = asyncio.Semaphore(limit)
+    return _TURN_SEMAPHORES[limit]
+
+
+@dataclass
+class _TurnSlot:
+    """A held turn slot: the in-process semaphore plus the shared lease."""
+
+    semaphore: asyncio.Semaphore
+    lease: limits.SlotLease
+
+    async def release(self) -> None:
+        # Shared lease first, so the freed capacity is visible to other
+        # processes before a local waiter wakes and queues for it. A lease
+        # release failure (corrupt shared state) must not mask the turn's
+        # own result or error, and the semaphore is released either way.
+        try:
+            await self.lease.release_async()
+        except limits.LimitsError:
+            logger.exception(
+                "could not release the shared turn-limit slot; it stays "
+                "recorded until this process exits or the state is fixed"
+            )
+        finally:
+            self.semaphore.release()
+
+
+def _validate_timeout(timeout: float | None, where: str) -> float | None:
+    """A timeout must be finite and positive when given.
+
+    `inf`/`nan`/negative values used to flow into wait_for and backend
+    deadlines, where nan compares false against everything and a negative
+    value behaves as already-expired in some paths and unlimited in others.
+    None stays allowed: it is the documented "no caller deadline" shape.
+    """
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise settings.SettingsError(
+            f"{where} must be a finite positive number of seconds, got {timeout!r}"
+        )
+    return float(timeout)
+
+
+async def _acquire_turn_slot(timeout: float | None) -> _TurnSlot | None:
+    """Take a concurrency slot, waiting at most `timeout` in the queue.
+
+    An unbounded queue wait meant a turn could sit behind the semaphore
+    forever -- past its own timeout, which only starts once it runs. The
+    queue cap equals the turn timeout (DEFAULT_TIMEOUT when the caller set
+    no deadline), and it budgets both layers together: first this process's
+    semaphore, then the cross-process slot shared with the jobs worker and
+    any sibling daemon (see `limits`). Unset limit = no slot, no state
+    file, legacy unlimited behaviour. Corrupt shared state raises
+    `limits.LimitsError` -- the turn is refused rather than run uncapped.
+    """
+    limit = _turn_limit()
+    if limit is None:
+        return None
+    semaphore = _turn_semaphore(limit)
+    assert semaphore is not None
+    wait = timeout if timeout is not None else DEFAULT_TIMEOUT
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait
+
+    def queue_timeout() -> TimeoutError:
+        return TimeoutError(
+            f"turn waited {wait:.0f}s for a concurrency slot "
+            "(limits.max_concurrent_turns) and gave up"
+        )
+
+    try:
+        await asyncio.wait_for(
+            semaphore.acquire(), timeout=max(0.0, deadline - loop.time())
+        )
+    except TimeoutError:
+        raise queue_timeout() from None
+    # DATA_DIR is read at call time, not captured: frontends and tests
+    # redirect the module global, and the shared state must follow it.
+    limiter = limits.CrossProcessLimiter(
+        limit, state_dir=limits.default_state_dir(DATA_DIR)
+    )
+    try:
+        lease = await limiter.acquire_async(timeout=max(0.0, deadline - loop.time()))
+    except limits.LimitsTimeoutError:
+        semaphore.release()
+        raise queue_timeout() from None
+    except BaseException:
+        # Corrupt state (LimitsError) or cancellation: the local slot goes
+        # back either way. acquire_async itself guarantees a cancelled
+        # waiter leaks no shared slot.
+        semaphore.release()
+        raise
+    return _TurnSlot(semaphore=semaphore, lease=lease)
 
 
 async def run(
@@ -2138,9 +3040,62 @@ async def run(
     profile: AgentProfile | None = None,
     facts: dict[str, str] | None = None,
 ) -> Response:
+    if timeout is None:
+        raw_timeout = settings.get("COTF_TURN_TIMEOUT_SECONDS", "").strip()
+        if raw_timeout:
+            try:
+                timeout = float(raw_timeout)
+            except ValueError:
+                raise settings.SettingsError(
+                    f"limits.turn_timeout_seconds must be a number, got {raw_timeout!r}"
+                ) from None
+    timeout = _validate_timeout(timeout, "limits.turn_timeout_seconds")
+    slot = await _acquire_turn_slot(timeout)
+    try:
+        return await _run_inner(
+            workspace,
+            session_uuid,
+            prompt,
+            platform,
+            user_name,
+            channel_context,
+            timeout,
+            nudge_prompt,
+            profile,
+            facts,
+        )
+    finally:
+        if slot is not None:
+            await slot.release()
+
+
+async def _run_inner(
+    workspace: Path,
+    session_uuid: str,
+    prompt: str,
+    platform: str,
+    user_name: str = "unknown",
+    channel_context: str = "dm",
+    timeout: float | None = DEFAULT_TIMEOUT,
+    nudge_prompt: str | None = None,
+    profile: AgentProfile | None = None,
+    facts: dict[str, str] | None = None,
+) -> Response:
     from claude_on_the_fly import account_fallback, accounts
 
     original = profile if profile is not None else resolve_profile()
+    if original.backend == "stub":
+        return await get_backend(original).run(
+            workspace,
+            session_uuid,
+            prompt,
+            platform,
+            user_name=user_name,
+            channel_context=channel_context,
+            timeout=timeout,
+            nudge_prompt=nudge_prompt,
+            facts=facts,
+        )
     resolved = accounts.resolve_profile(original)
     if original.account is None:
         saved = accounts.saved_selection(platform, session_uuid, original.backend)
@@ -2190,14 +3145,33 @@ async def compact(
     """
     from claude_on_the_fly import accounts
 
-    resolved = accounts.resolve_profile(
-        profile if profile is not None else resolve_profile()
-    )
-    account = accounts.for_profile(resolved)
-    with accounts.use(account, mode=resolved.mode):
-        accounts.prepare(workspace)
-        backend = get_backend(resolved)
-        compactor = getattr(backend, "compact", None)
-        if compactor is None:
-            return None
-        return await compactor(workspace, session_uuid, timeout=timeout)
+    timeout = _validate_timeout(timeout, "compact timeout")
+    # Compaction is a model turn too: it takes a concurrency slot (with the
+    # same queue cap) instead of running beside the cap, and the timeout is
+    # enforced here as a backstop even if a backend ignores its deadline.
+    slot = await _acquire_turn_slot(timeout if timeout is not None else COMPACT_TIMEOUT)
+    try:
+        base = profile if profile is not None else resolve_profile()
+        if base.backend == "stub":
+            compacting = get_backend(base).compact(
+                workspace, session_uuid, timeout=timeout
+            )
+        else:
+            resolved = accounts.resolve_profile(base)
+            account = accounts.for_profile(resolved)
+            with accounts.use(account, mode=resolved.mode):
+                accounts.prepare(workspace)
+                backend = get_backend(resolved)
+                compactor = getattr(backend, "compact", None)
+                if compactor is None:
+                    return None
+                compacting = compactor(workspace, session_uuid, timeout=timeout)
+                if timeout is not None:
+                    return await asyncio.wait_for(compacting, timeout=timeout)
+                return await compacting
+        if timeout is not None:
+            return await asyncio.wait_for(compacting, timeout=timeout)
+        return await compacting
+    finally:
+        if slot is not None:
+            await slot.release()

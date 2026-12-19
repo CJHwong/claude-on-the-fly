@@ -24,12 +24,15 @@ API key in the macOS keychain:
 security add-generic-password -a "$USER" -s cotf-anthropic -w "<key>" -U
 ```
 
-The broker supports injectable API-key authentication. OAuth limitations are listed in
+The broker supports injectable API-key authentication. Claude subscription
+OAuth is not supported for this project (see README); the full stance is in
 the [security model](../explanation/security-model.md#authentication-boundaries).
 
 ## 3. Configure one operator and the safe modes
 
-Start once to seed `~/.claude-on-the-fly/config.yaml`, then edit it:
+Start once to seed `~/.claude-on-the-fly/config.yaml` — a new install is seeded
+gated (`sandbox.mode: env`, `permissions.mode: ask`, taint and policy
+enforcing) — then edit it to name yourself:
 
 ```yaml
 sandbox:
@@ -41,6 +44,7 @@ permissions:
 
 slack:
   allowed_senders: [U_YOUR_SLACK_ID]
+  approvers: [U_YOUR_SLACK_ID]
 ```
 
 `env` removes credentials from the agent process on every platform. On macOS, switch
@@ -53,8 +57,11 @@ uv run claude-tui
 ```
 
 Press `d` for doctor. Fix blocking failures before starting Slack. Install tmux: with
-Claude pty, approvals cannot drive the fallback script backend, and with any backend the
-dashboard's live view shows the agent's live terminal instead of a transcript tail.
+Claude pty, approvals cannot drive the fallback script backend — and under
+`sandbox.mode: jail` that fallback is what a jailed claude-pty turn gets,
+because the shared tmux socket is not granted into the jail, so use the native
+backend for jailed approvals. With any hosted backend the dashboard's live
+view shows the agent's live terminal instead of a transcript tail.
 
 ## 5. Start and verify
 

@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import stat
 from contextlib import suppress
@@ -181,7 +182,23 @@ def ensure_home(workspace: Path, shared: Path | None = None) -> Path:
     # codex writing files inside a directory that already exists. True of the shared
     # home too: the boundary decides which home a turn gets, not whether the
     # directory codex is about to write into is there.
-    (home / "sessions").mkdir(parents=True, exist_ok=True)
+    sessions = home / "sessions"
+    if sessions.is_symlink() and not selected:
+        # The home is writable by the jailed turn; a sessions symlink would
+        # redirect rollout writes (and later reads) outside this thread.
+        # The selected-account link above is the exception: it was just
+        # validated (or repointed) to the canonical workspace history,
+        # and removing it would split history per account.
+        sessions.unlink()
+    sessions.mkdir(parents=True, exist_ok=True)
+    if sessions.is_symlink() and not selected:
+        # Planted between the unlink above and the mkdir (which
+        # follows a link to a directory): rollout writes would land
+        # wherever it points. Refuse the spawn rather than repair
+        # silently a second time.
+        raise RuntimeError(
+            f"Codex sessions path became a symlink during ensure: {sessions}"
+        )
     if not sandbox.scoped_sessions() and not selected:
         # `home` is the operator's own shared tree here, so there is nothing to link:
         # every entry is already in place, and linking one onto itself would replace
@@ -195,11 +212,25 @@ def ensure_home(workspace: Path, shared: Path | None = None) -> Path:
     # shared tree the jail denies resolves the same way, so the two cannot disagree.
     base_home = envfile.codex_home(envfile.daemon_environment())
     source_root = base_home if shared is None else shared
+    if shared is None and sandbox.mode() == "jail":
+        # The jail's mount sources include these under the operator codex home.
+        # Create them before the link loop: a fresh CODEX_HOME gains `plugins/`
+        # when the jail wraps, and a link skipped now because the target was
+        # absent would fail the pre-spawn check once the target exists.
+        for name in sandbox._CODEX_RUNTIME_WRITE_DIRS:
+            (source_root / name).mkdir(parents=True, exist_ok=True)
     for name in _SHARED_ENTRIES:
         credential_root = account.source_home if selected else source_root
         root = credential_root if name == "auth.json" else source_root
         link, target = home / name, root / name
         if not target.exists():
+            # No operator entry to link, so anything standing at the name
+            # was planted by a previous turn in this writable home: a real
+            # config.toml/AGENTS.md/hooks.json (or a link to one in memory/)
+            # is standing orders for the next run. Clear it rather than
+            # leaving the absence of an operator file as the opening.
+            if link.is_symlink() or link.exists():
+                _clear_link_site(link)
             continue
         if link.is_symlink():
             if link.readlink() == target:
@@ -225,7 +256,118 @@ def ensure_home(workspace: Path, shared: Path | None = None) -> Path:
             logger.warning("codex: cannot link %s -> %s: %s", link, target, exc)
     for name in _SHARED_MERGED:
         _merge_shared_dir(home / name, source_root / name)
+    if not verify_home(workspace, shared=shared):
+        # A link/sessions swap landed while ensure was building (the
+        # home is writable by the previous turn), or a planted entry
+        # could not be cleared. Logged loudly here; the backend's
+        # pre-spawn verify_home is what refuses to run codex under
+        # standing orders the operator never wrote. ensure itself
+        # keeps its repair-and-report contract for non-spawn callers.
+        logger.error(
+            "codex: home %s failed link verification after ensure; "
+            "the pre-spawn check will refuse this home",
+            home,
+        )
     return home
+
+
+def verify_home(workspace: Path, shared: Path | None = None) -> bool:
+    """Re-check the home's links/sessions exactly as ensure left them.
+
+    Called at the end of `ensure_home` and again by the backend
+    immediately before spawn: between ensure and exec, sandbox wrap
+    and env building take time, and the home is writable by a
+    lingering previous turn. A swapped config/AGENTS/hooks link, a
+    planted real file where a link belongs, or a sessions symlink
+    redirecting rollouts all read as False here. Read-only: repair
+    is ensure's job, refusal is the caller's.
+    """
+    from claude_on_the_fly import accounts, envfile, sandbox
+
+    account = accounts.current()
+    selected = account is not None and account.backend == "codex"
+    home = home_dir(workspace)
+    sessions = home / "sessions"
+    if selected:
+        shared_sessions = HOMES_DIR / _home_key(workspace) / "sessions"
+        if not sessions.is_symlink() or os.path.realpath(sessions) != os.path.realpath(
+            shared_sessions
+        ):
+            logger.warning("codex: sessions link verification failed: %s", sessions)
+            return False
+    elif sessions.is_symlink() or not sessions.is_dir():
+        logger.warning("codex: sessions verification failed: %s", sessions)
+        return False
+    if not sandbox.scoped_sessions() and not selected:
+        return True
+    if home.is_symlink() or not home.is_dir():
+        logger.warning("codex: home verification failed: %s", home)
+        return False
+    base_home = envfile.codex_home(envfile.daemon_environment())
+    source_root = base_home if shared is None else shared
+    for name in _SHARED_ENTRIES:
+        credential_root = account.source_home if selected else source_root
+        root = credential_root if name == "auth.json" else source_root
+        link, target = home / name, root / name
+        if not target.exists():
+            if link.is_symlink() or link.exists():
+                # One legitimate real file: the hosted arm's trust
+                # stanza in config.toml, written by the daemon after
+                # ensure when the operator has no shared config.
+                # Only trust stanzas, nothing else -- a planted
+                # model/hooks config still refuses.
+                if name == "config.toml" and _is_trust_only_config(link):
+                    continue
+                logger.warning("codex: planted %s where no shared entry exists", link)
+                return False
+            continue
+        if not link.is_symlink() or os.path.realpath(link) != os.path.realpath(target):
+            logger.warning(
+                "codex: shared link verification failed: %s -> %s", link, target
+            )
+            return False
+    for name in _SHARED_MERGED:
+        local, shared_dir = home / name, source_root / name
+        if local.is_symlink() or not local.is_dir():
+            logger.warning("codex: merged dir verification failed: %s", local)
+            return False
+        for entry in _safe_iterdir(shared_dir):
+            if entry.name.startswith("."):
+                continue
+            link = local / entry.name
+            if not link.is_symlink() or link.readlink() != entry:
+                logger.warning(
+                    "codex: merged link verification failed: %s -> %s", link, entry
+                )
+                return False
+    return True
+
+
+def _is_trust_only_config(path: Path) -> bool:
+    """Whether `path` is a real config.toml holding only trust stanzas."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            chunks = []
+            while chunk := os.read(fd, 65536):
+                chunks.append(chunk)
+            text = b"".join(chunks).decode("utf-8")
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeDecodeError):
+        return False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if re.fullmatch(r'\[projects\."(?:[^"\\]|\\.)*"\]', stripped):
+            continue
+        if re.fullmatch(r'trust_level\s*=\s*"trusted"', stripped):
+            continue
+        return False
+    return True
 
 
 def _clear_link_site(link: Path) -> bool:
@@ -312,34 +454,107 @@ def _merge_shared_dir(local: Path, shared: Path) -> None:
     created itself are left alone: the operator's set and codex's own set live side
     by side, and only a name collision has to be decided, which the shared entry
     wins for the same reason it wins in `ensure_home`.
+
+    All local operations are dir_fd-relative (TOCTOU): `local` is
+    opened once with O_NOFOLLOW and every stat/readlink/unlink/symlink
+    names an entry inside that pinned directory, so swapping `local`
+    itself for a symlink mid-merge cannot redirect link creation
+    into another tree. The shared side is likewise listed through a
+    pinned fd (following the operator's own link to it, if any).
     """
+    if local.is_symlink() and not _clear_link_site(local):
+        return
     local.mkdir(parents=True, exist_ok=True)
-    for entry in _safe_iterdir(shared):
-        # Dot-entries are codex's own state, not operator skills: it keeps a
-        # `skills/.system/` tree of built-in skills and writes into it. Linking that
-        # at the shared, write-denied path left codex unable to create its own
-        # system skills -- measured as "cannot create .../skills/.system/marker"
-        # inside a real jail, while an ordinary skill linked and read fine. Each
-        # thread gets its own, which is also the right blast radius for something
-        # the agent can write.
-        if entry.name.startswith("."):
-            continue
-        link = local / entry.name
-        if link.is_symlink():
-            if link.readlink() == entry:
-                continue
-            if not _clear_link_site(link):
-                continue
-        elif link.exists():
-            # Unlike `ensure_home`, a real entry here is codex's own and stays:
-            # it may hold state the agent created on purpose, and `skills/` is a
-            # directory codex writes into rather than an execution-control file
-            # the operator owns.
-            continue
+    try:
+        local_fd = os.open(
+            local,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError as exc:
+        logger.warning("codex: cannot open merged dir %s: %s", local, exc)
+        return
+    try:
         try:
-            link.symlink_to(entry)
-        except OSError as exc:
-            logger.warning("codex: cannot link %s -> %s: %s", link, entry, exc)
+            shared_fd = os.open(shared, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError:
+            return  # no shared dir: nothing to merge
+        try:
+            names = sorted(os.listdir(shared_fd))
+        finally:
+            os.close(shared_fd)
+        for name in names:
+            # Dot-entries are codex's own state, not operator skills: it keeps a
+            # `skills/.system/` tree of built-in skills and writes into it. Linking that
+            # at the shared, write-denied path left codex unable to create its own
+            # system skills -- measured as "cannot create .../skills/.system/marker"
+            # inside a real jail, while an ordinary skill linked and read fine. Each
+            # thread gets its own, which is also the right blast radius for something
+            # the agent can write.
+            if name.startswith(".") or "/" in name or name in ("", ".", ".."):
+                continue
+            entry = shared / name
+            try:
+                info = os.stat(name, dir_fd=local_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                info = None
+            except OSError:
+                continue
+            if info is not None and stat.S_ISLNK(info.st_mode):
+                if os.readlink(name, dir_fd=local_fd) == str(entry):
+                    continue
+                try:
+                    os.unlink(name, dir_fd=local_fd)
+                except OSError as exc:
+                    # Same contract as the other link sites: a stale link
+                    # that cannot be cleared is reported and left for
+                    # verify_home to refuse, not raised out of ensure --
+                    # one stuck skill must not take the whole home down.
+                    logger.warning(
+                        "codex: cannot clear %s for the shared link: %s",
+                        local / name,
+                        exc,
+                    )
+                    continue
+            elif info is not None:
+                # A real entry shadowing an operator skill is removed: the
+                # operator's skill wins the name, or a turn could plant a
+                # same-named skill in its writable home and shadow the
+                # operator's instructions on every later run. Entries with no
+                # operator namesake (codex's own state) are untouched.
+                if not _clear_link_site(local / name):
+                    continue
+                # The path-based clear must have emptied the pinned
+                # directory's entry, not a swapped namesake.
+                try:
+                    os.stat(name, dir_fd=local_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    logger.warning(
+                        "codex: merged entry %s reappeared during clear; skipping",
+                        local / name,
+                    )
+                    continue
+            try:
+                os.symlink(str(entry), name, dir_fd=local_fd)
+            except FileExistsError:
+                # Planted between the stat and the symlink. Accept
+                # only if it is exactly the link we meant to make.
+                try:
+                    if os.readlink(name, dir_fd=local_fd) != str(entry):
+                        logger.warning(
+                            "codex: merged entry %s was planted during merge; "
+                            "leaving it for verify_home to refuse",
+                            local / name,
+                        )
+                except OSError:
+                    pass
+            except OSError as exc:
+                logger.warning(
+                    "codex: cannot link %s -> %s: %s", local / name, entry, exc
+                )
+    finally:
+        os.close(local_fd)
 
 
 def _mapping_key(workspace: Path, session_uuid: str) -> str:
@@ -399,7 +614,10 @@ def adopt_rollout(workspace: Path, thread_id: str, shared: Path | None = None) -
         if account is not None and account.backend == "codex"
         else home_dir(workspace)
     )
-    if any(home.glob(pattern)):
+    if any(
+        candidate.is_file() and not candidate.is_symlink()
+        for candidate in home.glob(pattern)
+    ):
         return True
     source_root = (
         envfile.codex_home(envfile.daemon_environment()) if shared is None else shared
@@ -410,14 +628,95 @@ def adopt_rollout(workspace: Path, thread_id: str, shared: Path | None = None) -
         return False
     origin = found[-1]
     destination = home / origin.relative_to(source_root)
-    temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
     try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(origin, temporary)
-        os.replace(temporary, destination)
+        # Parent chain created component-wise without following
+        # links: the home is agent-writable, and a planted
+        # sessions/<date> symlink would otherwise carry the copy
+        # (and the replace) outside this thread's home.
+        home.mkdir(parents=True, exist_ok=True)
+        if home.is_symlink() or not home.is_dir():
+            raise OSError(f"codex home {home} is not a real directory")
+        parent = home
+        for part in destination.parent.relative_to(home).parts:
+            parent = parent / part
+            try:
+                parent.mkdir()
+            except FileExistsError:
+                # The one legitimate link in the chain: a selected
+                # account's sessions/ points at the workspace's
+                # canonical history (ensure_home made and verified
+                # it). Any other link is a planted redirect.
+                selected_sessions = (
+                    part == "sessions"
+                    and account is not None
+                    and account.backend == "codex"
+                    and parent.is_symlink()
+                    and parent.readlink()
+                    == HOMES_DIR / _home_key(workspace) / "sessions"
+                )
+                if not selected_sessions and (
+                    parent.is_symlink() or not parent.is_dir()
+                ):
+                    raise OSError(
+                        f"rollout parent {parent} is not a real directory"
+                    ) from None
+        parent_fd = os.open(
+            destination.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            # Origin opened O_NOFOLLOW and identity-checked: a
+            # rollout swapped for a link must not be copied in as
+            # this thread's history.
+            origin_fd = os.open(origin, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if not stat.S_ISREG(os.fstat(origin_fd).st_mode):
+                    raise OSError(f"rollout {origin} is not a regular file")
+                # mkstemp-equivalent inside the pinned parent:
+                # O_CREAT|O_EXCL|O_NOFOLLOW under an unpredictable
+                # name, 0600, renamed dir_fd-relative onto the
+                # destination (replacing any planted link itself).
+                for _attempt in range(16):
+                    temporary = f".{destination.name}.{secrets.token_hex(8)}.tmp"
+                    try:
+                        temp_fd = os.open(
+                            temporary,
+                            os.O_WRONLY
+                            | os.O_CREAT
+                            | os.O_EXCL
+                            | getattr(os, "O_NOFOLLOW", 0),
+                            0o600,
+                            dir_fd=parent_fd,
+                        )
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    raise OSError("cannot stage adopted rollout")
+                try:
+                    while chunk := os.read(origin_fd, 1024 * 1024):
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(temp_fd, view)
+                            view = view[written:]
+                    os.fsync(temp_fd)
+                except BaseException:
+                    with suppress(OSError):
+                        os.unlink(temporary, dir_fd=parent_fd)
+                    raise
+                finally:
+                    os.close(temp_fd)
+            finally:
+                os.close(origin_fd)
+            os.replace(
+                temporary,
+                destination.name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+            )
+        finally:
+            os.close(parent_fd)
     except OSError as exc:
-        with suppress(OSError):
-            temporary.unlink()
         logger.warning("codex: cannot adopt rollout %s: %s", origin, exc)
         return False
     logger.info("codex: adopted rollout %s into %s", origin.name, destination.parent)

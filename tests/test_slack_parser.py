@@ -939,9 +939,16 @@ class TestBotPolicy:
             ({"audit_dropped_events": "yes"}, "must be true or false"),
         ],
     )
-    def test_invalid_policy_is_ignored_visibly(self, raw, message, caplog):
+    def test_invalid_policy_drops_visibly(self, raw, message, caplog):
+        """Fail-closed: a present-but-invalid policy drops, never widens back
+        into the unrestricted trusted-bot bypass."""
         with caplog.at_level("ERROR", logger="claude_on_the_fly.slack"):
-            assert _parse_bot_policy("B1", raw) is None
+            policy = _parse_bot_policy("B1", raw)
+        assert policy is not None
+        assert _bot_policy_decision(policy, text="anything", user_id="U1") == (
+            False,
+            "invalid_policy",
+        )
         assert message in caplog.text
 
     def test_operator_patterns_are_compiled_in_order(self):
@@ -1200,7 +1207,7 @@ class TestIngestEventTrustedBot:
             await fe._ingest_event(event)
 
         fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
-        assert event["ts"] in fe._processed_ts
+        assert f"{event['channel']}:{event['ts']}" in fe._processed_ts
         assert fe._sessions == {}
         assert fe._active_channels[event["channel"]] == event["ts"]
         assert fe._channel_types[event["channel"]] == event["channel_type"]
@@ -1278,13 +1285,13 @@ class TestIngestEventTrustedBot:
         fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
         assert "reason=unmatched" in caplog.text
 
-    async def test_invalid_policy_preserves_existing_trusted_bot_behavior(self):
+    async def test_invalid_policy_drops_the_trusted_bot_event(self):
         fe = _make_frontend(
             allowed_bot_ids={"B07JPABE2"},
             bot_policies={"B07JPABE2": {"mode": "typo"}},
         )
         await fe._ingest_event(_bot_event())
-        fe._on_message.assert_awaited_once()  # type: ignore[union-attr]
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
 
     async def test_trusted_bot_sender_comes_from_username(self):
         fe = _make_frontend(allowed_bot_ids={"B07JPABE2"})

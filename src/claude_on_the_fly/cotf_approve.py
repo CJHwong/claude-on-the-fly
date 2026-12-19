@@ -19,8 +19,10 @@ timeout, malformed JSON back: every one of them denies. A shim that failed open
 would turn any daemon hiccup into an ungated turn, which is precisely the state
 the operator switched approvals on to avoid.
 
-Runs inside the sandbox, so it holds no credential and knows nothing except the
-loopback URL it was given.
+Runs inside the sandbox, so the only credential it holds is the per-session
+approval token the daemon handed it for this session (see `_endpoint`): enough
+to prove a request came from this session's shim rather than from some other
+local process that found the loopback port, and worthless for anything else.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # Env the daemon sets when it spawns the backend. Absent means "not configured",
@@ -39,6 +42,14 @@ ENDPOINT_ENV = "COTF_APPROVE_URL"
 # nothing is waiting on the answer here: claude is parked on its own dialog, and the
 # daemon types the reply into the pane out of band.
 NOTIFY_ENV = "COTF_APPROVE_NOTIFY_URL"
+
+# Per-session bearer token for the approval service, and the header it rides in.
+# The daemon may deliver it in this env var, or embedded as the first path
+# segment of the endpoint URL (`/<token>/decide`) when the spawn plumbing only
+# carries the two URL vars above; `_endpoint` accepts either and always sends
+# the header form, so the token never has to stay in a URL that might be logged.
+TOKEN_ENV = "COTF_APPROVE_TOKEN"
+TOKEN_HEADER = "X-COTF-Approve-Token"
 
 # Bounded because the caller is holding a turn open. The daemon runs its own,
 # longer operator timeout and answers before this fires; this only catches a
@@ -55,18 +66,45 @@ TOOL_NAME = "approve"
 TOOL_DESCRIPTION = "Ask the operator whether this tool call may proceed."
 
 
+def _endpoint(env_name: str) -> tuple[str, dict[str, str]] | None:
+    """(url, headers) for one approval endpoint, or None when no URL is set.
+
+    A token embedded in the URL path is moved into the header and stripped from
+    the path before anything is sent: URLs end up in logs and error messages in
+    ways headers do not.
+
+    No token in either form still sends, headerless. The service answers 403
+    and logs it, which is the record an operator needs; refusing locally would
+    turn the same wiring break into a message only the agent ever sees.
+    """
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return None
+    parts = urllib.parse.urlsplit(raw)
+    segments = [segment for segment in parts.path.split("/") if segment]
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    if len(segments) == 2 and segments[1] in ("decide", "notify"):
+        token = token or segments[0]
+        parts = parts._replace(path=f"/{segments[1]}")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers[TOKEN_HEADER] = token
+    return urllib.parse.urlunsplit(parts), headers
+
+
 def _ask(payload: dict) -> tuple[bool, str]:
     """POST a decision request. Returns (allowed, message); every failure denies."""
-    endpoint = os.environ.get(ENDPOINT_ENV, "").strip()
-    if not endpoint:
+    resolved = _endpoint(ENDPOINT_ENV)
+    if resolved is None:
         # Denying is the only safe reading. This shim is only on PATH because the
         # operator turned approvals on, so a missing endpoint means the wiring
         # broke, not that everything is permitted.
         return False, f"approvals are enabled but {ENDPOINT_ENV} is not set"
+    endpoint, headers = resolved
     request = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:
@@ -78,6 +116,16 @@ def _ask(payload: dict) -> tuple[bool, str]:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             answer = json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            # Named, not folded into "could not reach": a 403 here means the
+            # session token did not arrive or did not match, which is a wiring
+            # break the operator can fix, not a denial they issued.
+            return False, (
+                "the approval service refused this session's token, so the call "
+                "was not approved; the approval wiring is broken"
+            )
+        return False, f"could not reach the operator (HTTP {exc.code})"
     except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
         return False, f"could not reach the operator ({exc.__class__.__name__})"
     if not isinstance(answer, dict):
@@ -99,9 +147,10 @@ def run_notify(stdin_text: str) -> str:
     task-complete notifications, and relaying those would have the daemon hunting for
     a dialog that was never drawn.
     """
-    endpoint = os.environ.get(NOTIFY_ENV, "").strip()
-    if not endpoint:
+    resolved = _endpoint(NOTIFY_ENV)
+    if resolved is None:
         return ""
+    endpoint, headers = resolved
     try:
         event = json.loads(stdin_text or "{}")
         if not isinstance(event, dict):
@@ -116,7 +165,7 @@ def run_notify(stdin_text: str) -> str:
                     "transcript_path": str(event.get("transcript_path") or ""),
                 }
             ).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=30):

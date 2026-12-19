@@ -241,7 +241,7 @@ class TestSendChunked:
             sent_text = call.kwargs.get("text", call.args[0] if call.args else "")
             assert len(sent_text) <= MAX_MESSAGE_LENGTH
 
-    async def test_very_long_single_line_truncated(
+    async def test_very_long_single_line_split_losslessly(
         self, frontend: TelegramFrontend
     ) -> None:
         frontend._app = MagicMock()
@@ -251,9 +251,9 @@ class TestSendChunked:
         await frontend._send_chunked(1, long_line)
 
         calls = frontend._app.bot.send_message.call_args_list
-        assert len(calls) == 1
-        sent_text = calls[0].kwargs.get("text", "")
-        assert len(sent_text) == MAX_MESSAGE_LENGTH
+        assert len(calls) == 2
+        sent = "".join(c.kwargs.get("text", "") for c in calls)
+        assert sent == long_line  # lossless split, never truncation
 
     async def test_last_chunk_carries_reply_markup(
         self, frontend: TelegramFrontend
@@ -2094,10 +2094,11 @@ class TestSessionPersistenceOnDisk:
         """Losing the resume hint is worth a log line, not the turn."""
         frontend._session_tokens = {42: "20260730-120000"}
 
-        def write_fails(self, *_args, **_kwargs):
+        def replace_fails(*_args, **_kwargs):
             raise OSError("read-only filesystem")
 
-        monkeypatch.setattr(Path, "write_text", write_fails)
+        # The save is an atomic tmp-file + os.replace; fail the replace.
+        monkeypatch.setattr("claude_on_the_fly.telegram.os.replace", replace_fails)
         with caplog.at_level("ERROR", logger="claude_on_the_fly.telegram"):
             frontend._save_sessions()
         assert "failed to persist sessions" in "\n".join(
@@ -2127,12 +2128,10 @@ class TestAllowedUserIdIsRereadNotCached:
         monkeypatch.setenv("TELEGRAM_ALLOWED_USER_ID", "456")
         assert frontend._current_allowed_user_id() == 456
 
-    def test_an_unparseable_value_keeps_the_last_valid_one(
-        self, frontend, monkeypatch, caplog
-    ):
+    def test_an_unparseable_value_fails_closed(self, frontend, monkeypatch, caplog):
         monkeypatch.setenv("TELEGRAM_ALLOWED_USER_ID", "not-an-id")
         with caplog.at_level("ERROR"):
-            assert frontend._current_allowed_user_id() == 123
+            assert frontend._current_allowed_user_id() is None
         assert "not an integer" in caplog.text
 
 

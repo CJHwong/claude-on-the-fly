@@ -26,6 +26,8 @@ import contextlib
 import json
 import logging
 import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -40,7 +42,12 @@ from pathlib import Path
 from claude_on_the_fly import checks, envfile, logs, settings
 from claude_on_the_fly.agent import DATA_DIR
 from claude_on_the_fly.checks import CheckResult
-from claude_on_the_fly.heartbeat import STATE_DIR
+from claude_on_the_fly.heartbeat import (
+    STATE_DIR,
+    identity_matches,
+    process_identity,
+    valid_pid,
+)
 from claude_on_the_fly.tui.state import process_exists as _process_exists
 
 logger = logging.getLogger(__name__)
@@ -208,12 +215,69 @@ class DaemonDidNotComeBack(SupervisorError):
 # ---------------------------------------------------------------------------
 
 
+def _require_frontend(frontend: str) -> str:
+    """`frontend` if it is a supervisable daemon, else raise.
+
+    The name is joined into state/log filenames and substituted into
+    the operator's restart command template (run through a shell), so
+    an unlisted name is refused outright: a traversal spelling must
+    not choose a pid file, and a shell metacharacter must not reach
+    the restart command.
+    """
+    if frontend not in _FRONTEND_MODULE:
+        raise ValueError(f"unknown frontend: {frontend!r}")
+    return frontend
+
+
+def _read_text_nofollow(path: Path) -> str | None:
+    """File text, or None if missing/unreadable/a symlink."""
+    if path.is_symlink():
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _read_json_nofollow(path: Path) -> dict | None:
+    text = _read_text_nofollow(path)
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_private_atomic(path: Path, text: str) -> None:
+    """Atomic 0600 write via a staging file that cannot be a symlink plant."""
+    logs.ensure_private_dir(path.parent)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(text)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    tmp.replace(path)
+
+
 def _pid_file(frontend: str) -> Path:
-    return STATE_DIR / f"{frontend}.pid"
+    return STATE_DIR / f"{_require_frontend(frontend)}.pid"
 
 
 def _heartbeat_file(frontend: str) -> Path:
-    return STATE_DIR / f"{frontend}.json"
+    return STATE_DIR / f"{_require_frontend(frontend)}.json"
 
 
 def _stdout_file(frontend: str) -> Path:
@@ -223,36 +287,39 @@ def _stdout_file(frontend: str) -> Path:
     it; `logs.prune` never removes the newest capture per (role, host), since a
     live daemon still holds it open.
     """
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    return logs.log_file(frontend, suffix=".stdout", directory=LOG_DIR)
+    logs.ensure_private_dir(LOG_DIR)
+    return logs.log_file(
+        _require_frontend(frontend), suffix=".stdout", directory=LOG_DIR
+    )
 
 
 def _resolve_pid(frontend: str) -> int | None:
-    """Heartbeat first, PID file fallback. None if neither has a parseable pid."""
-    hb = _heartbeat_file(frontend)
-    if hb.is_file():
-        try:
-            data = json.loads(hb.read_text())
-            pid = data.get("pid")
-            if isinstance(pid, int):
-                return pid
-        except (OSError, json.JSONDecodeError):
-            pass
-    pid_file = _pid_file(frontend)
-    if pid_file.is_file():
-        try:
-            return int(pid_file.read_text().strip())
-        except (OSError, ValueError):
-            return None
+    """Heartbeat first, PID file fallback. None if neither has a valid pid.
+
+    Valid means a positive int and not a bool (JSON true is not pid
+    1), from a regular file that is not a symlink. A pid-file value
+    must be plain decimal digits -- `+42`, `42.0` and `42\nevil` are
+    not shapes this writer produces.
+    """
+    _require_frontend(frontend)
+    data = _read_json_nofollow(_heartbeat_file(frontend))
+    if data is not None:
+        pid = valid_pid(data.get("pid"))
+        if pid is not None:
+            return pid
+    text = _read_text_nofollow(_pid_file(frontend))
+    if text is not None:
+        stripped = text.strip()
+        if stripped.isdigit():
+            return valid_pid(int(stripped))
     return None
 
 
 def _write_pid(frontend: str, pid: int) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    path = _pid_file(frontend)
-    tmp = path.with_suffix(".pid.tmp")
-    tmp.write_text(str(pid))
-    tmp.replace(path)
+    checked = valid_pid(pid)
+    if checked is None:
+        raise ValueError(f"pid must be a positive int, got {pid!r}")
+    _write_private_atomic(_pid_file(frontend), str(checked))
 
 
 def _remove_pid(frontend: str) -> None:
@@ -285,6 +352,8 @@ def _has_exited(pid: int) -> bool:
     ChildProcessError, and `os.kill` is still the right answer for that one: it
     was reparented, so its new parent reaps it.
     """
+    if valid_pid(pid) is None:
+        return True
     try:
         if os.waitpid(pid, os.WNOHANG)[0] == pid:
             return True
@@ -308,6 +377,7 @@ def restart_command(frontend: str) -> str | None:
     every unit. Nothing else about the deployment is assumed: systemd, launchd
     and a container runtime are each just a command here.
     """
+    _require_frontend(frontend)
     template = settings.get(RESTART_COMMAND_SETTING, "").strip()
     if not template:
         return None
@@ -405,34 +475,223 @@ def _spawn_preflight(frontend: str, resolved_env: Mapping[str, str]) -> None:
 
 def _heartbeat_fresh(frontend: str, *, expected_pid: int | None = None) -> bool:
     """True iff a fresh heartbeat exists and belongs to ``expected_pid``."""
-    path = _heartbeat_file(frontend)
-    if not path.is_file():
+    data = _read_json_nofollow(_heartbeat_file(frontend))
+    if data is None:
+        return False
+    if expected_pid is not None and valid_pid(data.get("pid")) != expected_pid:
+        return False
+    last = data.get("last_heartbeat")
+    if not isinstance(last, str):
         return False
     try:
-        data = json.loads(path.read_text())
-        if expected_pid is not None and data.get("pid") != expected_pid:
-            return False
-        last = data.get("last_heartbeat")
-        if not isinstance(last, str):
-            return False
         dt = datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-        age = (datetime.now(UTC) - dt).total_seconds()
-        return age < HEARTBEAT_FRESH_WINDOW_S
-    except (OSError, json.JSONDecodeError, ValueError):
+    except ValueError:
         return False
+    age = (datetime.now(UTC) - dt).total_seconds()
+    return -HEARTBEAT_FRESH_WINDOW_S < age < HEARTBEAT_FRESH_WINDOW_S
 
 
 def _agent_group_owned(frontend: str, pid: int) -> bool:
     """Whether the daemon advertises a private process group we may signal."""
-    try:
-        data = json.loads(_heartbeat_file(frontend).read_text())
-    except (OSError, json.JSONDecodeError):
+    data = _read_json_nofollow(_heartbeat_file(frontend))
+    if data is None:
         return False
-    return data.get("pid") == pid and data.get("process_group") == pid
+    return (
+        valid_pid(data.get("pid")) == pid
+        and valid_pid(data.get("process_group")) == pid
+    )
 
 
-def _signal_daemon(frontend: str, pid: int, sig: signal.Signals) -> None:
-    """Signal the daemon and its children when the daemon owns a process group."""
+# Entry-point names a daemon's argv may carry (pyproject [project.scripts]
+# plus the module form `python -m claude_on_the_fly.<frontend>`).
+_DAEMON_ENTRY_NAMES = frozenset(
+    {
+        "claude-slack",
+        "claude-telegram",
+        "claude-cron",
+        "claude-jobs",
+        "claude-tui",
+        "claude-watchdog",
+        "cotf-brokerd",
+    }
+)
+_DAEMON_MODULES = frozenset(
+    {
+        *_FRONTEND_MODULE.values(),
+        "claude_on_the_fly.tui.app",
+        "claude_on_the_fly.watchdog",
+        "claude_on_the_fly.brokerd",
+    }
+)
+_PYTHON_NAME = re.compile(r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?$")
+# Interpreter flags that take a separate argument.
+_PYTHON_ARG_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+
+
+def _process_argv(pid: int) -> list[str] | None:
+    """Live argv of `pid` as a list, or None if unreadable/gone.
+
+    Linux reads /proc/<pid>/cmdline, whose NUL separators keep argv
+    boundaries exact -- a joined cmdline string cannot tell
+    `python -m claude_on_the_fly.slack` from `echo claude_on_the_fly`
+    or from an argument that merely contains the package name.
+    Elsewhere `ps` command output is shlex-split, best-effort.
+    """
+    if valid_pid(pid) is None:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return None
+        parts = [part.decode("utf-8", "replace") for part in raw.split(b"\0")]
+        argv = [part for part in parts if part]
+        return argv or None
+    try:
+        from claude_on_the_fly import brokerd
+
+        cmdline = brokerd.pid_identity(pid).cmdline
+    except Exception:
+        return None
+    try:
+        return shlex.split(cmdline) or None
+    except ValueError:
+        return None
+
+
+def _argv_is_daemon(argv: list[str], executable: str | None) -> bool:
+    """Structural daemon check on argv + executable.
+
+    Accepted shapes, and only these:
+    - `<entry-point>` as argv0, with an executable that is a Python
+      interpreter or the entry point itself (argv0 is spoofable via
+      exec -a; the executable is not);
+    - `<python> [flags] -m <known module> ...`;
+    - `<python> [flags] <entry-point script> ...`.
+    A `-c` payload, a bare mention of the package in an argument, or
+    an entry name in a later position all refuse.
+    """
+    if not argv:
+        return False
+    argv0_name = Path(argv[0]).name
+    exe_name = Path(executable).name if executable else ""
+    if argv0_name in _DAEMON_ENTRY_NAMES:
+        return bool(
+            executable
+            and (_PYTHON_NAME.match(exe_name) or exe_name in _DAEMON_ENTRY_NAMES)
+        )
+    if not _PYTHON_NAME.match(argv0_name):
+        return False
+    if executable and not _PYTHON_NAME.match(exe_name):
+        return False
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "-m":
+            return index + 1 < len(argv) and argv[index + 1] in _DAEMON_MODULES
+        if arg == "-c" or arg.startswith("-c"):
+            return False
+        if arg in _PYTHON_ARG_FLAGS:
+            index += 2
+            continue
+        if arg.startswith("-") and arg != "-":
+            # Combined boolean flags (-uB, -OO, -Es...). A flag cluster
+            # containing c/m is not boolean-only; refuse rather than
+            # guess where its argument sits.
+            if any(ch in arg[1:] for ch in "cm"):
+                return False
+            index += 1
+            continue
+        # First non-flag argument is the script path.
+        return Path(arg).name in _DAEMON_ENTRY_NAMES
+    return False
+
+
+def _recorded_identity_matches(pid: int) -> bool:
+    """Check any heartbeat naming `pid` against its recorded identity.
+
+    A heartbeat that recorded (start_time, executable) must still
+    match the live process; one that recorded neither (legacy) and
+    the no-heartbeat case answer True here, leaving the structural
+    argv check as the evidence.
+    """
+    for frontend in _FRONTEND_MODULE:
+        data = _read_json_nofollow(_heartbeat_file(frontend))
+        if data is None or valid_pid(data.get("pid")) != pid:
+            continue
+        return identity_matches(
+            pid,
+            data.get("process_start_time"),
+            data.get("process_executable"),
+        )
+    return True
+
+
+def _pid_is_daemon(pid: int) -> bool:
+    """True when pid's identity verifies as one of this package's daemons.
+
+    The heartbeat/pid files are the source of the pid, and anyone can
+    write them; a stale file plus a reused pid would otherwise signal
+    an innocent process. Verification is the tuple (pid, start_time,
+    executable) against any heartbeat that recorded it, plus a
+    structural argv parse -- never a substring search over a joined
+    cmdline, which `echo claude_on_the_fly` or `python -c ...` would
+    pass. Any failure to read the identity is a failure to verify,
+    and unverified means do not signal.
+
+    One provenance needs no cmdline: a pid in `_spawned` is a daemon this
+    process itself started and still holds the handle for, so it cannot
+    have been recycled under us (an exited one stays a zombie until
+    reaped, and signalling a zombie is harmless). That covers the
+    spawn-timeout kill, where the child may not have exec'd far enough
+    for its cmdline to name the module yet, and a stop of our own daemon
+    whose cmdline is momentarily unreadable. Merely being our child is
+    not enough -- only the registry `spawn` writes counts.
+    """
+    if valid_pid(pid) is None:
+        return False
+    with _spawned_lock:
+        if pid in _spawned:
+            return True
+    identity = process_identity(pid)
+    argv = _process_argv(pid)
+    if identity is None or argv is None:
+        logger.warning("refusing to signal pid=%d: cannot verify its identity", pid)
+        return False
+    _pid, _start, executable = identity
+    if not _recorded_identity_matches(pid):
+        logger.warning(
+            "refusing to signal pid=%d: start time/executable no longer "
+            "match the heartbeat that named it (reused pid?)",
+            pid,
+        )
+        return False
+    if _argv_is_daemon(argv, executable):
+        return True
+    logger.warning(
+        "refusing to signal pid=%d: argv %r is not a daemon invocation "
+        "(stale pid file or reused pid?)",
+        pid,
+        argv[:4],
+    )
+    return False
+
+
+def _signal_daemon(frontend: str, pid: int, sig: signal.Signals) -> bool:
+    """Signal the daemon and its children when the daemon owns a process group.
+
+    Identity first: the pid came from a file anyone can write, so it is
+    verified against the live cmdline before any signal is sent. Returns
+    whether a signal was delivered.
+    """
+    if not _pid_is_daemon(pid):
+        logger.warning(
+            "not signalling %s pid=%d with %s: identity check failed",
+            frontend,
+            pid,
+            sig.name,
+        )
+        return False
     try:
         if _agent_group_owned(frontend, pid):
             os.killpg(pid, sig)
@@ -442,12 +701,15 @@ def _signal_daemon(frontend: str, pid: int, sig: signal.Signals) -> None:
             os.kill(pid, sig)
     except OSError as exc:
         logger.warning("signal %s pid=%d failed: %s", sig.name, pid, exc)
+        return False
+    return True
 
 
 def _sweep_agent_groups(frontend: str) -> None:
     """Reap detached agent groups recorded by a chat daemon."""
+    _require_frontend(frontend)
     path = DATA_DIR / "state" / f"{frontend}.pids"
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return
     try:
         from claude_on_the_fly.jobs.orphans import ProcessLedger
@@ -463,6 +725,8 @@ def _tail_file(path: Path, n_lines: int = 25) -> str:
     """Read the last n_lines of a file as a single string. Empty on read error."""
     from claude_on_the_fly.tui.render import tail_lines
 
+    if path.is_symlink():
+        return ""
     return "".join(tail_lines(path, n_lines))
 
 
@@ -523,10 +787,8 @@ def _heartbeat_extra(frontend: str) -> dict:
     Queued chat turns exist only in the daemon's memory, so the heartbeat is the
     one place anything outside the process can learn about them.
     """
-    path = _heartbeat_file(frontend)
-    try:
-        payload = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+    payload = _read_json_nofollow(_heartbeat_file(frontend))
+    if payload is None:
         return {}
     extra = payload.get("extra")
     return extra if isinstance(extra, dict) else {}
@@ -552,7 +814,9 @@ def pending_work(frontend: str) -> PendingWork | None:
         return _pending_or_none(
             frontend,
             running,
-            queued if isinstance(queued, int) else 0,
+            queued
+            if isinstance(queued, int) and not isinstance(queued, bool) and queued >= 0
+            else 0,
             recoverable=True,
         )
     if frontend == "cron":
@@ -597,6 +861,7 @@ def is_running(frontend: str) -> bool:
     reports running, and a zombie that reports running would keep a dead daemon
     down for good.
     """
+    _require_frontend(frontend)
     pid = _resolve_pid(frontend)
     return pid is not None and not _has_exited(pid)
 
@@ -667,7 +932,20 @@ def spawn(
         )
 
     stdout = _stdout_file(frontend)
-    log_handle = stdout.open("ab")
+    # 0600 + O_NOFOLLOW + fchmod: the capture backs the daemon's
+    # stderr for its whole life, tracebacks and all, at a predictable
+    # path a symlink could otherwise redirect.
+    stdout_fd = os.open(
+        stdout,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(stdout_fd, 0o600)
+    except OSError:
+        os.close(stdout_fd)
+        raise
+    log_handle = os.fdopen(stdout_fd, "ab")
     try:
         proc = popen_factory(
             [sys.executable, "-m", _FRONTEND_MODULE[frontend]],
@@ -733,6 +1011,14 @@ def stop(frontend: str, *, grace_s: float = SAFE_GRACE_S) -> int:
         _remove_heartbeat(frontend)
         raise NotRunning(f"{frontend} is not running")
 
+    if not _pid_is_daemon(pid):
+        # Identity unverified: the pid file may name a reused pid. Do not
+        # wait, escalate, or clean up as if the daemon stopped. (A signal
+        # that merely fails to deliver keeps the old escalate path.)
+        raise RuntimeError(
+            f"refusing to stop {frontend} pid={pid}: process identity "
+            "could not be verified (stale pid file or reused pid?)"
+        )
     _signal_daemon(frontend, pid, signal.SIGTERM)
 
     deadline = time.monotonic() + grace_s
@@ -802,21 +1088,14 @@ def restart(
 
 def _write_last_running(frontends: list[str]) -> None:
     """Persist the list of just-stopped daemons so `resume` can restore them."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    target = _last_running_file()
-    tmp = target.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"frontends": frontends}))
-    tmp.replace(target)
+    checked = [_require_frontend(name) for name in frontends]
+    _write_private_atomic(_last_running_file(), json.dumps({"frontends": checked}))
 
 
 def read_last_running() -> list[str]:
     """Read the last-running list, or [] if absent/corrupt."""
-    path = _last_running_file()
-    if not path.is_file():
-        return []
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+    data = _read_json_nofollow(_last_running_file())
+    if data is None:
         return []
     fronts = data.get("frontends")
     if not isinstance(fronts, list):

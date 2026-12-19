@@ -233,6 +233,10 @@ class TestSlackMain:
             "app_token": "xapp-tok",
             "token": "xoxb-tok",
             "user_id": "U_SELF",
+            # Team/bot binding from auth.test; empty when preflight
+            # could not name them (the frontend then binds on connect).
+            "bot_id": "",
+            "team_id": "",
         }
 
     def test_the_sender_lists_are_left_unset_so_they_read_live(

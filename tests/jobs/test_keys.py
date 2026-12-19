@@ -14,10 +14,17 @@ from claude_on_the_fly.jobs.keys import (
 
 def test_tracker_shaped_keys_stay_readable() -> None:
     """These are the keys that actually occur, so they should survive legibly
-    rather than turning into hashes nobody can grep for."""
+    rather than turning into hashes nobody can grep for. A key that needed
+    sanitizing also carries a short digest of the original: sanitizing is
+    many-to-one (`jira/ACE-1234` and `jira#ACE-1234` both read
+    `jira_ACE-1234`), and distinct keys must not share a dedup slot or a
+    session directory just because they sanitize alike."""
+    import re
+
     assert safe_segment("ACE-1234") == "ACE-1234"
-    assert safe_segment("jira/ACE-1234") == "jira_ACE-1234"
-    assert safe_segment("owner/repo#42") == "owner_repo_42"
+    assert re.fullmatch(r"jira_ACE-1234-[0-9a-f]{8}", safe_segment("jira/ACE-1234"))
+    assert re.fullmatch(r"owner_repo_42-[0-9a-f]{8}", safe_segment("owner/repo#42"))
+    assert safe_segment("jira/ACE-1234") != safe_segment("jira#ACE-1234")
 
 
 def test_dots_are_stripped() -> None:
@@ -25,7 +32,9 @@ def test_dots_are_stripped() -> None:
     suffix, so a key carrying dots could mint an id whose `<id>.json` is
     indistinguishable from some other id's `<id>.result.json`."""
     assert "." not in safe_segment("v1.2.3")
-    assert safe_segment("a.result.json") == "a_result_json"
+    segment = safe_segment("a.result.json")
+    assert segment.startswith("a_result_json-")
+    assert "." not in segment
 
 
 def test_path_traversal_cannot_escape_the_segment() -> None:
@@ -78,10 +87,15 @@ def test_key_with_no_slash_is_all_entry() -> None:
 
 
 def test_filename_splits_back_into_three_parts() -> None:
-    """Whatever hyphens and single underscores the entry and item contain."""
+    """Whatever hyphens and single underscores the entry and item contain.
+    The item half needed sanitizing, so it carries its digest suffix; the
+    entry half is already one safe segment and stays verbatim."""
+    import re
+
     name = queue_filename("100-abc", "my_entry/owner/repo#42")
     parts = name[: -len(".json")].split("__")
-    assert parts == ["100-abc", "my_entry", "owner_repo_42"]
+    assert parts[:2] == ["100-abc", "my_entry"]
+    assert re.fullmatch(r"owner_repo_42-[0-9a-f]{8}", parts[2])
 
 
 def test_job_id_recovered_from_either_filename_shape() -> None:

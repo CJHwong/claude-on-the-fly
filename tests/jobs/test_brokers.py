@@ -43,7 +43,7 @@ async def test_the_credential_broker_never_asks(monkeypatch):
         async def stop(self):
             seen["stopped"] = True
 
-    async def start_default_broker(approvals=None):
+    async def start_default_broker(approvals=None, **_kwargs):
         seen["gate"] = approvals._gate
         return FakeBroker()
 
@@ -95,7 +95,7 @@ async def test_the_codex_login_is_brokered_alone_without_a_sandbox(
         async def stop(self):
             seen["stopped"] = True
 
-    async def start_default_broker(approvals=None, *, keychain=True):
+    async def start_default_broker(approvals=None, *, keychain=True, **_kwargs):
         seen["gate"], seen["keychain"] = approvals._gate, keychain
         return FakeBroker()
 
@@ -151,8 +151,14 @@ async def test_a_host_off_the_allowlist_is_refused_without_asking(
     await brokers.start()
     try:
         async with brokers.for_job(tmp_path, "k") as env:
-            proxy = env["HTTPS_PROXY"]
-            port = int(proxy.rsplit(":", 1)[1].rstrip("/"))
+            # Present the credential the env carries, as a client reading
+            # HTTPS_PROXY would: the proxy 407s a CONNECT without its
+            # per-session token, which rides in the URL userinfo.
+            from urllib.parse import unquote, urlparse
+
+            proxy = urlparse(env["HTTPS_PROXY"])
+            assert proxy.port is not None and proxy.password
+            port, token = proxy.port, unquote(proxy.password)
 
             # A public answer, so the refusal comes from the gate and not DNS.
             async def resolve_public(host, port, **kwargs):
@@ -163,7 +169,9 @@ async def test_a_host_off_the_allowlist_is_refused_without_asking(
             monkeypatch.setattr(
                 asyncio.get_running_loop(), "getaddrinfo", resolve_public, raising=False
             )
-            status, _body = await connect_through(port, "not-on-the-list.example:443")
+            status, _body = await connect_through(
+                port, "not-on-the-list.example:443", token=token
+            )
             assert status.startswith(b"HTTP/1.1 403")
         assert "no approval channel configured" in caplog.text
     finally:

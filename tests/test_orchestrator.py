@@ -562,7 +562,9 @@ class TestChannelProfile:
         self.write(operator_settings, {"slak": {_MAPPED: "triage"}})
 
         for platform, chat_id in (("slack", 1), ("slack", 3), ("telegram", 2)):
-            with pytest.raises(ValueError, match=r"unknown platform 'slak'"):
+            with pytest.raises(
+                ValueError, match=r"channel_profiles.*unrecognised key.*'slak'"
+            ):
                 self.orch(platform, event_log).current_profile(chat_id)
 
     def test_a_channel_the_frontend_cannot_name_runs_on_the_global(
@@ -1386,7 +1388,8 @@ class TestTypingLoop:
 
 
 class TestRun:
-    async def test_sets_up_and_shuts_down(self, tmp_path: Path) -> None:
+    async def test_sets_up_and_shuts_down(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv("COTF_SANDBOX", "off")
         stub = StubFrontend()
         started = False
 
@@ -2907,7 +2910,7 @@ class TestStartSandbox:
     ) -> None:
         """Zero change for anyone who has not opted in: the spawn sites see
         exactly what they saw before any of this existed."""
-        monkeypatch.delenv("COTF_SANDBOX", raising=False)
+        monkeypatch.setenv("COTF_SANDBOX", "off")
         assert await orchestrator_mod._start_sandbox(frontend) == (None, None, None)
 
     async def test_the_codex_login_is_brokered_alone_when_sandboxing_is_off(
@@ -2917,7 +2920,7 @@ class TestStartSandbox:
         Only the credential broker starts, and without the keychain routes."""
         from claude_on_the_fly import codex_auth
 
-        monkeypatch.delenv("COTF_SANDBOX", raising=False)
+        monkeypatch.setenv("COTF_SANDBOX", "off")
         monkeypatch.setattr(codex_auth, "enabled", lambda: True)
         seen: dict = {}
         started = object()
@@ -2951,7 +2954,9 @@ class TestStartSandbox:
         command_broker.start = AsyncMock(side_effect=OSError("port in use"))
         command_broker.stop = AsyncMock()
         monkeypatch.setattr(
-            orchestrator_mod.commands, "CommandBroker", lambda *_a: command_broker
+            orchestrator_mod.commands,
+            "CommandBroker",
+            lambda *_a, **_kw: command_broker,
         )
 
         with pytest.raises(OSError, match="port in use"):
@@ -2994,11 +2999,17 @@ class TestStartSandbox:
         command_broker.stop = AsyncMock()
         command_broker.shimmed = ["gh"]
         monkeypatch.setattr(
-            orchestrator_mod.commands, "CommandBroker", lambda *_a: command_broker
+            orchestrator_mod.commands,
+            "CommandBroker",
+            lambda *_a, **_kw: command_broker,
         )
         monkeypatch.setattr(
             orchestrator_mod.sandbox, "verify_denials", AsyncMock(return_value={})
         )
+        # The jail probe itself is host-dependent (bubblewrap needs
+        # unprivileged user namespaces); this test is about the wiring
+        # around it, and verify_boundary still runs both halves.
+        monkeypatch.setattr(orchestrator_mod.sandbox, "preflight", AsyncMock())
 
         (
             got_broker,
@@ -3027,11 +3038,15 @@ class TestStartSandbox:
             "COTF_COMMAND_ENDPOINT": "http://127.0.0.1:1"
         }
         monkeypatch.setattr(
-            orchestrator_mod.commands, "CommandBroker", lambda *_a: command_broker
+            orchestrator_mod.commands,
+            "CommandBroker",
+            lambda *_a, **_kw: command_broker,
         )
         monkeypatch.setattr(
             orchestrator_mod.sandbox, "verify_denials", AsyncMock(return_value={})
         )
+        # As above: stub the host-dependent jail probe, keep the wiring.
+        monkeypatch.setattr(orchestrator_mod.sandbox, "preflight", AsyncMock())
         return await orchestrator_mod._start_sandbox(frontend)
 
     async def test_egress_off_keeps_the_brokers_and_skips_the_proxy(
@@ -3120,11 +3135,14 @@ class TestStartSandbox:
         command_broker.shimmed = []
         command_broker.agent_env = dict
         monkeypatch.setattr(
-            orchestrator_mod.commands, "CommandBroker", lambda *_a: command_broker
+            orchestrator_mod.commands,
+            "CommandBroker",
+            lambda *_a, **_kw: command_broker,
         )
         monkeypatch.setattr(
             orchestrator_mod.sandbox, "verify_denials", AsyncMock(return_value={})
         )
+        monkeypatch.setattr(orchestrator_mod.sandbox, "preflight", AsyncMock())
         await orchestrator_mod._start_sandbox(frontend)
         assert not operator_settings.exists()
 
@@ -3429,7 +3447,7 @@ class TestPolicyFileAtStartup:
         """This used to be gated on `sandbox.enabled()`, which meant the shape that
         most needs the diagnostics -- sandbox off, approvals on -- was the one shape
         that never got them, and never saw the commented template either."""
-        monkeypatch.delenv("COTF_SANDBOX", raising=False)
+        monkeypatch.setenv("COTF_SANDBOX", "off")
         assert not operator_settings.exists()
         await self._run_once(monkeypatch)
         assert operator_settings.is_file()
@@ -3811,7 +3829,7 @@ async def test_start_sandbox_writes_the_approval_shim_when_approvals_are_on(
     command_broker.shimmed = []
     command_broker.agent_env = lambda: {}
     monkeypatch.setattr(
-        orchestrator_mod.commands, "CommandBroker", lambda *_a: command_broker
+        orchestrator_mod.commands, "CommandBroker", lambda *_a, **_kw: command_broker
     )
     monkeypatch.setattr(
         orchestrator_mod.sandbox, "verify_denials", AsyncMock(return_value={})
@@ -3859,7 +3877,7 @@ async def test_start_sandbox_writes_no_shim_when_approvals_are_off(
     command_broker.shimmed = []
     command_broker.agent_env = lambda: {}
     monkeypatch.setattr(
-        orchestrator_mod.commands, "CommandBroker", lambda *_a: command_broker
+        orchestrator_mod.commands, "CommandBroker", lambda *_a, **_kw: command_broker
     )
     monkeypatch.setattr(
         orchestrator_mod.sandbox, "verify_denials", AsyncMock(return_value={})
@@ -3868,6 +3886,38 @@ async def test_start_sandbox_writes_no_shim_when_approvals_are_off(
         perms, "write_shim", lambda: pytest.fail("wrote a shim with approvals off")
     )
     await orchestrator_mod._start_sandbox(StubFrontend())
+
+
+async def test_check_turn_ignores_a_claude_turn_of_reads(operator_settings, caplog):
+    """claude asks its gate only about calls it would prompt a person for, so a
+    turn of reads and an `echo` legitimately asks nothing."""
+    operator_settings.write_text("permissions:\n  mode: ask\n")
+    manager = orchestrator_mod.SessionPermissions(StubFrontend(), "slack")
+    try:
+        await manager.env_for(8, "s", Path("/tmp/ws"))
+        with caplog.at_level("ERROR", logger="claude_on_the_fly.permissions"):
+            manager.check_turn(
+                8, Response(body="x", tool_counts={"Read": 3, "Bash": 1}), "claude"
+            )
+        assert "ran UNSUPERVISED" not in caplog.text
+    finally:
+        await manager.close_all()
+
+
+async def test_check_turn_reports_a_claude_edit_that_never_reached_the_gate(
+    operator_settings, caplog
+):
+    operator_settings.write_text("permissions:\n  mode: ask\n")
+    manager = orchestrator_mod.SessionPermissions(StubFrontend(), "slack")
+    try:
+        await manager.env_for(9, "s", Path("/tmp/ws"))
+        with caplog.at_level("ERROR", logger="claude_on_the_fly.permissions"):
+            manager.check_turn(
+                9, Response(body="x", tool_counts={"Edit": 1, "Read": 2}), "claude"
+            )
+        assert "claude made 1 tool call(s)" in caplog.text
+    finally:
+        await manager.close_all()
 
 
 async def test_the_guard_catches_a_gate_that_breaks_after_working_once(

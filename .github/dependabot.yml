@@ -1,4 +1,11 @@
 version: 2
+# Every ecosystem this repo actually pins something in. A pin with no
+# ecosystem watching it is a pin that silently ages past its security
+# fixes: github-actions (workflow `uses:` SHAs), uv (pyproject/uv.lock),
+# pre-commit (.pre-commit-config.yaml revs), npm (the commitlint
+# lockfile under .github/commitlint/). open-pull-requests-limit: 0 with
+# the security group keeps this to security updates only, matching the
+# existing posture for actions/uv.
 updates:
 - package-ecosystem: github-actions
   directories:
@@ -14,6 +21,28 @@ updates:
 - package-ecosystem: uv
   directories:
   - /
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 0
+  groups:
+    security:
+      applies-to: security-updates
+      patterns:
+      - '*'
+- package-ecosystem: pre-commit
+  directories:
+  - /
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 0
+  groups:
+    security:
+      applies-to: security-updates
+      patterns:
+      - '*'
+- package-ecosystem: npm
+  directories:
+  - /.github/commitlint
   schedule:
     interval: weekly
   open-pull-requests-limit: 0

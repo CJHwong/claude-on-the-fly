@@ -10,6 +10,13 @@ entries:
     prompt: "Summarize yesterday."
 ```
 
+## Top-level keys
+
+| Key | Type / default | Constraints |
+|---|---|---|
+| `entries` | list / required | The entries below. The legacy root key `jobs` is accepted and migrated to `entries`. An empty list is allowed only when `workspace_retention_days` is present |
+| `workspace_retention_days` | integer / `30` | Age for the built-in daily workspace sweep (03:30 local), which runs **by default** whether or not this key is present. `N` changes the age (max 3650); `0` disables the sweep; removing the key restores 30. An entry named `workspace-retention` conflicts with the built-in job while the sweep is enabled |
+
 ## Entry fields
 
 | Key | Type / default | Constraints |
@@ -28,6 +35,7 @@ entries:
 | `min_tool_calls` | integer / `0` | Fewest tool calls a fire must make to count as a success; `0` is no floor. Needs a prompt, since a bare command runs no agent |
 | `success_marker` | nonblank single-line string / unset | Requires a match on the first nonblank line of the final agent reply. Allows trailing spaces and tabs on a marker configured without them. Accepts `prompt`, `prompt_file`, and their producer forms |
 | `catch_up` | string / unset | A window: `30m`, `2h`, `1d`. On start, if the entry's latest missed fire is inside the window, it fires once for that time. Needs `cron`, not `at` |
+| `record_usage` | boolean / `false` | Include the model and token usage in the entry's completion record. Needs a prompt, since a bare command runs no agent |
 
 Every entry needs a prompt, prompt file, or command. A producer command writes one JSON
 object per line with a non-empty `key`.

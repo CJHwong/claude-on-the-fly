@@ -21,7 +21,18 @@ dependencies = [
 ]
 
 [project.scripts]
+# Preferred cotf-* names.
+cotf-slack = "claude_on_the_fly.slack:main"
+cotf-telegram = "claude_on_the_fly.telegram:main"
+cotf-cron = "claude_on_the_fly.cron:main"
+cotf-jobs = "claude_on_the_fly.jobs.cli:main"
+cotf-tui = "claude_on_the_fly.tui.app:main"
+cotf-watchdog = "claude_on_the_fly.watchdog:main"
+cotf-brokerd = "claude_on_the_fly.brokerd:main"
+cotf-claims = "claude_on_the_fly.claims:main"
+cotf-taint = "claude_on_the_fly.taint:main"
 cotf = "claude_on_the_fly.recover:main"
+# Legacy claude-* aliases, kept so existing scripts and checkouts keep working.
 claude-slack = "claude_on_the_fly.slack:main"
 claude-telegram = "claude_on_the_fly.telegram:main"
 claude-cron = "claude_on_the_fly.cron:main"
@@ -49,8 +60,19 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling", "hatch-vcs"]
+# Exact pins: build backends execute at install/build time (including
+# `uvx --from git+...` installs), outside uv.lock's coverage, so a
+# floating requirement would run whatever shipped that day. Bump
+# deliberately, like any other dependency.
+requires = ["hatchling==1.33.0", "hatch-vcs==0.5.0"]
 build-backend = "hatchling.build"
+
+[tool.uv]
+# The uv that resolves uv.lock is part of the supply chain: a different
+# uv can resolve/record the lock differently. CI pins setup-uv to
+# 0.13.16; this admits that release line and refuses others loudly
+# instead of silently re-resolving. Bump together with ci.yml.
+required-version = ">=0.13.16,<0.14.0"
 
 [tool.ruff]
 target-version = "py312"

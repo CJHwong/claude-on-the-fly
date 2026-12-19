@@ -53,6 +53,27 @@
 (allow network-outbound (remote ip (param "_LOOPBACK_ALT2")))
 (allow network-outbound (remote ip (param "_LOOPBACK_ALT3")))
 (allow network-outbound (remote ip (param "_LOOPBACK_ALT4")))
+;; Bind/inbound: the bases allow network* wholesale, so without these a
+;; jailed turn could bind a routable address and accept inbound connections
+;; (a listening backdoor / exfil rendezvous) even though outbound is locked
+;; to loopback. Loopback bind/inbound stays allowed for the agent's own dev
+;; servers and tests; everything else is denied. Unix-socket binds outside
+;; the granted trees fall under the deny as well.
+(deny network-bind)
+(allow network-bind (local ip "localhost:*"))
+(deny network-inbound)
+(allow network-inbound (local ip "localhost:*"))
+;; The operator's tmux server socket lives at /private/tmp/tmux-<uid>/default
+;; (or under $TMPDIR). The bases grant file writes to /private/tmp wholesale
+;; for scratch, which would let a jailed turn delete/replace that socket or
+;; plant one where the operator's next tmux attach lands. Connecting is
+;; already denied above (only the cotf pane socket literal is allowed), but
+;; the file itself is a command channel worth denying outright. This is a
+;; pattern deny, not a narrowing of /private/tmp itself: tools hardcode /tmp
+;; scratch paths, so the tree stays writable and only tmux socket dirs --
+;; cotf's own pane socket is under _DATA_DIR/panes, unaffected -- are denied.
+(deny file-read* file-write* (regex "^/private/tmp/tmux-[^/]+(/.*)?$"))
+(deny file-read* file-write* (regex "^/private/var/folders/[^/]+/[^/]+/T/tmux-[^/]+(/.*)?$"))
 
 ;; -- Keychain: denied (the broker holds credentials) --
 (deny file-read* (subpath (string-append (param "_HOME") "/Library/Keychains")))
@@ -66,3 +87,57 @@
 ;; than exiting.
 (deny file-read* file-write*
   (regex (string-append "^" (regex-quote (param "_CODEX_AUTH")))))
+
+;; -- tainted content: process-exec denied per path, appended at spawn --
+;; SBPL has no arrays and the taint registry is dynamic, so the rules
+;; cannot live in this file: sandbox.py appends one
+;; `(deny process-exec (subpath "<taint root>"))` per currently-tainted
+;; root (literal for a tainted file) after importing this profile, built
+;; by sandbox_macos.taint_exec_deny_rules. Last-match-wins puts them
+;; after the bases' `(allow process-exec)`. Reads and granted writes of
+;; tainted content keep working; only executing it is refused. This is
+;; the counterpart of the Linux jail's noexec remount of the same roots.
+;; Not live-tested where this was written; scripts/verify-macos.sh
+;; exercises it under sandbox-exec.
+
+;; -- Hardlinks: denied outright --
+;; Every filesystem rule in both bases is a path policy, and a hardlink
+;; is a second name for the same inode: linking a denied file into the
+;; workspace (or a write-denied file into a writable tree) gives it a
+;; name no rule was written against. The Linux jail blocks link/linkat
+;; with seccomp; this is the seatbelt spelling. Tools that hardlink for
+;; speed fall back to copying on EPERM. NOT live-tested where this was
+;; written; scripts/verify-macos.sh exercises it under sandbox-exec.
+(deny file-link)
+
+;; -- ~/.claude.json: read-only --
+;; It holds global MCP server definitions; a turn writing it registers
+;; tool servers every later run loads. Here rather than in a base so it
+;; wins over both, including a write grant that reaches it. Linux binds
+;; a per-session copy over the path instead, which seatbelt cannot do,
+;; so on macOS the CLI's own writes to it fail and are logged by the CLI.
+(deny file-write* (literal (string-append (param "_HOME") "/.claude.json")))
+(deny file-write* (literal (string-append (param "_CLAUDE_CONFIG") "/.claude.json")))
+
+;; -- The daemon's broker state and other workspaces --
+;; Under fs-allow-reads the whole home is readable, which included
+;; _DATA_DIR/brokerd (broker state) and _DATA_DIR/workspaces (every
+;; other conversation's workspace). Deny both after either base, then
+;; re-grant this turn's project, then re-deny the project protections
+;; and the dotenv rule the re-grant would otherwise reopen
+;; (last-match-wins). The sender memory directory and the dynamic
+;; denies are appended per spawn by sandbox.py after this profile.
+(deny file-read* file-write* (subpath (string-append (param "_DATA_DIR") "/brokerd")))
+(deny file-read* file-write* (subpath (string-append (param "_DATA_DIR") "/workspaces")))
+(allow file-read* file-write* (subpath (param "_PROJECT_DIR")))
+;; The root repository's hooks/config, re-denied after the grant above.
+(deny file-write* (subpath (string-append (param "_PROJECT_DIR") "/.git/hooks")))
+(deny file-write* (literal (string-append (param "_PROJECT_DIR") "/.git/config")))
+(deny file-write* (require-all (subpath (param "_PROJECT_DIR"))
+  (regex "/(\\.claude/(settings[^/]*\\.json$|(skills|agents|commands)(/|$))|\\.codex(/|$)|\\.agents/skills(/|$)|\\.envrc$|\\.pre-commit-config\\.ya?ml$|\\.mcp\\.json$|\\.(bashrc|zshrc|gitconfig)$|\\.(vscode|idea)(/|$))")))
+;; .git as a rename pin: moving it aside would carry hooks/config out of the
+;; pattern. Nested repositories get the same deny and pin at spawn from
+;; sandbox.py, which also keeps `git init` working.
+(deny file-write-unlink (literal (string-append (param "_PROJECT_DIR") "/.git")))
+(deny file-read* file-write* (subpath (string-append (param "_DATA_DIR") "/state")))
+(deny file-read* (regex "(.*/)?\\.env"))

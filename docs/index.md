@@ -17,6 +17,7 @@ empty configuration and ends with a sandboxed agent whose tool calls require app
 - [Enable tool approvals](how-to/enable-tool-approvals.md).
 - [Allow network access](how-to/manage-egress.md).
 - [Broker a credentialed CLI](how-to/broker-a-command.md).
+- Operate [policy, taint and claims](explanation/security-model.md#operating-policy-taint-and-claims) (`cotf-taint`, `cotf-claims`).
 - [Configure background workers](how-to/configure-workers.md).
 - [Select accounts by channel or user](how-to/select-accounts.md).
 - [Upgrade safely](how-to/upgrade-safely.md).

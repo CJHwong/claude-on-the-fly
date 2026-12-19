@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pytest"]
+# dependencies = ["pytest==9.0.3"]
 # ///
 """Tests for finalize.py: validation, rendering, and state recording."""
 
