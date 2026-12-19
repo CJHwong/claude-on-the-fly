@@ -48,6 +48,7 @@ import os
 import shutil
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -367,6 +368,7 @@ def prune_keyed_workspaces(
     data_dir: Path,
     *,
     max_per_platform: int,
+    in_use: Callable[[Path], bool] = lambda _path: False,
 ) -> list[Path]:
     """Cap keyed workspaces per platform, least-recently-touched first (D12).
 
@@ -407,6 +409,8 @@ def prune_keyed_workspaces(
                 os.close(platform_fd)
             keyed.sort()
             for _mtime, workspace in keyed[: max(0, len(keyed) - max_per_platform)]:
+                if in_use(workspace):
+                    continue
                 _discard_workspace(workspace)
                 removed.append(workspace)
                 logger.warning(
@@ -420,7 +424,11 @@ def prune_keyed_workspaces(
 
 
 def sweep_run_workspaces(
-    data_dir: Path, *, days: int, keyed_max: int = 0
+    data_dir: Path,
+    *,
+    days: int,
+    keyed_max: int = 0,
+    in_use: Callable[[Path], bool] = lambda _path: False,
 ) -> list[Path]:
     """Delete one-shot workspaces last touched over `days` ago; return what went.
     `days` of 0 or less disables the age sweep. Blocking; call it off the
@@ -433,8 +441,10 @@ def sweep_run_workspaces(
     still wants turn 2 to resume turn 1.
 
     Modification time, not the directory name: a run id is a uuid and carries no
-    date. A run still executing has a fresh mtime, so it cannot be swept out from
-    under itself even if this is called on a live worker.
+    date. A run usually has a fresh mtime while it executes, but not always: a
+    job with no time limit can outlive a short `days`. The worker also runs this
+    daily while jobs run, so `in_use` is asked right before each deletion, here
+    and in the keyed prune, and a workspace a running job holds is skipped.
 
     This is also the existing startup retention entry, so the total-size
     bounds ride it (D04/D12): outbox `.sent` archives and the keyed
@@ -458,7 +468,7 @@ def sweep_run_workspaces(
         logger.exception("jobs: outbox archive sweep failed")
     if keyed_max > 0:
         try:
-            prune_keyed_workspaces(data_dir, max_per_platform=keyed_max)
+            prune_keyed_workspaces(data_dir, max_per_platform=keyed_max, in_use=in_use)
         except Exception:
             logger.exception("jobs: keyed workspace prune failed")
     if days <= 0:
@@ -490,6 +500,8 @@ def sweep_run_workspaces(
             finally:
                 os.close(platform_fd)
             for workspace in sorted(candidates):
+                if in_use(workspace):
+                    continue
                 _discard_workspace(workspace)
                 removed.append(workspace)
     finally:
@@ -578,13 +590,13 @@ class OrchestratorAgentRunner:
     `data_dir` roots the workspaces: `<data_dir>/workspaces/<platform>/__runs/<run>`
     for a one-shot, `<data_dir>/workspaces/<platform>/<key>` for a keyed job.
     `user_name` / `channel_context` / `timeout` are passed straight to
-    `agent.run`. The composition root (`cli.py`) fills `timeout` from `jobs.timeout`;
-    the
-    other two keep the defaults below.
+    `agent.run`. The composition root (`cli.py`) passes a function that reads
+    `jobs.timeout`, so each job reads the current value when it starts and an
+    edit applies from the next job. The other two keep the defaults below.
     """
 
     data_dir: Path
-    timeout: float | None = agent.DEFAULT_TIMEOUT
+    timeout: float | Callable[[], float | None] | None = agent.DEFAULT_TIMEOUT
     user_name: str = "jobs"
     channel_context: str = "jobs"
     # job_id -> {session_uuid, workspace, key, started_at_monotonic}, for the
@@ -595,6 +607,11 @@ class OrchestratorAgentRunner:
     # The jobs daemon's sandbox services. None when the daemon runs none, which
     # leaves a job exactly as it was: no broker env, the real binaries on PATH.
     brokers: JobBrokers | None = None
+
+    def _timeout(self) -> float | None:
+        if self.timeout is None or isinstance(self.timeout, (int, float)):
+            return self.timeout
+        return self.timeout()
 
     async def run(self, job: Job) -> Result:
         mode = sandbox_routes.policy().job(job.origin)
@@ -700,7 +717,7 @@ class OrchestratorAgentRunner:
             }
             # `None` on the job means "use the runner's configured limit", not
             # "no limit" — only JOBS_TIMEOUT can say the latter.
-            timeout = job.timeout if job.timeout is not None else self.timeout
+            timeout = job.timeout if job.timeout is not None else self._timeout()
             try:
                 response = await agent.run(
                     workspace=workspace,

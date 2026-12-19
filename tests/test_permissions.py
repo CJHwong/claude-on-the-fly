@@ -125,11 +125,28 @@ def test_the_operator_file_overrides_the_bundled_defaults(operator_settings):
     assert resolved.timeout_seconds == 45.0
 
 
-def test_permission_mode_stays_at_startup_value(operator_settings):
+def test_permission_mode_follows_an_edit(operator_settings):
+    """permissions.mode is live: the next turn reads the file as it is now."""
     operator_settings.write_text('permissions:\n  mode: "off"\n')
     settings.check_operator_settings()
     operator_settings.write_text("permissions:\n  mode: ask\n")
-    assert permissions.configured().mode == "off"
+    assert permissions.configured().mode == "ask"
+    assert "permissions.mode" not in settings.check_reload()
+
+
+def test_a_turn_keeps_the_mode_it_started_with(operator_settings):
+    """A turn spawns more than once (a retry, a compaction), and each spawn
+    builds its flags from configured(). Pinned, an edit mid-turn cannot give
+    one turn the approval flags without the approval endpoint, or the
+    reverse."""
+    operator_settings.write_text('permissions:\n  mode: "off"\n')
+    token = permissions.pin_turn("off")
+    try:
+        operator_settings.write_text("permissions:\n  mode: ask\n")
+        assert permissions.configured().mode == "off"
+    finally:
+        permissions.reset_turn(token)
+    assert permissions.configured().mode == "ask"
 
 
 def test_a_broken_block_falls_back_to_off_and_says_so(

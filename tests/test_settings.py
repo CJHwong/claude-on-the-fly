@@ -536,7 +536,7 @@ def test_check_reload_is_quiet_when_nothing_changed(operator_settings):
 @pytest.mark.parametrize(
     ("edit", "expected"),
     [
-        ("permissions:\n  mode: ask\n", ("permissions.mode",)),
+        ("broker:\n  privsep: legacy\n", ("broker.privsep",)),
         ("commands:\n  tools: []\n", ("commands",)),
     ],
 )
@@ -550,33 +550,60 @@ def test_check_reload_names_the_field_that_needs_a_restart(
 
 
 def test_startup_value_keeps_security_mode_pinned_until_restart(operator_settings):
-    operator_settings.write_text(
-        'sandbox:\n  mode: "off"\npermissions:\n  mode: "off"\n'
-    )
+    operator_settings.write_text('sandbox:\n  mode: "off"\n')
     settings.check_operator_settings()
 
-    operator_settings.write_text("sandbox:\n  mode: jail\npermissions:\n  mode: ask\n")
+    operator_settings.write_text("sandbox:\n  mode: jail\n")
 
     assert settings.startup_value("sandbox.mode") == "off"
-    assert settings.startup_value("permissions.mode") == "off"
-    assert settings.check_reload() == ("sandbox.mode", "permissions.mode")
+    assert settings.check_reload() == ("sandbox.mode",)
 
 
-def test_worker_construction_settings_are_restart_required():
-    assert {
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (
+            "limits:\n  max_concurrent_turns: 4\n",
+            "limits:\n  max_concurrent_turns: 8\n",
+        ),
+        ('security:\n  taint: "warn"\n', 'security:\n  taint: "enforce"\n'),
+        (
+            'security:\n  strict_config: "enforce"\n',
+            'security:\n  strict_config: "warn"\n',
+        ),
+        ("slack:\n  startup_canary: false\n", "slack:\n  startup_canary: true\n"),
+    ],
+)
+def test_settings_read_on_every_use_do_not_ask_for_a_restart(
+    operator_settings, before, after
+):
+    """Each of these is read where it is used, every time: the turn limit at
+    each turn start, taint at each check, strict_config at each load, the
+    canary flag when the canary runs. A restart notice for them told the
+    operator to do something that changes nothing."""
+    operator_settings.write_text(before)
+    settings.check_operator_settings()
+    operator_settings.write_text(after)
+    assert settings.check_reload() == ()
+
+
+def test_worker_loop_settings_are_live():
+    """The worker loop reads concurrency and the poll interval on every pass,
+    and the runner reads the timeout once per job."""
+    assert not {
         "jobs.concurrency",
         "jobs.poll_interval_s",
         "jobs.timeout",
-    } <= set(settings.RESTART_REQUIRED)
+    } & set(settings.RESTART_REQUIRED)
 
 
-def test_alert_target_settings_are_restart_required():
-    """The alert sinks are constructed once, at startup, in both the worker and
-    the cron producer — an edit cannot reach a live daemon."""
-    assert {
+def test_alert_target_settings_are_live():
+    """Each daemon's alert sink reads the targets on every alert and rebuilds
+    the platform sinks when they change."""
+    assert not {
         "slack.alert_target",
         "telegram.alert_target",
-    } <= set(settings.RESTART_REQUIRED)
+    } & set(settings.RESTART_REQUIRED)
 
 
 def test_check_reload_ignores_a_field_that_is_re_read(operator_settings):

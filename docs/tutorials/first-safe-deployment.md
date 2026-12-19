@@ -71,8 +71,9 @@ Start the Slack daemon, then ask the bot to run `git status`. Ask it next to run
 command Claude considers sensitive, such as `git init` in a temporary directory. The
 second request should produce an approval card in the originating conversation.
 
-Restart the daemon after changing `sandbox.mode` or `permissions.mode`. Other timing
-and policy edits follow the lifecycle in the [settings reference](../reference/settings.md).
+Restart the daemon after changing `sandbox.mode`. A `permissions.mode` edit applies from
+the next turn. Other timing and policy edits follow the lifecycle in the
+[settings reference](../reference/settings.md).
 
 You now have three separate controls:
 

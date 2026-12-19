@@ -487,35 +487,15 @@ RESTART_REQUIRED = (
     "agent.codex.chatgpt_via_broker",
     # PATH shims, written once into the agent's environment.
     "commands",
-    # Decides whether the approval service is constructed at all, and whether the
-    # shim and MCP config are written.
-    "permissions.mode",
     # Registered with Slack at startup. An edit that took effect locally would point
     # the daemon at a command nothing is listening for.
     "slack.slash_command",
     # The queue adapter is built once, and the worker on the other side of it was
     # started separately with the old value.
     "jobs.queue_kind",
-    # The worker and its runner are constructed once. Applying only some of
-    # these values to a live loop would create a misleading mixed posture.
-    "jobs.concurrency",
-    "jobs.poll_interval_s",
-    "jobs.timeout",
-    # Read once, when the startup sweep runs. An edit lands at the next restart.
-    "jobs.workspace_keep_days",
-    "jobs.keyed_workspace_max",
-    # The alert sinks are constructed once, at startup, in the worker, the cron
-    # producer and the chat daemons.
-    "slack.alert_target",
-    "telegram.alert_target",
-    # The canary runs once, when the Slack daemon starts.
-    "slack.startup_canary",
-    "security.strict_config",
-    "security.taint",
     # Decides whether credentials live in brokerd or in this process;
     # the brokers are constructed once at startup either way.
     "broker.privsep",
-    "limits.max_concurrent_turns",
     "policy.mode",
 )
 

@@ -327,7 +327,16 @@ def test_worker_depends_only_on_ports() -> None:
     cof = {m for m in mods if m.split(".")[0] == "claude_on_the_fly"}
     assert cof <= {"claude_on_the_fly.jobs.core"}, f"worker reaches past ports: {cof}"
     roots = {m.split(".")[0] for m in mods}
-    assert roots <= {"__future__", "asyncio", "logging", "claude_on_the_fly"}
+    # `collections` is for `collections.abc.Callable` alone: the loop takes a
+    # setting as a value or as a function that reads it. Standard library, so
+    # the worker still depends on nothing of this project but its ports.
+    assert roots <= {
+        "__future__",
+        "asyncio",
+        "collections",
+        "logging",
+        "claude_on_the_fly",
+    }
 
 
 async def test_stop_watcher_is_created_once_per_loop(monkeypatch) -> None:
@@ -617,6 +626,59 @@ async def test_an_empty_claim_waits_even_while_another_job_runs() -> None:
     # spin over the same 200ms is thousands. The bound is deliberately loose so
     # only the pathology can trip it.
     assert q.claims < 60, f"claim() called {q.claims} times — the loop is spinning"
+
+
+async def test_raising_concurrency_applies_while_every_slot_is_busy() -> None:
+    """jobs.concurrency is live. A raise must not wait for a running job to
+    finish: with one long job holding the only slot, the loop re-reads the
+    value each poll and starts the queued jobs."""
+    q = _FakeQueue([_job(f"100-{n}", str(n)) for n in range(3)])
+    runner = _CancelCountingRunner()
+    notifier = _RecordingNotifier()
+    stop = asyncio.Event()
+    slots = {"value": 1}
+
+    loop_task = asyncio.create_task(
+        run_loop(
+            q,
+            runner,
+            notifier,
+            stop,
+            poll_interval_s=0.01,
+            concurrency=lambda: slots["value"],
+        )
+    )
+    await asyncio.sleep(0.1)
+    assert runner.started == 1
+
+    slots["value"] = 3
+
+    async def _all_started() -> None:
+        while runner.started < 3:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(_all_started(), timeout=2.0)
+    stop.set()
+    await asyncio.wait_for(loop_task, timeout=1.0)
+
+
+async def test_the_poll_interval_is_read_on_every_idle_wait() -> None:
+    """jobs.poll_interval_s is live: each idle wait reads the current value."""
+    q = _FakeQueue([])
+    reads = []
+
+    def interval() -> float:
+        reads.append(1)
+        return 0.01
+
+    stop = asyncio.Event()
+    loop_task = asyncio.create_task(
+        run_loop(q, _CancelCountingRunner(), _RecordingNotifier(), stop, interval)
+    )
+    await asyncio.sleep(0.15)
+    stop.set()
+    await asyncio.wait_for(loop_task, timeout=1.0)
+    assert len(reads) > 2
 
 
 # --- outcome recording ------------------------------------------------------

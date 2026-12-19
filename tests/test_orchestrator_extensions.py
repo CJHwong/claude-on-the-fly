@@ -381,14 +381,14 @@ class Life:
         self.calls.append(("stop", self.name))
 
 
-def _run_stub(monkeypatch, calls, *, intake_error=None):
+def _run_stub(monkeypatch, calls, *, intake_error=None, recovery_error=None):
     from unittest.mock import MagicMock
 
     from claude_on_the_fly import extensions
 
     def load(kind, context):
-        error = intake_error if kind is extensions.INTAKE else None
-        return Hooks((Life(kind.key, calls, error),))
+        errors = {extensions.INTAKE: intake_error, extensions.RECOVERY: recovery_error}
+        return Hooks((Life(kind.key, calls, errors.get(kind)),))
 
     monkeypatch.setattr(extensions, "load", load)
     monkeypatch.setattr(
@@ -431,4 +431,17 @@ class TestRunLifecycle:
         stub = _run_stub(monkeypatch, calls, intake_error=RuntimeError("no store"))
         with pytest.raises(ExtensionError, match="no store"):
             await orchestrator_mod.run(stub, "test")
+        assert ("frontend", "start") not in calls
+
+    async def test_a_recovery_hook_that_cannot_start_stops_the_intake_hook(
+        self, monkeypatch
+    ):
+        """The intake hook already started, so the failed start must undo it."""
+        from claude_on_the_fly.extensions import ExtensionError
+
+        calls: list[tuple[str, str]] = []
+        stub = _run_stub(monkeypatch, calls, recovery_error=RuntimeError("no db"))
+        with pytest.raises(ExtensionError, match="no db"):
+            await orchestrator_mod.run(stub, "test")
+        assert calls[-1] == ("stop", "intake")
         assert ("frontend", "start") not in calls

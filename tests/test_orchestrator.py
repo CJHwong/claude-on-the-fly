@@ -3465,15 +3465,15 @@ class TestConfigRestartNotice:
     ) -> None:
         """Reported where the operator already is, because that is where they will be
         right after saving the file."""
-        operator_settings.write_text('permissions:\n  mode: "off"\n')
+        operator_settings.write_text("broker:\n  privsep: enforce\n")
         settings.check_operator_settings()
-        operator_settings.write_text("permissions:\n  mode: ask\n")
+        operator_settings.write_text("broker:\n  privsep: legacy\n")
 
         await self._orchestrator(frontend)._report_config_restarts(7)
 
         assert len(frontend.sent) == 1
         body = frontend.sent[0][1].body
-        assert "permissions.mode" in body
+        assert "broker.privsep" in body
         assert "needs a restart" in body
         assert settings.FILENAME in body
 
@@ -3495,9 +3495,9 @@ class TestConfigRestartNotice:
     ) -> None:
         """check_reload compares against the startup baseline, so it keeps returning
         the same answer until a restart. Sending it every turn is noise."""
-        operator_settings.write_text('permissions:\n  mode: "off"\n')
+        operator_settings.write_text("broker:\n  privsep: enforce\n")
         settings.check_operator_settings()
-        operator_settings.write_text("permissions:\n  mode: ask\n")
+        operator_settings.write_text("broker:\n  privsep: legacy\n")
 
         orch = self._orchestrator(frontend)
         for _ in range(3):
@@ -3508,14 +3508,14 @@ class TestConfigRestartNotice:
     async def test_a_second_change_is_reported_again(
         self, frontend: StubFrontend, operator_settings
     ) -> None:
-        operator_settings.write_text('permissions:\n  mode: "off"\n')
+        operator_settings.write_text("broker:\n  privsep: enforce\n")
         settings.check_operator_settings()
         orch = self._orchestrator(frontend)
 
-        operator_settings.write_text("permissions:\n  mode: ask\n")
+        operator_settings.write_text("broker:\n  privsep: legacy\n")
         await orch._report_config_restarts(7)
         operator_settings.write_text(
-            "permissions:\n  mode: ask\ncommands:\n  tools: []\n"
+            "broker:\n  privsep: legacy\ncommands:\n  tools: []\n"
         )
         await orch._report_config_restarts(7)
 
@@ -3527,15 +3527,15 @@ class TestConfigRestartNotice:
     ) -> None:
         """So the next real change is reported, rather than swallowed by a flag that
         was never lowered."""
-        operator_settings.write_text('permissions:\n  mode: "off"\n')
+        operator_settings.write_text("broker:\n  privsep: enforce\n")
         settings.check_operator_settings()
         orch = self._orchestrator(frontend)
 
-        operator_settings.write_text("permissions:\n  mode: ask\n")
+        operator_settings.write_text("broker:\n  privsep: legacy\n")
         await orch._report_config_restarts(7)
-        operator_settings.write_text('permissions:\n  mode: "off"\n')
+        operator_settings.write_text("broker:\n  privsep: enforce\n")
         await orch._report_config_restarts(7)
-        operator_settings.write_text("permissions:\n  mode: ask\n")
+        operator_settings.write_text("broker:\n  privsep: legacy\n")
         await orch._report_config_restarts(7)
 
         assert len(frontend.sent) == 2
@@ -3545,9 +3545,9 @@ class TestConfigRestartNotice:
     ) -> None:
         """A missed notice is a log line. An exception here would take down the drain
         task with turns still queued."""
-        operator_settings.write_text('permissions:\n  mode: "off"\n')
+        operator_settings.write_text("broker:\n  privsep: enforce\n")
         settings.check_operator_settings()
-        operator_settings.write_text("permissions:\n  mode: ask\n")
+        operator_settings.write_text("broker:\n  privsep: legacy\n")
 
         orch = self._orchestrator(frontend)
         frontend.send = AsyncMock(side_effect=RuntimeError("slack is down"))
@@ -3806,6 +3806,76 @@ async def test_the_spawn_env_carries_both_egress_and_approval_routing(
     assert cotf_approve.ENDPOINT_ENV in seen
 
 
+async def test_switching_approvals_on_applies_from_the_next_turn(
+    operator_settings, monkeypatch, tmp_path
+):
+    """permissions.mode is live. A turn under off gets no approval routing; the
+    next turn after the edit gets it, with no restart. A mid-turn edit leaves
+    the running turn as it started."""
+    from claude_on_the_fly import cotf_approve
+    from claude_on_the_fly import permissions as perms
+
+    operator_settings.write_text('permissions:\n  mode: "off"\n')
+    settings.check_operator_settings()
+    frontend = StubFrontend()
+    manager = orchestrator_mod.SessionPermissions(frontend, "slack")
+    orch = Orchestrator(frontend, "test", permissions_manager=manager)
+    seen: list[dict] = []
+
+    async def fake_run(*_args, **_kwargs):
+        from claude_on_the_fly import sandbox
+
+        env = sandbox._SESSION_ENV.get() or {}
+        seen.append(
+            {
+                "routed": cotf_approve.ENDPOINT_ENV in env,
+                "mode": perms.configured().mode,
+            }
+        )
+        operator_settings.write_text("permissions:\n  mode: ask\n")
+        return Response(body="done")
+
+    monkeypatch.setattr(orchestrator_mod.agent, "run", fake_run)
+    monkeypatch.setattr(orch, "_workspace_for", lambda _chat: tmp_path, raising=False)
+    try:
+        await orch._process(1, Turn(text="first"))
+        await orch._process(1, Turn(text="second"))
+    finally:
+        await manager.close_all()
+    assert seen == [
+        {"routed": False, "mode": "off"},
+        {"routed": True, "mode": "ask"},
+    ]
+
+
+async def test_an_off_turn_is_not_checked_for_an_unasked_gate(
+    operator_settings, monkeypatch, tmp_path
+):
+    """A chat keeps its approval service after approvals go off. Its turns
+    are no longer gated, so reporting them as UNSUPERVISED would be noise."""
+    operator_settings.write_text("permissions:\n  mode: ask\n")
+    frontend = StubFrontend()
+    manager = orchestrator_mod.SessionPermissions(frontend, "slack")
+    orch = Orchestrator(frontend, "test", permissions_manager=manager)
+
+    async def fake_run(*_args, **_kwargs):
+        return Response(body="done", tool_counts={"Bash": 2})
+
+    checked: list[int] = []
+    monkeypatch.setattr(
+        manager, "check_turn", lambda chat_id, *_a: checked.append(chat_id)
+    )
+    monkeypatch.setattr(orchestrator_mod.agent, "run", fake_run)
+    monkeypatch.setattr(orch, "_workspace_for", lambda _chat: tmp_path, raising=False)
+    try:
+        await orch._process(1, Turn(text="gated"))
+        operator_settings.write_text('permissions:\n  mode: "off"\n')
+        await orch._process(1, Turn(text="ungated"))
+    finally:
+        await manager.close_all()
+    assert checked == [1]
+
+
 async def test_start_sandbox_writes_the_approval_shim_when_approvals_are_on(
     monkeypatch, operator_settings
 ):
@@ -3858,9 +3928,11 @@ async def test_start_sandbox_writes_approval_artifacts_with_sandbox_off(
     assert written == ["shim", "mcp", "pty"]
 
 
-async def test_start_sandbox_writes_no_shim_when_approvals_are_off(
+async def test_start_sandbox_writes_the_shim_when_approvals_are_off(
     monkeypatch, operator_settings
 ):
+    """permissions.mode is live, so the files an ask turn points claude and
+    codex at must exist before anyone switches it on."""
     from claude_on_the_fly import permissions as perms
 
     monkeypatch.setenv("COTF_SANDBOX", "env")
@@ -3882,10 +3954,12 @@ async def test_start_sandbox_writes_no_shim_when_approvals_are_off(
     monkeypatch.setattr(
         orchestrator_mod.sandbox, "verify_denials", AsyncMock(return_value={})
     )
-    monkeypatch.setattr(
-        perms, "write_shim", lambda: pytest.fail("wrote a shim with approvals off")
-    )
+    written: list[str] = []
+    monkeypatch.setattr(perms, "write_shim", lambda: written.append("shim"))
+    monkeypatch.setattr(perms, "write_mcp_config", lambda: written.append("mcp"))
+    monkeypatch.setattr(perms, "write_pty_settings", lambda: written.append("pty"))
     await orchestrator_mod._start_sandbox(StubFrontend())
+    assert written == ["shim", "mcp", "pty"]
 
 
 async def test_check_turn_ignores_a_claude_turn_of_reads(operator_settings, caplog):
@@ -4871,8 +4945,8 @@ async def test_run_alerts_daemon_failures_and_starts_the_canary(
     built: list[dict] = []
     monkeypatch.setattr(
         orchestrator_mod,
-        "build_alert_sink",
-        lambda env, **kwargs: built.append(kwargs),
+        "live_alert_sink",
+        lambda **kwargs: built.append(kwargs),
     )
     canary = AsyncMock()
     monkeypatch.setattr(Orchestrator, "run_canary", canary)

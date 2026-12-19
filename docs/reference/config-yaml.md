@@ -456,7 +456,7 @@ Operator overrides replace packaged entries by name. They do not inherit the pac
 
 | Key | Type / default | Values and effect | Lifecycle |
 |---|---|---|---|
-| `mode` | string / `off` | `off` or `ask` | Restart required |
+| `mode` | string / `off` | `off` or `ask` | Next turn |
 | `claude_mode` | string / `default` | `default`, `acceptEdits`, `manual`, `auto` | Next turn |
 | `ttl_seconds` | positive number / `1800` | Lifetime assigned to new grants | Next grant |
 | `timeout_seconds` | positive number / `300` | Operator answer window for subsequent requests | Next turn |
@@ -491,8 +491,8 @@ not an unbounded workspace history replay. None of these bounds is a setting.
 | `stats` | string / `summary` | `off`, `summary`, `detailed`; invalid uses summary | Immediate |
 | `slash_command` | string / unset | Bot-token Slack command | Restart required |
 | `job_command` | string / `$job` | Prefix for background work; empty disables | Restart Slack |
-| `alert_target` | string / unset | Slack channel or DM id for alerts: cron and job failures, a Slack message handler that raises (at most one alert per 30 minutes), and a failed startup canary; unset disables alerts | Restart chat, jobs and cron |
-| `startup_canary` | boolean / `false` | At startup, run one agent turn that must answer `PONG`; a failure is logged, shown in the dashboard and `claude-tui status`, and sent to `alert_target`. Costs one agent turn per start | Restart Slack |
+| `alert_target` | string / unset | Slack channel or DM id for alerts: cron and job failures, a Slack message handler that raises (at most one alert per 30 minutes), and a failed startup canary; unset disables alerts | Next alert |
+| `startup_canary` | boolean / `false` | At startup, run one agent turn that must answer `PONG`; a failure is logged, shown in the dashboard and `claude-tui status`, and sent to `alert_target`. Costs one agent turn per start | Startup |
 | `progress_end_label` | boolean / `false` | When a turn ends, add `✓ Completed` or `■ Stopped` as the last line of its progress timeline in a DM or group DM | Immediate |
 | `session_cap` | positive integer / `1000` | Retained thread sessions; invalid uses default | Immediate |
 | `reply_soft_limit` | positive integer / `10` | Turns admitted per thread before `$continue` is required; a turn counts when it reaches the agent, so messages queued behind a running one are counted too | Immediate |
@@ -583,7 +583,7 @@ reaction and leave the next message's suppression flag in place.
 |---|---|---|---|
 | `allowed_user_id` | integer / required | Sole authorized user and fallback approval DM | Immediate |
 | `stats` | string / `summary` | `off`, `summary`, or `detailed` | Immediate |
-| `alert_target` | integer / unset | Telegram chat id for alerts: cron and job failures, and the Slack daemon's own failures; unset disables alerts | Restart chat, jobs and cron |
+| `alert_target` | integer / unset | Telegram chat id for alerts: cron and job failures, and the Slack daemon's own failures; unset disables alerts | Next alert |
 | `personas` | mapping / empty | Per-chat instructions file, keyed by chat id or `default` | Immediate |
 
 Changing `allowed_user_id` immediately revokes the previous ID for messages and approval
@@ -603,11 +603,11 @@ shortcut list is suppressed; a reply without a suggestions block shows no button
 | Key | Type / default | Effect | Lifecycle |
 |---|---|---|---|
 | `queue_kind` | string / `file` | Queue adapter shared by producer and worker | Restart Slack and jobs |
-| `concurrency` | integer / `1` | Concurrent agent processes; below 1 uses 1 | Restart jobs |
-| `poll_interval_s` | number / `2.0` | Idle queue polling interval | Restart jobs |
-| `timeout` | number / agent default | Per-job wall clock; `<=0` means unlimited | Restart jobs |
-| `workspace_keep_days` | integer / `30` | Retention for finished one-shot job workspaces; `0` keeps them forever. A job with a session key keeps its workspace indefinitely | Restart jobs |
-| `keyed_workspace_max` | integer / `0` | Keyed job workspaces kept per platform. Over the cap, the least recently touched are deleted at worker startup, with their agent sessions. `0` keeps them all | Restart jobs |
+| `concurrency` | integer / `1` | Concurrent agent processes; below 1 uses 1 | Next pass of the worker loop |
+| `poll_interval_s` | number / `2.0` | Idle queue polling interval | Next pass of the worker loop |
+| `timeout` | number / agent default | Per-job wall clock; `<=0` means unlimited | Next job |
+| `workspace_keep_days` | integer / `30` | Retention for finished one-shot job workspaces; `0` keeps them forever. A job with a session key keeps its workspace indefinitely | Next daily sweep |
+| `keyed_workspace_max` | integer / `0` | Keyed job workspaces kept per platform. Over the cap, the least recently touched are deleted at worker startup, with their agent sessions. `0` keeps them all | Next daily sweep |
 | `diagnose_failures` | boolean / `false` | Experimental. Appends deterministic signals read from the run's own transcript to a failed job's alert. codex and claude; another backend alerts exactly as before | Live |
 | `max_attempts` | integer / `3` | Poison-job bound: a job claimed this many times without completing is dead-lettered to `failed/` and the origin is notified/alerted, instead of running again. Below 1 falls back to 3 with a warning | Restart jobs (read at queue construction) |
 | `require_signed` | boolean / `true` | Queue payloads are HMAC-SHA256 signed at enqueue (and re-signed at claim/requeue stamps). An invalid signature is quarantined and never runs, in either mode. An *unsigned* payload is a pre-signing legacy file: required (default) quarantines it like a forgery; `false` is the one-time migration mode — unsigned legacy files run with a warning and are re-signed at claim. Read per operation, so flipping it for a migration needs no restart; an unparseable value fails closed (required). Turn it back on once the legacy queue has drained | Immediate |
@@ -718,15 +718,15 @@ stops startup. The protocols are in
 
 | Key | Type / default | Effect | Lifecycle |
 |---|---|---|---|
-| `strict_config` | string / `enforce` | `enforce` (default): broken security config **refuses to load** instead of degrading to weaker bundled defaults, at three places — (1) the whole file: unparseable YAML, duplicate keys, or `config.yaml` not a regular file; (2) unknown keys: an unrecognised top-level section, or an unrecognised nested key inside a security section; (3) a security section that is not a mapping, or a security field whose value cannot be read as its type. Security sections are `accounts`, `routing`, `egress`, `commands`, `permissions`, `sandbox`, `slack`, `telegram`, `security`, `policy`, `jobs`, `broker`, `limits`, `agent`, `verified_reply`, `extensions`. Individual readers add their own refusals on top (e.g. a malformed `egress.never_ask`, an unusable `permissions` block, a bad `commands` tool entry). `warn` restores the old degrade-and-log behaviour for a migration window: the broken piece falls back to bundled/code defaults and everything else still loads. An unrecognised `strict_config` value itself is an error in both modes | Restart required |
-| `taint` | string / `warn` (new installs seed `enforce`) | Execution-risk taint gate for cloned/downloaded content: `enforce` refuses to execute tainted paths until a path+digest-bound approval clears them; `warn` logs; `off` disables | Restart required |
+| `strict_config` | string / `enforce` | `enforce` (default): broken security config **refuses to load** instead of degrading to weaker bundled defaults, at three places — (1) the whole file: unparseable YAML, duplicate keys, or `config.yaml` not a regular file; (2) unknown keys: an unrecognised top-level section, or an unrecognised nested key inside a security section; (3) a security section that is not a mapping, or a security field whose value cannot be read as its type. Security sections are `accounts`, `routing`, `egress`, `commands`, `permissions`, `sandbox`, `slack`, `telegram`, `security`, `policy`, `jobs`, `broker`, `limits`, `agent`, `verified_reply`, `extensions`. Individual readers add their own refusals on top (e.g. a malformed `egress.never_ask`, an unusable `permissions` block, a bad `commands` tool entry). `warn` restores the old degrade-and-log behaviour for a migration window: the broken piece falls back to bundled/code defaults and everything else still loads. An unrecognised `strict_config` value itself is an error in both modes | Immediate |
+| `taint` | string / `warn` (new installs seed `enforce`) | Execution-risk taint gate for cloned/downloaded content: `enforce` refuses to execute tainted paths until a path+digest-bound approval clears them; `warn` logs; `off` disables | Immediate |
 | `output_sanitize` | string / `on` | Sanitize untrusted output (ANSI/control stripping, secret-shape masking, length caps) before prompts/logs; `off` disables the command-broker pass | Next turn |
 
 ## `limits`
 
 | Key | Type / default | Effect | Lifecycle |
 |---|---|---|---|
-| `max_concurrent_turns` | integer / `4` (bundled; unset inherits it, no unlimited spelling) | Cross-process cap on concurrent agent turns: daemons/jobs sharing a data dir share one slot pool (`state/limits/`, strictest declared limit wins; different data dirs share only via a common absolute `COTF_LIMITS_STATE_DIR`); excess turns queue | Restart required |
+| `max_concurrent_turns` | integer / `4` (bundled; unset inherits it, no unlimited spelling) | Cross-process cap on concurrent agent turns: daemons/jobs sharing a data dir share one slot pool (`state/limits/`, strictest declared limit wins; different data dirs share only via a common absolute `COTF_LIMITS_STATE_DIR`); excess turns queue | Next turn |
 | `turn_timeout_seconds` | number / unset | Default turn timeout when a caller passes none | Next turn |
 
 ## `policy`

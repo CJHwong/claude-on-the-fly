@@ -47,7 +47,7 @@ from claude_on_the_fly.jobs.agent_runner import (
     OrchestratorAgentRunner,
     sweep_run_workspaces,
 )
-from claude_on_the_fly.jobs.alerts import build_alert_sink
+from claude_on_the_fly.jobs.alerts import live_alert_sink
 from claude_on_the_fly.jobs.brokers import JobBrokers
 from claude_on_the_fly.jobs.core import (
     AgentRunner,
@@ -96,8 +96,32 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+# Bad values already warned about, as (setting, value). The worker loop reads
+# its settings on every pass, so a warning per read would repeat every poll.
+_WARNED: set[tuple[str, float]] = set()
+
+
+def _warn_once(name: str, value: float, message: str, *args: object) -> None:
+    if (name, value) in _WARNED:
+        return
+    _WARNED.add((name, value))
+    logger.warning(message, *args)
+
+
 def _poll_interval_s() -> float:
-    return _env_float("JOBS_POLL_INTERVAL_S", DEFAULT_POLL_INTERVAL_S)
+    """Seconds an idle worker waits before claiming again. Zero or less would
+    spin the loop on claim(), so it falls back to the default."""
+    value = _env_float("JOBS_POLL_INTERVAL_S", DEFAULT_POLL_INTERVAL_S)
+    if value <= 0:
+        _warn_once(
+            "JOBS_POLL_INTERVAL_S",
+            value,
+            "JOBS_POLL_INTERVAL_S=%s is not above 0, using %s",
+            value,
+            DEFAULT_POLL_INTERVAL_S,
+        )
+        return DEFAULT_POLL_INTERVAL_S
+    return value
 
 
 def _concurrency() -> int:
@@ -111,7 +135,9 @@ def _concurrency() -> int:
     """
     value = int(_env_float("JOBS_CONCURRENCY", DEFAULT_CONCURRENCY))
     if value < 1:
-        logger.warning("JOBS_CONCURRENCY=%s is below 1, using 1", value)
+        _warn_once(
+            "JOBS_CONCURRENCY", value, "JOBS_CONCURRENCY=%s is below 1, using 1", value
+        )
         return 1
     return value
 
@@ -201,7 +227,7 @@ def build_components(
 
     queue = make_queue()
     runner = OrchestratorAgentRunner(
-        data_dir=agent.DATA_DIR, timeout=_timeout_s(), brokers=brokers
+        data_dir=agent.DATA_DIR, timeout=_timeout_s, brokers=brokers
     )
     # One worker drains both producers, so delivery has to fan back out by where
     # the job came from: a Slack thread, or the cron entry's own log file.
@@ -219,9 +245,10 @@ def build_components(
     # Closes the producer's feedback loop: cron records attempts when it
     # enqueues, this records how they turned out, and its backoff reads both.
     recorder = KeyStateOutcomeRecorder(KeyStateStore(agent.DATA_DIR / "jobs"))
-    # Failure alerts: None when no target is configured, so an install that
-    # never set one behaves exactly as it did before.
-    alert_sink = build_alert_sink(env)
+    # Failure alerts follow config.yaml: each alert reads the current targets,
+    # so setting one applies without a restart. With none set, nothing is sent,
+    # as before.
+    alert_sink = live_alert_sink(cron_only=True)
     return queue, runner, notifier, recorder, alert_sink
 
 
@@ -247,6 +274,57 @@ def _running_jobs(runner: OrchestratorAgentRunner) -> dict:
             for job_id, info in runner.in_flight.items()
         ]
     }
+
+
+# How often the worker sweeps workspaces while it runs, after the startup
+# sweep. Daily matches the cron retention sweep's cadence.
+DAILY_SWEEP_INTERVAL_S = 86400.0
+
+
+async def _daily_sweeps(
+    runner: OrchestratorAgentRunner,
+    stop: asyncio.Event,
+    interval_s: float = DAILY_SWEEP_INTERVAL_S,
+) -> None:
+    """Sweep workspaces once per interval until `stop` is set.
+
+    Each run reads `jobs.workspace_keep_days` and `jobs.keyed_workspace_max`
+    afresh, so an edit applies at the next run without a restart. A worker
+    that never restarts also accumulates workspaces, so the startup sweep
+    alone did not bound them. The sweep asks the runner, right before each
+    deletion, whether a running job holds that workspace, and skips it if so.
+
+    It runs in a thread, as the startup sweep does. A daily run finds one day
+    of output, so it is short and cannot hold up a shutdown for long.
+    """
+
+    def in_use(path: Path) -> bool:
+        return any(
+            Path(info["workspace"]) == path for info in list(runner.in_flight.values())
+        )
+
+    while True:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval_s)
+            return
+        except TimeoutError:
+            pass
+        try:
+            retired = await asyncio.to_thread(
+                sweep_run_workspaces,
+                agent.DATA_DIR,
+                days=_workspace_keep_days(),
+                keyed_max=_keyed_workspace_max(),
+                in_use=in_use,
+            )
+        except Exception:
+            logger.exception("claude-jobs: daily workspace sweep failed")
+            continue
+        if retired:
+            logger.info(
+                "claude-jobs: retired %d finished job workspace(s) past retention",
+                len(retired),
+            )
 
 
 def _startup_sweeps(ledger: ProcessLedger) -> tuple[int, list[Path]]:
@@ -288,6 +366,7 @@ async def _run(token: str) -> None:
     heartbeat = HeartbeatWriter("jobs")
     heartbeat.claim()
     heartbeat_task: asyncio.Task[None] | None = None
+    sweep_task: asyncio.Task[None] | None = None
     ledger: ProcessLedger | None = None
     brokers: JobBrokers | None = None
     listener_attached = False
@@ -361,24 +440,32 @@ async def _run(token: str) -> None:
                 len(retired),
             )
 
-        concurrency = _concurrency()
         logger.info(
             "claude-jobs: started (poll every %.1fs, up to %d job(s) at once)",
             _poll_interval_s(),
-            concurrency,
+            _concurrency(),
         )
 
+        sweep_task = asyncio.create_task(
+            _daily_sweeps(cast(OrchestratorAgentRunner, runner), stop)
+        )
+
+        # The functions, not their values: the loop reads both on every pass,
+        # so an edit to config.yaml applies without a restart.
         await run_loop(
             queue,
             runner,
             notifier,
             stop,
-            _poll_interval_s(),
-            concurrency=concurrency,
+            _poll_interval_s,
+            concurrency=_concurrency,
             recorder=recorder,
             alert_sink=alert_sink,
         )
     finally:
+        if sweep_task is not None:
+            sweep_task.cancel()
+            await asyncio.gather(sweep_task, return_exceptions=True)
         if hooks_started:
             await jobs_hooks.stop()
         if brokers is not None:

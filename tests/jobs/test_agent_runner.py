@@ -436,6 +436,26 @@ async def test_job_timeout_overrides_the_runner_default(tmp_path: Path) -> None:
     assert mock_run.call_args.kwargs["timeout"] == 7.5
 
 
+async def test_the_runner_reads_a_timeout_source_once_per_job(tmp_path: Path) -> None:
+    """jobs.timeout is live: the worker passes a function, and each job reads it
+    when the job starts. An edit applies from the next job without a restart."""
+    limits = iter([42.0, 90.0])
+    runner = OrchestratorAgentRunner(data_dir=tmp_path, timeout=lambda: next(limits))
+    with (
+        patch("claude_on_the_fly.jobs.agent_runner.agent.run") as mock_run,
+        patch("claude_on_the_fly.jobs.agent_runner.agent.ensure_persona"),
+        patch(
+            "claude_on_the_fly.jobs.agent_runner.current_backend_key",
+            return_value="claude:native:sonnet",
+        ),
+    ):
+        mock_run.return_value = Response(body="ok")
+        await runner.run(_job("p"))
+        await runner.run(_job("q"))
+
+    assert [c.kwargs["timeout"] for c in mock_run.call_args_list] == [42.0, 90.0]
+
+
 async def test_job_without_a_timeout_falls_back_to_the_runner(tmp_path: Path) -> None:
     """None means "use what the worker was configured with", not "no limit" —
     only JOBS_TIMEOUT can say the latter."""

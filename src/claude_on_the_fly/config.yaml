@@ -283,7 +283,8 @@ commands:
       env_passthrough: [AWS_PROFILE, AWS_REGION, AWS_DEFAULT_REGION, AWS_PAGER, NO_COLOR]
 
 permissions:
-  # Whether a tool call can reach you for approval. Changing mode needs a restart.
+  # Whether a tool call can reach you for approval. A change applies from the
+  # next turn; a turn already running keeps the mode it started with.
   #
   #   off  (default)  Nothing is gated. Byte-identical to the behaviour before
   #                   this feature existed, including --permission-mode
@@ -743,7 +744,8 @@ slack:
   # Background-job trigger. Absent means $job; set it empty ("") to turn jobs off.
   # Trigger and queue are constructed at Slack startup, so changing it needs a restart.
   # job_command: "$job"
-  # Failure-alert target: a Slack channel or DM id. Unset = no alerts. Needs a restart.
+  # Failure-alert target: a Slack channel or DM id. Unset = no alerts. The next
+  # alert reads it; no restart needed.
   # Gets cron and job failures, and this daemon's own: a message handler that
   # raises, or a startup canary that fails.
   # alert_target: C0123456789
@@ -779,9 +781,8 @@ telegram:
   # stats: summary
 
   # Failure-alert target for cron/job failures: a Telegram chat id (a DM chat
-  # id equals the user id). Unset means no alerts. The worker and the cron
-  # producer build their alert sinks at startup, so changing it needs a
-  # restart.
+  # id equals the user id). Unset means no alerts. The next alert reads it;
+  # no restart needed.
   # alert_target: 123456789
 
   # Per-chat persona, keyed by chat id, plus `default`. docs/reference/persona.md
@@ -801,25 +802,28 @@ jobs:
   # worker is a separate process started with the old value.
   # queue_kind: file
 
-  # Worker construction settings. All three need a claude-jobs restart.
-  # concurrency is how many agent CLIs this machine hosts, separate from a cron
-  # entry's own max_concurrent. timeout of 0 or less means no limit.
+  # Worker settings, read while the worker runs: concurrency and
+  # poll_interval_s on every pass of the loop, timeout when each job starts. An
+  # edit applies without a restart. Lowering concurrency cancels nothing; the
+  # running jobs finish and are not replaced. concurrency is how many agent
+  # CLIs this machine hosts, separate from a cron entry's own max_concurrent.
+  # timeout of 0 or less means no limit. poll_interval_s must be above 0.
   # concurrency: 1
   # poll_interval_s: 2.0
   # timeout: 3600
 
   # How long a finished one-shot job workspace is kept before the worker retires
-  # it at startup, in days; 0 keeps them forever. Only workspaces under
+  # it, in days, at startup and then once a day; 0 keeps them forever. Only workspaces under
   # workspaces/<platform>/__runs are swept. A job with a session key keeps its
   # workspace indefinitely, however old: that is what turn 2 resumes from.
-  # Needs a claude-jobs restart.
+  # The next sweep reads it; no restart needed.
   # workspace_keep_days: 30
 
   # How many keyed job workspaces (one per session key) each platform keeps.
   # Over the cap, the least recently touched go at worker startup, with their
   # agent sessions. That ends the continuity of those keys. 0 or absent keeps
   # them all. Set it when a producer mints a new key per poll and the disk
-  # grows. Needs a claude-jobs restart.
+  # grows. The next sweep reads it; no restart needed.
   # keyed_workspace_max: 0
 
   # Experimental. On a failed job, read the run's own transcript and append
@@ -942,7 +946,7 @@ security:
   # output_sanitize: "on"
 
 limits:
-  # Global turn governance. Restart to apply max_concurrent_turns.
+  # Global turn governance. max_concurrent_turns applies from the next turn.
   # The cap is cross-process: chat daemons and the jobs worker sharing
   # one data dir share one slot pool (state/limits/), and the strictest
   # declared limit wins. Daemons with different data dirs only share a
