@@ -7,8 +7,10 @@ the function they exercise, in file order.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -523,3 +525,38 @@ async def test_preflight_logs_every_posture_warning_before_probing(
     assert "sandbox: posture is loose" in "\n".join(
         r.getMessage() for r in caplog.records
     )
+
+
+async def test_daemons_probing_session_writes_at_once_keep_their_own_markers(
+    tmp_path, monkeypatch
+):
+    """Slack, cron and jobs start within a second of each other. Without
+    `scope_sessions` they probe one shared claude projects directory, and a fixed
+    marker name let one daemon unlink the marker another had just written. The
+    victim saw exit 0 and no file, and refused to start. Measured on the deployed
+    macOS host on 2026-12-19: the jobs daemon stayed down after an upgrade."""
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    codex_home = tmp_path / "codex"
+    (codex_home / "sessions").mkdir(parents=True)
+    monkeypatch.setattr(
+        sandbox, "_claude_session_paths", lambda _ws: (tmp_path, projects, projects)
+    )
+    monkeypatch.setattr(
+        sandbox, "_codex_session_paths", lambda _ws: (codex_home, codex_home)
+    )
+    # Both probes write before either checks: the interleaving that hit the host.
+    both_wrote = asyncio.Barrier(2)
+
+    async def run_jailed(argv, _workspace, timeout=20):
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        await both_wrote.wait()
+        return done.returncode, done.stdout + done.stderr
+
+    monkeypatch.setattr(sandbox, "_run_jailed", run_jailed)
+    await asyncio.gather(
+        sandbox._preflight_session_write(tmp_path),
+        sandbox._preflight_session_write(tmp_path),
+    )
+    assert list(projects.iterdir()) == []
+    assert list((codex_home / "sessions").iterdir()) == []

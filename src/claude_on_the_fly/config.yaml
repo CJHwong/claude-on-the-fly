@@ -815,6 +815,13 @@ jobs:
   # Needs a claude-jobs restart.
   # workspace_keep_days: 30
 
+  # How many keyed job workspaces (one per session key) each platform keeps.
+  # Over the cap, the least recently touched go at worker startup, with their
+  # agent sessions. That ends the continuity of those keys. 0 or absent keeps
+  # them all. Set it when a producer mints a new key per poll and the disk
+  # grows. Needs a claude-jobs restart.
+  # keyed_workspace_max: 0
+
   # Experimental. On a failed job, read the run's own transcript and append
   # deterministic signals to the alert: whether the agent finished its turn, how
   # the wall clock split between the model and its tools, whether a script the

@@ -243,6 +243,7 @@ FIELDS: dict[str, Field] = {
     "jobs.poll_interval_s": Field("JOBS_POLL_INTERVAL_S"),
     "jobs.timeout": Field("JOBS_TIMEOUT"),
     "jobs.workspace_keep_days": Field("JOBS_WORKSPACE_KEEP_DAYS"),
+    "jobs.keyed_workspace_max": Field("JOBS_KEYED_WORKSPACE_MAX"),
     "jobs.diagnose_failures": Field("JOBS_DIAGNOSE_FAILURES"),
     "logs.keep_days": Field("COTF_LOG_KEEP_DAYS"),
     "logs.host_tag": Field("COTF_HOST_TAG"),
@@ -491,6 +492,7 @@ RESTART_REQUIRED = (
     "jobs.timeout",
     # Read once, when the startup sweep runs. An edit lands at the next restart.
     "jobs.workspace_keep_days",
+    "jobs.keyed_workspace_max",
     # The alert sinks are constructed once, at startup, in the worker, the cron
     # producer and the chat daemons.
     "slack.alert_target",

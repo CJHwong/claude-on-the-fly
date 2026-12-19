@@ -65,6 +65,7 @@ migration window. See the [`security` reference](config-yaml.md#security).
 | `jobs.poll_interval_s` | Jobs daemon | Worker loop receives it at startup |
 | `jobs.timeout` | Jobs daemon | Agent runner is constructed with it |
 | `jobs.workspace_keep_days` | Jobs daemon | Read once, by the startup workspace sweep |
+| `jobs.keyed_workspace_max` | Jobs daemon | Read once, by the startup workspace sweep |
 | `agent.codex.chatgpt_via_broker` | Chat and jobs daemons | Adds a route to the credential broker, which is built once |
 | `security.strict_config` | All daemons | Governs the loaders themselves; a running process keeps its startup posture |
 | `security.taint` | Chat and jobs daemons | The execution-risk gate is wired at startup |
