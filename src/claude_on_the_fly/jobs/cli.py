@@ -31,6 +31,7 @@ from claude_on_the_fly import (
     agent,
     checks,
     envfile,
+    extensions,
     sandbox,
     sandbox_routes,
     settings,
@@ -205,6 +206,11 @@ def build_components(
             "cron": LogNotifier(append_log),
         }
     )
+    # Deployment hooks (`extensions.jobs`) wrap both once, before the worker
+    # sees them. None configured returns the two unchanged.
+    runner, notifier = extensions.load(
+        extensions.JOBS, extensions.ExtensionContext(platform="jobs")
+    ).wrap(runner, notifier)
     # Closes the producer's feedback loop: cron records attempts when it
     # enqueues, this records how they turned out, and its backoff reads both.
     recorder = KeyStateOutcomeRecorder(KeyStateStore(agent.DATA_DIR / "jobs"))
