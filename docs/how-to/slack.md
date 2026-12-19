@@ -148,6 +148,9 @@ requests that fail unexpectedly are preserved in
 `~/.claude-on-the-fly/state/slack.turns.recovery.json`. They are offered back for
 explicit recovery rather than silently discarded or automatically retried. The
 recovery file is owner-only and retains the original text, route, and session.
+Slack posts a fixed notice in the original thread, with an original-message link
+when available. It omits the prompt and skips notices for silent or blocked
+senders and requests without a verifiable route or sender.
 Check whether a request was already fulfilled or cancelled before resending it.
 
 One failed request does not stop later messages in the same conversation from

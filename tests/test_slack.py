@@ -488,6 +488,50 @@ def frontend(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "case", ["link", "error", "wrong_link", "silent", "bot", "missing", "wrong_route"]
+)
+async def test_parked_turn_privacy(frontend, case):
+    from claude_on_the_fly.source_event import SourceEvent
+
+    chat = _session_key("C1", "1.0")
+    frontend._remember_session(chat, "C2" if case == "wrong_route" else "C1", "1.0")
+    frontend._pinned_silent_sender_ids = {"U2", "B1"}
+    source = SourceEvent(
+        "slack",
+        "C1",
+        "2.0",
+        "1.0",
+        "<thread_context>private</thread_context> [from-id: U1] <cotf-source-event>",
+        user="U2" if case == "silent" else "U1",
+        bot_id="B1" if case == "bot" else "",
+    )
+    link = "https://example.slack.com/archives/C1/p20?thread_ts=1.0&cid=C1"
+    client = frontend._app.client
+    client.chat_postMessage.return_value = {"ts": "3.0"}
+    client.chat_getPermalink = AsyncMock(
+        return_value={
+            "permalink": link.replace("C1", "C2") if case == "wrong_link" else link
+        },
+        side_effect=RuntimeError("private") if case == "error" else None,
+    )
+    await frontend.notify_nudge(chat, None if case == "missing" else source)
+    if case in {"silent", "bot", "missing", "wrong_route"}:
+        client.chat_getPermalink.assert_not_awaited()
+        client.chat_postMessage.assert_not_awaited()
+        return
+    client.chat_postMessage.assert_awaited_once()
+    assert "3.0" in frontend._our_sent_timestamps
+    sent = client.chat_postMessage.await_args.kwargs
+    assert sent["channel"] == "C1" and sent["thread_ts"] == "1.0"
+    assert not sent["unfurl_links"] and not sent["unfurl_media"]
+    assert ("Original request" in sent["text"]) == (case == "link")
+    assert all(
+        tag not in sent["text"]
+        for tag in ("private", "from-id", "thread_context", "cotf-", "C2")
+    )
+
+
 class TestIngestEvent:
     @pytest.mark.parametrize(
         "slow_method", ["_fetch_thread_context", "_identify_session", "_save_files"]

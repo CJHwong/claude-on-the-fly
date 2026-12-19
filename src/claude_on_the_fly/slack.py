@@ -49,7 +49,12 @@ from claude_on_the_fly.event_dedupe import ProcessedEvents
 from claude_on_the_fly.heartbeat import live_pid
 from claude_on_the_fly.jobs.core import Job, JobQueue, QueueRow
 from claude_on_the_fly.jobs.registry import make_queue
-from claude_on_the_fly.protocol import Frontend, IncomingMessageHandler, LegacyWorkspace
+from claude_on_the_fly.protocol import (
+    Frontend,
+    IncomingMessageHandler,
+    LegacyWorkspace,
+    nudge_notice,
+)
 from claude_on_the_fly.slack_failed_events import FailedSlackEvents
 from claude_on_the_fly.slack_mrkdwn import (
     SLACK_MESSAGE_CHAR_LIMIT,
@@ -4493,6 +4498,50 @@ class SlackFrontend(Frontend):
         # A retired message never starts, so nothing else clears its waiting marks.
         await self._unreact(channel, message_ts, QUEUED_EMOJI)
         await self._unreact(channel, message_ts, INTERRUPTED_EMOJI)
+
+    async def notify_nudge(self, chat_id: int, source: SourceEvent | None) -> None:
+        """Only notify a known, non-silent sender in the original thread."""
+        if not source or source.platform != "slack":
+            return
+        channel, thread = source.channel_id, source.thread_ts
+        if (
+            not (source.user or source.bot_id)
+            or not re.fullmatch(r"[CDG][A-Z0-9]+", channel)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+", thread)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+", source.ts)
+            or self._sessions.get(chat_id) != (channel, thread)
+            or _session_key(channel, thread) != chat_id
+        ):
+            return
+        senders = {source.user, source.bot_id} - {""}
+        if senders & (self._silent_sender_ids | self._blocked_senders):
+            return
+
+        body = nudge_notice()
+        try:
+            result = await self._app.client.chat_getPermalink(
+                channel=channel, message_ts=source.ts
+            )
+            link = result.get("permalink")
+        except Exception:
+            # A failed lookup must never put the exception or prompt in Slack.
+            link = None
+        stamp = source.ts.replace(".", "")
+        if isinstance(link, str) and re.fullmatch(
+            rf"https://[a-z0-9-]+\.slack\.com/archives/{channel}/p{stamp}"
+            rf"(?:\?thread_ts={re.escape(thread)}&cid={channel})?",
+            link,
+        ):
+            body += f" <{link}|Original request>"
+        # Do not fall back to another conversation if the thread is unavailable.
+        receipt = await self._app.client.chat_postMessage(
+            channel=channel,
+            thread_ts=thread,
+            text=body,
+            unfurl_links=False,
+            unfurl_media=False,
+        )
+        self._remember_sent_timestamp(receipt["ts"])
 
     async def notify_interrupted(
         self, chat_id: int, *, running: bool, queued: int
