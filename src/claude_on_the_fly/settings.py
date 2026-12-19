@@ -105,7 +105,7 @@ SECTIONS = (
 # Sections read from the operator file that are not in the bundled template
 # (so not in SECTIONS, which the template must spell out): known to the
 # unknown-key check, and security-validated like the rest.
-_EXTRA_SECTIONS = frozenset({"verified_reply"})
+_EXTRA_SECTIONS = frozenset({"verified_reply", "extensions"})
 
 # Sections whose parse failure must never degrade to a weaker posture. A typo in
 # one of these used to fall back to bundled defaults -- for `permissions:` that
@@ -133,6 +133,9 @@ SECURITY_SECTIONS = frozenset(
         "limits",
         "agent",
         "verified_reply",
+        # extensions name code the daemons import and run: a typo that drops a
+        # review hook would let an unreviewed reply out.
+        "extensions",
         # upgrade/daemons carry shell commands the supervisor runs
         # (`upgrade.command`, `daemons.restart_command`): a typo degrading
         # either to bundled defaults, or an unknown key silently doing
@@ -249,6 +252,10 @@ FIELDS: dict[str, Field] = {
     "logs.host_tag": Field("COTF_HOST_TAG"),
     "suggestions.enabled": Field("COTF_SUGGESTIONS_ENABLED"),
     "upgrade.command": Field("COTF_UPGRADE_COMMAND"),
+    "extensions.intake": Field("COTF_EXTENSIONS_INTAKE", sep=","),
+    "extensions.recovery": Field("COTF_EXTENSIONS_RECOVERY", sep=","),
+    "extensions.jobs": Field("COTF_EXTENSIONS_JOBS", sep=","),
+    "extensions.slack_suggestion": Field("COTF_EXTENSIONS_SLACK_SUGGESTION", sep=","),
     "upgrade.prepare_command": Field("COTF_UPGRADE_PREPARE_COMMAND"),
     "security.strict_config": Field("COTF_STRICT_CONFIG"),
     "security.taint": Field("COTF_TAINT"),
@@ -464,6 +471,8 @@ def _is_regular_file(path: Path) -> bool:
 # Dotted paths address one field; a bare name covers a whole section.
 RESTART_REQUIRED = (
     "accounts",
+    # Hooks are imported and bound to the frontend once, at startup.
+    "extensions",
     # The spawn path must keep using the mode whose broker/proxy/jail services
     # were constructed at startup.
     "sandbox.mode",

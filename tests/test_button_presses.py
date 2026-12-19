@@ -524,11 +524,12 @@ class TestDropLine:
         assert line.splitlines() == [line]
         assert all(ch.isprintable() or ch == " " for ch in line)
 
-    def test_only_the_three_reasons_exist(self):
+    def test_only_the_four_reasons_exist(self):
         assert button_presses.DROP_REASONS == (
             "duplicate",
             "ledger-write-failed",
             "retire-failed",
+            "refused-by-hook",
         )
         with pytest.raises(ValueError):
             drop_line(

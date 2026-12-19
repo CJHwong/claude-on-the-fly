@@ -25,6 +25,7 @@ from claude_on_the_fly import (
     commands,
     cotf_approve,
     egress,
+    extensions,
     logs,
     migration,
     model_command,
@@ -687,6 +688,11 @@ class SessionPermissions:
 
 
 class Orchestrator:
+    # Class-level empties, so an instance built without __init__ (as some tests
+    # do) still reads "no hooks" rather than failing on a missing attribute.
+    _intake = extensions.Hooks()
+    _recovery = extensions.Hooks()
+
     def __init__(
         self,
         frontend: Frontend,
@@ -696,9 +702,16 @@ class Orchestrator:
         permissions_manager: SessionPermissions | None = None,
         command_broker: commands.CommandBroker | None = None,
         alert_sink: Any | None = None,
+        intake: extensions.Hooks | None = None,
+        recovery: extensions.Hooks | None = None,
     ) -> None:
         # None when no alert target is configured: failures stay in the log.
         self._alert_sink = alert_sink
+        # Deployment hooks (`extensions:` in config.yaml). Empty unless configured,
+        # and every call site below checks for that before doing anything new.
+        self._intake = intake or extensions.Hooks()
+        self._recovery = recovery or extensions.Hooks()
+        self._recovery_lock = asyncio.Lock()
         # The frontend's message handler can fail while the daemon stays up and
         # its heartbeat stays fresh. These are the only record of that state.
         self._handler_failures = 0
@@ -850,6 +863,10 @@ class Orchestrator:
         was actually running.
         """
         self._queued_compacts.discard(chat_id)
+        # Work an intake hook holds outside the queue is stopped too.
+        held = self._intake.cancel(chat_id)
+        for ident in held:
+            self._journal.forget(ident)
         queue = self._queues.get(chat_id)
         if queue is not None:
             while not queue.empty():
@@ -863,7 +880,7 @@ class Orchestrator:
                 self._journal.forget(dropped.journal_id)
         task = self._running.get(chat_id)
         if task is None or task.done():
-            return False
+            return bool(held)
         logger.info("abort: chat_id=%s cancelling in-flight turn", chat_id)
         running = self._in_flight.get(chat_id) or {}
         self._journal.forget(running.get("journal_id", ""))
@@ -880,7 +897,10 @@ class Orchestrator:
         unmarked: bool = False,
     ) -> None:
         logger.debug("on_message: chat_id=%s text=%s", chat_id, logs.redact(text))
-        if self._due_for_compaction(chat_id):
+        claimed = not self._intake.empty and self._intake.claim(
+            chat_id, text, self._frontend.route_for(chat_id)
+        )
+        if not claimed and self._due_for_compaction(chat_id):
             # Ahead of the message, not during the idle window before it. An idle
             # thread may never be spoken to again, and compacting one that isn't
             # pays a full-context pass for nothing. Waiting until someone
@@ -1189,7 +1209,7 @@ class Orchestrator:
                     self._queued_compacts.discard(chat_id)
                 try:
                     await self._process(chat_id, turn)
-                except Exception:
+                except Exception as exc:
                     # One intake/adapter failure must not strand later messages.
                     # Park instead of blindly retrying possibly completed writes.
                     logger.exception(
@@ -1203,6 +1223,10 @@ class Orchestrator:
                         ),
                         None,
                     )
+                    if entry is not None and await self._intake_owns_failure(
+                        entry, exc
+                    ):
+                        continue
                     if entry is not None:
                         parked = self._journal.park(entry)
                         if parked:
@@ -1220,6 +1244,19 @@ class Orchestrator:
         finally:
             if self._running.get(chat_id) is asyncio.current_task():
                 self._running.pop(chat_id, None)
+
+    async def _intake_owns_failure(self, entry: PendingTurn, exc: Exception) -> bool:
+        """Whether an intake hook took over this failed turn's outcome."""
+        if self._intake.empty:
+            return False
+
+        def park() -> bool:
+            parked = self._journal.park(entry)
+            if parked:
+                self._journal.forget(entry.turn_id)
+            return parked
+
+        return await self._intake.on_failure(entry, exc, park)
 
     async def _typing_loop(self, chat_id: int) -> None:
         while True:
@@ -1325,9 +1362,32 @@ class Orchestrator:
         with accounts.use(account, mode=profile.mode):
             await self._process_turn(chat_id, turn, profile)
 
+    async def _intake_dispatched(self, chat_id: int, turn: Turn) -> bool:
+        """Offer a queued turn to the intake hooks; True when one took it.
+
+        "pending" keeps the journal entry for the hook's own recovery; "done"
+        forgets it. Either way no agent runs here. The route is the journaled
+        one, or None when the entry is gone, which a hook may refuse.
+        """
+        if self._intake.empty or turn.compact:
+            return False
+        route = next(
+            (e.route for e in self._journal.pending() if e.turn_id == turn.journal_id),
+            None,
+        )
+        taken = await self._intake.dispatch(chat_id, turn, route)
+        if taken is None:
+            return False
+        self._journal.mark_dispatched(turn.journal_id)
+        if taken == "done":
+            self._journal.forget(turn.journal_id)
+        return True
+
     async def _process_turn(
         self, chat_id: int, turn: Turn, profile: agent.AgentProfile
     ) -> None:
+        if await self._intake_dispatched(chat_id, turn):
+            return
         text = turn.text
         # Before any of this turn's setup: from here on an agent may start, and a
         # turn that started is never replayed automatically. Marking early errs
@@ -1847,6 +1907,7 @@ class Orchestrator:
         while True:
             await asyncio.sleep(IDLE_COMPACT_TICK_S)
             try:
+                await self.recovery_tick()
                 await self.compact_idle_chats()
             except Exception:
                 # One bad tick must not end the loop for the daemon's lifetime.
@@ -2083,7 +2144,15 @@ class Orchestrator:
         `take` persists each reservation before anything here runs, so a crash
         cannot lose a handoff or reset the bounded replay count.
         """
-        replay, nudge = self._journal.take()
+        handed_back: set[str] = set()
+        if not self._recovery.empty:
+
+            async def hand_back(entry: PendingTurn) -> None:
+                handed_back.add(entry.turn_id)
+                await self._replay_chat(entry.chat_id, [entry])
+
+            await self._recovery.resume(self._journal, hand_back)
+        replay, nudge = self._journal.take(exclude=self._recovery.owned() | handed_back)
         if not replay and not nudge:
             return 0, 0
         logger.info("resume: replaying %d, offering back %d", len(replay), len(nudge))
@@ -2095,6 +2164,18 @@ class Orchestrator:
         for chat_id, entries in by_chat.items():
             await self._replay_chat(chat_id, entries)
         return len(replay), len(nudge)
+
+    async def recovery_tick(self) -> None:
+        """One idle-loop pass of the recovery hooks, skipping busy chats."""
+        if self._recovery.empty or self._recovery_lock.locked():
+            return
+        async with self._recovery_lock:
+            busy = {chat for chat in self._running if self.is_busy(chat)}
+
+            async def hand_back(entry: PendingTurn) -> None:
+                await self._replay_chat(entry.chat_id, [entry])
+
+            await self._recovery.tick(self._journal, hand_back, busy)
 
     def _restore_chat(self, entry: PendingTurn) -> None:
         """Put back what a replay or a nudge needs before it can be delivered.
@@ -2480,6 +2561,11 @@ async def run(frontend: Frontend, platform: str) -> None:
     # `sandbox.enabled()` meant the one deployment shape that most needs the
     # diagnostics was the shape that never got them.
     settings.check_operator_settings()
+    # Right after the file is checked, before any service starts: a configured
+    # hook that does not load stops startup here rather than run without it.
+    hook_context = extensions.ExtensionContext(platform=platform, frontend=frontend)
+    intake_hooks = extensions.load(extensions.INTAKE, hook_context)
+    recovery_hooks = extensions.load(extensions.RECOVERY, hook_context)
 
     # Heartbeat freshness is not an atomic startup guard: two daemons can both
     # pass it before either writes. Claim ownership before sweeping orphaned
@@ -2545,6 +2631,8 @@ async def run(frontend: Frontend, platform: str) -> None:
             permissions_manager=session_permissions,
             command_broker=command_broker,
             alert_sink=build_alert_sink(settings.environment(), cron_only=False),
+            intake=intake_hooks,
+            recovery=recovery_hooks,
         )
         orch._sandbox_urls = sandbox_urls
         frontend.set_orchestrator(orch)

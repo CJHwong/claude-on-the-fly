@@ -40,6 +40,7 @@ import logging
 import math
 import os
 import time
+from collections.abc import Collection
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -314,7 +315,11 @@ class TurnJournal:
     # -- reading ---------------------------------------------------------
 
     def take(
-        self, *, ttl_s: float = DEFAULT_TTL_S, now: float | None = None
+        self,
+        *,
+        ttl_s: float = DEFAULT_TTL_S,
+        now: float | None = None,
+        exclude: Collection[str] = (),
     ) -> tuple[list[PendingTurn], list[PendingTurn]]:
         """Reserve bounded replays and preserve stale/failed work for recovery.
 
@@ -322,6 +327,9 @@ class TurnJournal:
         turn id stays journaled until its reply lands, including a crash between
         this read and the orchestrator's enqueue. Stale or exhausted turns are
         archived before being removed from the runnable journal and offered back.
+
+        `exclude` names turns a recovery hook resumes itself: they stay journaled,
+        uncharged and unparked, for that hook to finish.
         """
         entries = self._read()
         if not entries:
@@ -331,7 +339,9 @@ class TurnJournal:
         nudge: list[PendingTurn] = []
         retained: list[PendingTurn] = []
         for entry in entries:
-            if entry.recorded_at and moment - entry.recorded_at > ttl_s:
+            if entry.turn_id in exclude:
+                retained.append(entry)
+            elif entry.recorded_at and moment - entry.recorded_at > ttl_s:
                 logger.info(
                     "turns: parking %s for chat_id=%s, older than %.0fs",
                     entry.turn_id,
