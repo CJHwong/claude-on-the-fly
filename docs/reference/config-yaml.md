@@ -566,7 +566,10 @@ A sender in `silent_senders` is heard and never answered. It must also be allowe
   else in the thread is left as it is. The silent sender cannot clear the gate.
   Somebody else can: the Continue button on that person's own gate notice runs
   the thread's backlog, the silent sender's messages included, and a typed
-  `$continue` from that person resumes the thread and discards the backlog.
+  `$continue` from that person resumes the thread and discards the backlog. A
+  turn parked at restart gets no recovery notice either: the journal keeps the
+  turn's suppression, so removing the sender from the list later does not
+  bring the notice back.
 
 What still shows for a silent sender's plain message: the reactions on it, the
 assistant status line under a bot token, and an approval card if the turn needs
