@@ -48,6 +48,7 @@ import os
 import shutil
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -578,13 +579,13 @@ class OrchestratorAgentRunner:
     `data_dir` roots the workspaces: `<data_dir>/workspaces/<platform>/__runs/<run>`
     for a one-shot, `<data_dir>/workspaces/<platform>/<key>` for a keyed job.
     `user_name` / `channel_context` / `timeout` are passed straight to
-    `agent.run`. The composition root (`cli.py`) fills `timeout` from `jobs.timeout`;
-    the
-    other two keep the defaults below.
+    `agent.run`. The composition root (`cli.py`) passes a function that reads
+    `jobs.timeout`, so each job reads the current value when it starts and an
+    edit applies from the next job. The other two keep the defaults below.
     """
 
     data_dir: Path
-    timeout: float | None = agent.DEFAULT_TIMEOUT
+    timeout: float | Callable[[], float | None] | None = agent.DEFAULT_TIMEOUT
     user_name: str = "jobs"
     channel_context: str = "jobs"
     # job_id -> {session_uuid, workspace, key, started_at_monotonic}, for the
@@ -595,6 +596,11 @@ class OrchestratorAgentRunner:
     # The jobs daemon's sandbox services. None when the daemon runs none, which
     # leaves a job exactly as it was: no broker env, the real binaries on PATH.
     brokers: JobBrokers | None = None
+
+    def _timeout(self) -> float | None:
+        if self.timeout is None or isinstance(self.timeout, (int, float)):
+            return self.timeout
+        return self.timeout()
 
     async def run(self, job: Job) -> Result:
         mode = sandbox_routes.policy().job(job.origin)
@@ -700,7 +706,7 @@ class OrchestratorAgentRunner:
             }
             # `None` on the job means "use the runner's configured limit", not
             # "no limit" — only JOBS_TIMEOUT can say the latter.
-            timeout = job.timeout if job.timeout is not None else self.timeout
+            timeout = job.timeout if job.timeout is not None else self._timeout()
             try:
                 response = await agent.run(
                     workspace=workspace,

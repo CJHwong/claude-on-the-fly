@@ -60,9 +60,6 @@ migration window. See the [`security` reference](config-yaml.md#security).
 | `slack.alert_target` | Chat, jobs and cron daemons | Alert sinks are constructed at startup |
 | `telegram.alert_target` | Chat, jobs and cron daemons | Alert sinks are constructed at startup |
 | `jobs.queue_kind` | Slack and jobs daemons | Producer and worker must use the same adapter |
-| `jobs.concurrency` | Jobs daemon | Worker pool size is fixed for the run |
-| `jobs.poll_interval_s` | Jobs daemon | Worker loop receives it at startup |
-| `jobs.timeout` | Jobs daemon | Agent runner is constructed with it |
 | `jobs.workspace_keep_days` | Jobs daemon | Read once, by the startup workspace sweep |
 | `jobs.keyed_workspace_max` | Jobs daemon | Read once, by the startup workspace sweep |
 | `agent.codex.chatgpt_via_broker` | Chat and jobs daemons | Adds a route to the credential broker, which is built once |

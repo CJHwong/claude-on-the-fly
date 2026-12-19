@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 
 from claude_on_the_fly.jobs.core import (
     AgentRunner,
@@ -223,8 +224,8 @@ async def run_loop(
     runner: AgentRunner,
     notifier: Notifier,
     stop_event: asyncio.Event,
-    poll_interval_s: float,
-    concurrency: int = 1,
+    poll_interval_s: float | Callable[[], float],
+    concurrency: int | Callable[[], int] = 1,
     recorder: OutcomeRecorder | None = None,
     alert_sink: AlertSink | None = None,
 ) -> None:
@@ -240,6 +241,12 @@ async def run_loop(
 
     `concurrency=1` is the default and reproduces the single-job behavior exactly:
     one claim, one run, then either an immediate next claim or a poll wait.
+
+    Either value may be a function, which the loop calls on every pass, so an
+    edit to `jobs.concurrency` or `jobs.poll_interval_s` applies without a
+    restart. The wait on running jobs is bounded by the poll interval for the
+    same reason: a raised concurrency must not wait for a long job to finish.
+    Lowering it cancels nothing; the running jobs finish and are not replaced.
     """
     recovered = queue.recover_stale(None)
     if recovered:
@@ -264,7 +271,7 @@ async def run_loop(
     running: set[asyncio.Task] = set()
     try:
         while not stop_event.is_set():
-            while len(running) < concurrency:
+            while len(running) < _current(concurrency):
                 running.add(
                     asyncio.create_task(
                         run_once(queue, runner, notifier, recorder, alert_sink)
@@ -272,7 +279,9 @@ async def run_loop(
                 )
 
             await asyncio.wait(
-                {*running, stop_task}, return_when=asyncio.FIRST_COMPLETED
+                {*running, stop_task},
+                timeout=_current(poll_interval_s),
+                return_when=asyncio.FIRST_COMPLETED,
             )
             if stop_event.is_set():
                 # Shutdown mid-job: the `finally` cancels whatever is in flight.
@@ -284,16 +293,25 @@ async def run_loop(
                 break
 
             finished = {task for task in running if task.done()}
+            if not finished:
+                # The poll timer fired with every job still running: go round
+                # to read the concurrency again, without an extra wait.
+                continue
             running -= finished
             if not _harvest(finished):
                 # `wait` rather than `wait_for`: a timeout here must leave
                 # stop_task alone, and wait_for would cancel it.
-                await asyncio.wait({stop_task}, timeout=poll_interval_s)
+                await asyncio.wait({stop_task}, timeout=_current(poll_interval_s))
     finally:
         for task in running:
             task.cancel()
         stop_task.cancel()
         await asyncio.gather(*running, stop_task, return_exceptions=True)
+
+
+def _current(value: float | Callable[[], float]) -> float:
+    """A setting the loop was given as a value or as a function that reads it."""
+    return value if isinstance(value, (int, float)) else value()
 
 
 def _harvest(finished: set[asyncio.Task]) -> bool:

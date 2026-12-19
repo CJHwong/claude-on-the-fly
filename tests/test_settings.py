@@ -590,12 +590,14 @@ def test_settings_read_on_every_use_do_not_ask_for_a_restart(
     assert settings.check_reload() == ()
 
 
-def test_worker_construction_settings_are_restart_required():
-    assert {
+def test_worker_loop_settings_are_live():
+    """The worker loop reads concurrency and the poll interval on every pass,
+    and the runner reads the timeout once per job."""
+    assert not {
         "jobs.concurrency",
         "jobs.poll_interval_s",
         "jobs.timeout",
-    } <= set(settings.RESTART_REQUIRED)
+    } & set(settings.RESTART_REQUIRED)
 
 
 def test_alert_target_settings_are_restart_required():

@@ -485,11 +485,6 @@ RESTART_REQUIRED = (
     # The queue adapter is built once, and the worker on the other side of it was
     # started separately with the old value.
     "jobs.queue_kind",
-    # The worker and its runner are constructed once. Applying only some of
-    # these values to a live loop would create a misleading mixed posture.
-    "jobs.concurrency",
-    "jobs.poll_interval_s",
-    "jobs.timeout",
     # Read once, when the startup sweep runs. An edit lands at the next restart.
     "jobs.workspace_keep_days",
     "jobs.keyed_workspace_max",

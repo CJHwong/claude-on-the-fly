@@ -70,6 +70,8 @@ async def test_run_once_drives_real_composition(monkeypatch, tmp_path: Path) -> 
     queue, runner, notifier, recorder, alert_sink = cli.build_components(
         token="xoxb-test", env={}
     )
+    # jobs.timeout is live: the runner holds the reader, not a value.
+    assert runner.timeout is cli._timeout_s
 
     job = Job(
         id="100-a",

@@ -603,9 +603,9 @@ shortcut list is suppressed; a reply without a suggestions block shows no button
 | Key | Type / default | Effect | Lifecycle |
 |---|---|---|---|
 | `queue_kind` | string / `file` | Queue adapter shared by producer and worker | Restart Slack and jobs |
-| `concurrency` | integer / `1` | Concurrent agent processes; below 1 uses 1 | Restart jobs |
-| `poll_interval_s` | number / `2.0` | Idle queue polling interval | Restart jobs |
-| `timeout` | number / agent default | Per-job wall clock; `<=0` means unlimited | Restart jobs |
+| `concurrency` | integer / `1` | Concurrent agent processes; below 1 uses 1 | Next pass of the worker loop |
+| `poll_interval_s` | number / `2.0` | Idle queue polling interval | Next pass of the worker loop |
+| `timeout` | number / agent default | Per-job wall clock; `<=0` means unlimited | Next job |
 | `workspace_keep_days` | integer / `30` | Retention for finished one-shot job workspaces; `0` keeps them forever. A job with a session key keeps its workspace indefinitely | Restart jobs |
 | `keyed_workspace_max` | integer / `0` | Keyed job workspaces kept per platform. Over the cap, the least recently touched are deleted at worker startup, with their agent sessions. `0` keeps them all | Restart jobs |
 | `diagnose_failures` | boolean / `false` | Experimental. Appends deterministic signals read from the run's own transcript to a failed job's alert. codex and claude; another backend alerts exactly as before | Live |

@@ -95,8 +95,32 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+# Bad values already warned about, as (setting, value). The worker loop reads
+# its settings on every pass, so a warning per read would repeat every poll.
+_WARNED: set[tuple[str, float]] = set()
+
+
+def _warn_once(name: str, value: float, message: str, *args: object) -> None:
+    if (name, value) in _WARNED:
+        return
+    _WARNED.add((name, value))
+    logger.warning(message, *args)
+
+
 def _poll_interval_s() -> float:
-    return _env_float("JOBS_POLL_INTERVAL_S", DEFAULT_POLL_INTERVAL_S)
+    """Seconds an idle worker waits before claiming again. Zero or less would
+    spin the loop on claim(), so it falls back to the default."""
+    value = _env_float("JOBS_POLL_INTERVAL_S", DEFAULT_POLL_INTERVAL_S)
+    if value <= 0:
+        _warn_once(
+            "JOBS_POLL_INTERVAL_S",
+            value,
+            "JOBS_POLL_INTERVAL_S=%s is not above 0, using %s",
+            value,
+            DEFAULT_POLL_INTERVAL_S,
+        )
+        return DEFAULT_POLL_INTERVAL_S
+    return value
 
 
 def _concurrency() -> int:
@@ -110,7 +134,9 @@ def _concurrency() -> int:
     """
     value = int(_env_float("JOBS_CONCURRENCY", DEFAULT_CONCURRENCY))
     if value < 1:
-        logger.warning("JOBS_CONCURRENCY=%s is below 1, using 1", value)
+        _warn_once(
+            "JOBS_CONCURRENCY", value, "JOBS_CONCURRENCY=%s is below 1, using 1", value
+        )
         return 1
     return value
 
@@ -195,7 +221,7 @@ def build_components(
 
     queue = make_queue()
     runner = OrchestratorAgentRunner(
-        data_dir=agent.DATA_DIR, timeout=_timeout_s(), brokers=brokers
+        data_dir=agent.DATA_DIR, timeout=_timeout_s, brokers=brokers
     )
     # One worker drains both producers, so delivery has to fan back out by where
     # the job came from: a Slack thread, or the cron entry's own log file.
@@ -338,20 +364,21 @@ async def _run(token: str) -> None:
                 len(retired),
             )
 
-        concurrency = _concurrency()
         logger.info(
             "claude-jobs: started (poll every %.1fs, up to %d job(s) at once)",
             _poll_interval_s(),
-            concurrency,
+            _concurrency(),
         )
 
+        # The functions, not their values: the loop reads both on every pass,
+        # so an edit to config.yaml applies without a restart.
         await run_loop(
             queue,
             runner,
             notifier,
             stop,
-            _poll_interval_s(),
-            concurrency=concurrency,
+            _poll_interval_s,
+            concurrency=_concurrency,
             recorder=recorder,
             alert_sink=alert_sink,
         )

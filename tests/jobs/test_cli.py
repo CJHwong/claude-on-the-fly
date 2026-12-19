@@ -147,10 +147,37 @@ def test_run_proceeds_when_no_worker_is_live(monkeypatch) -> None:
 def test_concurrency_below_one_falls_back_to_one(monkeypatch, caplog) -> None:
     """A junk or non-positive value must not refuse to start: the worker running
     slowly beats the worker not running."""
+    monkeypatch.setattr(cli, "_WARNED", set())
     monkeypatch.setenv("JOBS_CONCURRENCY", "0")
     with caplog.at_level("WARNING", logger="claude_on_the_fly.jobs.cli"):
         assert cli._concurrency() == 1
     assert "below 1, using 1" in "\n".join(r.getMessage() for r in caplog.records)
+
+
+def test_a_bad_live_value_is_warned_about_once(monkeypatch, caplog) -> None:
+    """The worker loop reads these on every pass, every poll interval. One
+    warning per bad value, not one every two seconds; a new bad value warns
+    again."""
+    monkeypatch.setattr(cli, "_WARNED", set())
+    monkeypatch.setenv("JOBS_CONCURRENCY", "0")
+    with caplog.at_level("WARNING", logger="claude_on_the_fly.jobs.cli"):
+        for _ in range(5):
+            cli._concurrency()
+        monkeypatch.setenv("JOBS_CONCURRENCY", "-2")
+        cli._concurrency()
+    warnings = [r for r in caplog.records if "below 1" in r.getMessage()]
+    assert len(warnings) == 2
+
+
+def test_a_poll_interval_of_zero_or_less_falls_back(monkeypatch, caplog) -> None:
+    """A zero wait would spin the loop on claim(). Read live, a typo must not
+    be able to do that to a running worker."""
+    monkeypatch.setattr(cli, "_WARNED", set())
+    for raw in ("0", "-1"):
+        monkeypatch.setenv("JOBS_POLL_INTERVAL_S", raw)
+        with caplog.at_level("WARNING", logger="claude_on_the_fly.jobs.cli"):
+            assert cli._poll_interval_s() == cli.DEFAULT_POLL_INTERVAL_S
+    assert "JOBS_POLL_INTERVAL_S" in caplog.text
 
 
 def test_concurrency_honours_a_sane_value(monkeypatch) -> None:
@@ -324,6 +351,37 @@ class TestRunLoopWiring:
         assert "reaped 2 orphaned agent process group(s)" in "\n".join(
             r.getMessage() for r in caplog.records
         )
+
+    async def test_the_loop_gets_the_setting_readers_not_their_values(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """jobs.concurrency, jobs.poll_interval_s and jobs.timeout are live. A
+        value read once here would freeze them for the worker's whole life."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        ledger = MagicMock()
+        ledger.sweep.return_value = 0
+        monkeypatch.setattr(cli, "ProcessLedger", lambda _path: ledger)
+        monkeypatch.setattr(
+            cli,
+            "build_components",
+            lambda *_a: (MagicMock(), MagicMock(), MagicMock(), MagicMock(), None),
+        )
+        seen: dict[str, object] = {}
+
+        async def fake_run_loop(*args, **kwargs):
+            seen["poll"], seen["concurrency"] = args[4], kwargs["concurrency"]
+
+        monkeypatch.setattr(cli, "run_loop", fake_run_loop)
+        monkeypatch.setattr(cli, "sweep_run_workspaces", lambda *_a, **_k: [])
+        heartbeat = MagicMock()
+        heartbeat.run = AsyncMock()
+        heartbeat.path = tmp_path / "hb.json"
+        monkeypatch.setattr(cli, "HeartbeatWriter", lambda _role, **kwargs: heartbeat)
+
+        await cli._run("xoxb-token")
+
+        assert seen == {"poll": cli._poll_interval_s, "concurrency": cli._concurrency}
 
     async def test_finished_workspaces_are_retired_before_the_loop_claims_work(
         self, monkeypatch, caplog, tmp_path

@@ -801,9 +801,12 @@ jobs:
   # worker is a separate process started with the old value.
   # queue_kind: file
 
-  # Worker construction settings. All three need a claude-jobs restart.
-  # concurrency is how many agent CLIs this machine hosts, separate from a cron
-  # entry's own max_concurrent. timeout of 0 or less means no limit.
+  # Worker settings, read while the worker runs: concurrency and
+  # poll_interval_s on every pass of the loop, timeout when each job starts. An
+  # edit applies without a restart. Lowering concurrency cancels nothing; the
+  # running jobs finish and are not replaced. concurrency is how many agent
+  # CLIs this machine hosts, separate from a cron entry's own max_concurrent.
+  # timeout of 0 or less means no limit. poll_interval_s must be above 0.
   # concurrency: 1
   # poll_interval_s: 2.0
   # timeout: 3600
