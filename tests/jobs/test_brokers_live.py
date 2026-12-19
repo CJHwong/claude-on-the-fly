@@ -290,3 +290,17 @@ async def test_a_shell_whose_sandbox_fails_does_not_run(
             async with daemon._shell_process("tracker", "true", "now"):
                 pytest.fail("shell started without a verified jail")
     assert "wrap" not in events
+
+
+async def test_for_job_without_ensure_refuses_instead_of_running_bare(
+    operator_settings, tmp_path: Path
+):
+    operator_settings.write_text("sandbox:\n  mode: env\n")
+    brokers = JobBrokers()
+    token = sandbox.pin_turn()
+    try:
+        with pytest.raises(sandbox.SandboxUnavailable):
+            async with brokers.for_job(tmp_path, "k"):
+                pytest.fail("a sandboxed job ran without its brokers")
+    finally:
+        sandbox.reset_turn(token)

@@ -68,6 +68,7 @@ def test_a_broken_mode_is_refused_when_the_turn_pins_it(operator_settings):
 
 # --- The chat daemon builds what a turn's mode needs, or refuses the turn -----
 
+import asyncio  # noqa: E402
 from unittest.mock import AsyncMock, MagicMock  # noqa: E402
 
 from claude_on_the_fly import orchestrator as orchestrator_mod  # noqa: E402
@@ -98,6 +99,8 @@ def _fake_services(monkeypatch, events: list[str], *, verify_fails: bool = False
     credential_broker.stop = AsyncMock()
 
     async def start_sandbox(_frontend, _budget=None):
+        # Yield once, as a real bind would, so racing turns actually overlap.
+        await asyncio.sleep(0)
         if not sandbox.enabled():
             events.append("start:off")
             return None, None, None
@@ -273,3 +276,50 @@ async def test_the_canary_runs_under_a_pinned_mode_with_its_services(
     monkeypatch.setattr(orch, "_canary_agent_turn", canary_agent_turn)
     assert await orch._canary_turn() == "ok"
     assert events == ["start:off", "start:env", "canary:env"]
+
+
+async def test_two_turns_racing_build_the_services_once(
+    operator_settings, monkeypatch, tmp_path
+):
+    operator_settings.write_text('sandbox:\n  mode: "off"\n')
+    events: list[str] = []
+    _fake_services(monkeypatch, events)
+    services = SandboxServices(StubFrontend(), GlobalApprovalBudget(), {})
+    await services.start(None)
+    operator_settings.write_text("sandbox:\n  mode: env\n")
+
+    async def one_turn():
+        token = sandbox.pin_turn()
+        try:
+            await services.ensure(None)
+        finally:
+            sandbox.reset_turn(token)
+
+    await asyncio.gather(one_turn(), one_turn())
+    assert events == ["start:off", "start:env"]
+
+
+async def test_an_off_turn_builds_nothing(operator_settings, monkeypatch):
+    operator_settings.write_text('sandbox:\n  mode: "off"\n')
+    events: list[str] = []
+    _fake_services(monkeypatch, events)
+    services = SandboxServices(StubFrontend(), GlobalApprovalBudget(), {})
+    token = sandbox.pin_turn()
+    try:
+        await services.ensure(None)
+    finally:
+        sandbox.reset_turn(token)
+    assert events == []
+    assert services.commands is None
+
+
+async def test_a_refused_background_turn_posts_nothing(
+    operator_settings, monkeypatch, tmp_path
+):
+    operator_settings.write_text('sandbox:\n  mode: "off"\n')
+    events: list[str] = []
+    frontend, orch, seen, _ = await _daemon(monkeypatch, tmp_path, events)
+    operator_settings.write_text("sandbox:\n  mode: jial\n")
+    await orch._process(1, Turn(text="hi", background=True))
+    assert seen == []
+    assert frontend.sent == []

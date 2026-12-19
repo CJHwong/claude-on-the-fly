@@ -1497,8 +1497,7 @@ class Orchestrator:
 
     def _sync_services(self) -> None:
         services = self._services
-        if services is None:
-            return
+        assert services is not None  # callers check first
         # Only ever from None to built, so a concurrent turn never sees one go.
         self._egress = services.egress or self._egress
         self._commands = services.commands or self._commands
