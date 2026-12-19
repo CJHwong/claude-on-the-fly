@@ -33,6 +33,7 @@ src/claude_on_the_fly/
   sandbox.py           # Spawn-time env curation + seatbelt jail wrapping
   tmux.py              # Hosts a turn in a private tmux server; captures the pane
   turns.py             # Durable record of unanswered chat turns (restart recovery)
+  recover.py           # `cotf recover`: operator replays a parked Slack turn via the live daemon
   upgrade.py           # Resolves how this install updates, and runs it
   protocol.py          # Frontend protocol (add new interfaces here)
   cron.py              # Cron producer daemon — runs shell, enqueues Jobs

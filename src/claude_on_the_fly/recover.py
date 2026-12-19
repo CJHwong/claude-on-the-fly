@@ -21,8 +21,18 @@ if TYPE_CHECKING:
     from .slack import SlackFrontend
 
 
+# Bounds the one Slack read. The dispatch after the journal write is never
+# under a timeout: cutting it off would leave a recorded turn nothing runs.
+FETCH_TIMEOUT_S = 20.0
+
+
 def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def claim_path(root: Path, channel: str, ts: str) -> Path:
+    """One reservation per source message, never recycled."""
+    return root / ("claim-" + digest([channel, ts]))
 
 
 async def evaluate(
@@ -55,12 +65,18 @@ async def evaluate(
         or _session_key(src.channel_id, src.thread_ts) != entry.chat_id
     ):
         return "manual review"
-    claim = root / ("claim-" + digest([src.channel_id, src.ts]))
+    claim = claim_path(root, src.channel_id, src.ts)
     if claim.exists():
         return "claimed"
-    result = await front._app.client.conversations_replies(
-        channel=src.channel_id, ts=src.thread_ts, limit=100
-    )
+    try:
+        result = await asyncio.wait_for(
+            front._app.client.conversations_replies(
+                channel=src.channel_id, ts=src.thread_ts, limit=100
+            ),
+            FETCH_TIMEOUT_S,
+        )
+    except TimeoutError:
+        return "source unavailable: retry"
     if result.get("has_more") or (result.get("response_metadata") or {}).get(
         "next_cursor"
     ):
@@ -104,10 +120,13 @@ async def evaluate(
     notice = nudge_notice(entry.text)
     # A generic notice alone cannot identify this particular request.
     # Accept the old exact notice or the new one with a source-bound link.
+    # Slack returns `&` inside a link as `&amp;`. An Enterprise Grid permalink
+    # sits on `<org>.enterprise.slack.com`.
     link = (
-        rf"<https://[a-z0-9-]+\.slack\.com/archives/{re.escape(src.channel_id)}/"
-        rf"p{re.escape(src.ts.replace('.', ''))}"
-        rf"(?:\?thread_ts={re.escape(src.thread_ts)}&cid={re.escape(src.channel_id)})?"
+        r"<https://[a-z0-9-]+(?:\.enterprise)?\.slack\.com/archives/"
+        rf"{re.escape(src.channel_id)}/p{re.escape(src.ts.replace('.', ''))}"
+        rf"(?:\?thread_ts={re.escape(src.thread_ts)}&(?:amp;)?cid="
+        rf"{re.escape(src.channel_id)})?"
         r"\|Original request>"
     )
     for msg in messages:
@@ -164,9 +183,7 @@ async def serve(front: SlackFrontend, root: Path) -> None:
                 if not start <= created <= time.time() <= created + 30:
                     reply = "expired"
                 else:
-                    reply = await asyncio.wait_for(
-                        evaluate(front, root, turn, stamp), 20
-                    )
+                    reply = await evaluate(front, root, turn, stamp)
             except Exception:
                 reply = "unverified: check source and claims"
             try:
@@ -201,6 +218,12 @@ def main() -> None:
                         "thread": item.route.get("thread_ts"),
                         "phase": item.phase,
                         "time": item.recorded_at,
+                        "claimed": bool(
+                            item.source_event
+                            and claim_path(
+                                root, item.source_event.channel_id, item.source_event.ts
+                            ).exists()
+                        ),
                     }
                 )
             )

@@ -1,7 +1,9 @@
 import asyncio
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -89,6 +91,10 @@ async def test_once(scenario, tmp_path):
         ("duplicate", "unknown"),
         ("offline", "offline"),
         ("write", "journal failed"),
+        ("replayed", "manual"),
+        ("compact", "manual"),
+        ("journaled", "busy"),
+        ("rootless", "missing"),
     ],
 )
 async def test_deny(case, reason, scenario, tmp_path, monkeypatch):
@@ -123,6 +129,16 @@ async def test_deny(case, reason, scenario, tmp_path, monkeypatch):
         f._orchestrator = None
     if case == "write":
         monkeypatch.setattr(journal, "record", lambda _: None)
+    if case == "replayed":
+        src = replace(t.source_event, is_replayed=True)
+        monkeypatch.setattr(journal, "parked", lambda: [replace(t, source_event=src)])
+    if case == "compact":
+        monkeypatch.setattr(journal, "parked", lambda: [replace(t, compact=True)])
+    if case == "journaled":
+        # Another turn for the same chat already waits in the live journal.
+        journal.record(replace(t, turn_id="t2"))
+    if case == "rootless":
+        del msgs[0]
     stamp = await recover.evaluate(f, tmp_path, "t1", "")
     result = await recover.evaluate(
         f, tmp_path, "t1", "stale" if case == "preview" else stamp[6:]
@@ -248,3 +264,150 @@ async def test_fixed_notice_needs_an_unmodified_source_link(
     result = await recover.evaluate(front, tmp_path, "t1", "")
     assert result.startswith("ready " if kind == "linked" else "later activity")
     front._orchestrator._replay_chat.assert_not_awaited()
+
+
+def realistic_notice(turn, domain="acme", query=True):
+    """The text conversations.replies returns for #178's linked notice: Slack
+    escapes `&` inside a link as `&amp;`."""
+    link = f"https://{domain}.slack.com/archives/C1/p21"
+    if query:
+        link += "?thread_ts=1.1&amp;cid=C1"
+    return recover.nudge_notice(turn.text) + f" <{link}|Original request>"
+
+
+@pytest.mark.parametrize(
+    "domain,query",
+    [("acme", True), ("acme", False), ("acme-corp.enterprise", True)],
+)
+async def test_a_notice_as_slack_returns_it_is_recognised(
+    scenario, tmp_path, domain, query
+):
+    front, turn, msgs = scenario
+    msgs.append(
+        {"user": "U3", "ts": "3.1", "text": realistic_notice(turn, domain, query)}
+    )
+    assert (await recover.evaluate(front, tmp_path, "t1", "")).startswith("ready ")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Another workspace's domain shape, a different message, a different
+        # conversation, and an unescaped extra parameter.
+        "https://acme.slack.com.evil.example/archives/C1/p21",
+        "https://acme.slack.com/archives/C1/p22",
+        "https://acme.slack.com/archives/C2/p21",
+        "https://acme.slack.com/archives/C1/p21?thread_ts=1.1&amp;cid=C1&amp;x=1",
+        "https://a.b.enterprise.slack.com/archives/C1/p21",
+    ],
+)
+async def test_a_notice_linking_anything_else_is_later_activity(
+    scenario, tmp_path, text
+):
+    front, turn, msgs = scenario
+    msgs.append(
+        {
+            "user": "U3",
+            "ts": "3.1",
+            "text": recover.nudge_notice(turn.text) + f" <{text}|Original request>",
+        }
+    )
+    assert (await recover.evaluate(front, tmp_path, "t1", "")).startswith("later")
+
+
+async def test_a_request_older_than_the_daemon_is_expired(scenario, tmp_path):
+    """A request written before this daemon started is stale even inside the
+    30-second window: it was meant for a daemon that is gone."""
+    front, _, _ = scenario
+    root = tmp_path / "mailbox"
+    root.mkdir()
+    request = root / ("a" * 32 + ".request")
+    request.write_text(json.dumps(["t1", "", recover.time.time() - 5]))
+    task = asyncio.create_task(recover.serve(front, root))
+    try:
+        for _ in range(40):
+            await asyncio.sleep(0.1)
+            if request.with_suffix(".result").exists():
+                break
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert request.with_suffix(".result").read_text() == "expired"
+
+
+async def run_once(front, root, turn_id, stamp):
+    root.mkdir(exist_ok=True)
+    task = asyncio.create_task(recover.serve(front, root))
+    await asyncio.sleep(0)
+    request = root / (uuid4().hex + ".request")
+    staged = request.with_suffix(".tmp")
+    staged.write_text(json.dumps([turn_id, stamp, recover.time.time()]))
+    staged.replace(request)
+    try:
+        for _ in range(60):
+            await asyncio.sleep(0.1)
+            if request.with_suffix(".result").exists():
+                return request.with_suffix(".result").read_text()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    raise AssertionError("no result")
+
+
+async def test_a_slow_dispatch_is_never_cut_off_after_the_journal_write(
+    scenario, tmp_path, monkeypatch
+):
+    """Only the Slack read is bounded. Once the claim and the journal entry are
+    written, the turn must reach the queue, however long the resumed notice
+    takes, or the chat stays busy with a turn nothing runs."""
+    front, _, _ = scenario
+    owner = front._orchestrator
+    stamp = (await recover.evaluate(front, tmp_path, "t1", ""))[6:]
+    enqueued = []
+
+    async def slow_replay(chat, entries):
+        await asyncio.sleep(0.3)
+        enqueued.extend(entries)
+
+    owner._replay_chat = slow_replay
+    real_wait_for = asyncio.wait_for
+    monkeypatch.setattr(
+        recover.asyncio, "wait_for", lambda aw, _t: real_wait_for(aw, 0.1)
+    )
+    result = await run_once(front, tmp_path / "mailbox", "t1", stamp)
+    assert result == "queued"
+    assert [e.turn_id for e in enqueued] == ["t1"]
+
+
+async def test_a_slack_read_that_hangs_claims_nothing(scenario, tmp_path, monkeypatch):
+    front, _, _ = scenario
+
+    async def hang(**_):
+        await asyncio.sleep(5)
+
+    front._app.client.conversations_replies = hang
+    monkeypatch.setattr(recover, "FETCH_TIMEOUT_S", 0.1, raising=False)
+    result = await recover.evaluate(front, tmp_path, "t1", "")
+    assert result == "source unavailable: retry"
+    assert not list(tmp_path.glob("claim-*"))
+    front._orchestrator._replay_chat.assert_not_awaited()
+
+
+def test_list_marks_claimed_entries(scenario, tmp_path, monkeypatch, capsys):
+    _, turn, _ = scenario
+    state = tmp_path / "state"
+    state.mkdir()
+    journal = TurnJournal(state / "slack.turns.json")
+    journal.park(turn)
+    journal.park(replace(turn, turn_id="t2", source_event=None))
+    monkeypatch.setattr(recover, "DATA_DIR", tmp_path)
+    root = state / "slack-recovery"
+    root.mkdir()
+    (root / ("claim-" + recover.digest(["C1", "2.1"]))).touch()
+    monkeypatch.setattr("sys.argv", ["cotf", "recover", "list"])
+    recover.main()
+    rows = {r["id"]: r for r in map(json.loads, capsys.readouterr().out.splitlines())}
+    assert rows["t1"]["claimed"] is True
+    assert rows["t2"]["claimed"] is False
