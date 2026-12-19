@@ -359,6 +359,7 @@ async def _run(token: str) -> None:
 
 
 def _cmd_run() -> int:
+    sandbox.drop_inherited_turn_env()
     _setup_logging()
     running_pid = live_pid("jobs")
     if running_pid is not None:

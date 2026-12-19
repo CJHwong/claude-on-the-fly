@@ -2715,6 +2715,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    sandbox.drop_inherited_turn_env()
     envfile.load_into_process()
     setup_daemon_logging("cron")
 

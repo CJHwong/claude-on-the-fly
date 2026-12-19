@@ -31,7 +31,14 @@ from slack_sdk.http_retry.builtin_async_handlers import (
 )
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
-from claude_on_the_fly import button_presses, checks, logs, settings, slack_decisions
+from claude_on_the_fly import (
+    button_presses,
+    checks,
+    logs,
+    sandbox,
+    settings,
+    slack_decisions,
+)
 from claude_on_the_fly.agent import (
     DATA_DIR,
     MAX_ATTACHMENT_BYTES,
@@ -6147,6 +6154,7 @@ def main() -> None:
             )
         )
 
+    sandbox.drop_inherited_turn_env()
     envfile.load_into_process()
     if args.migrate_workspaces:
         raise SystemExit(migrate_workspaces(apply=args.apply))

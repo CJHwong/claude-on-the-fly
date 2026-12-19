@@ -256,6 +256,61 @@ _PROXY_VARS = frozenset(
 
 _MODES = ("off", "env", "jail")
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# codex exports this to every child; a daemon carrying it was started by one.
+_AGENT_CHILD_VARS = frozenset({"CODEX_THREAD_ID"})
+
+
+def turn_scoped_keys() -> frozenset[str]:
+    """Keys a turn sets for itself: a pane must set or unset each explicitly."""
+    return _PROXY_VARS | _PASSTHROUGH_ENDPOINTS
+
+
+def _loopback(value: str) -> bool:
+    from urllib.parse import urlsplit
+
+    try:
+        return urlsplit(value).hostname in _LOOPBACK_HOSTS
+    except ValueError:
+        return False
+
+
+def _turn_owned(key: str, value: str) -> bool:
+    """Whether an inherited variable belongs to the turn that started us."""
+    if key in _PASSTHROUGH_ENDPOINTS or key in _AGENT_CHILD_VARS:
+        return True
+    if key in _PROXY_VARS and key.lower() != "no_proxy":
+        # An egress proxy is always loopback; an operator's corporate proxy
+        # is not, and must survive.
+        return _loopback(value)
+    if key.endswith(_PASSTHROUGH_SUFFIXES):
+        # A broker capability URL, not a local model such as ollama.
+        return _loopback(value) and "/_session/" in value
+    return False
+
+
+def drop_inherited_turn_env(environ: dict[str, str] | None = None) -> list[str]:
+    """Remove a turn's per-session variables from a daemon started inside it.
+
+    A daemon restarted from an agent turn inherits that turn's egress proxy,
+    command-broker endpoint and token. They die with the old daemon, and the
+    restarted one hands them on: on 2026-12-18 a dead HTTPS_PROXY reached cotf's
+    tmux server and every later pane hung. Only a process carrying a turn's
+    endpoint variables is touched, so a daemon started from an operator shell
+    keeps its own proxy settings exactly. Names are logged, never values.
+    """
+    target = os.environ if environ is None else environ
+    if not any(key in target for key in _PASSTHROUGH_ENDPOINTS):
+        return []
+    dropped = [key for key, value in target.items() if _turn_owned(key, value)]
+    for key in dropped:
+        del target[key]
+    logger.warning(
+        "started inside an agent turn; dropped its per-session variables: %s",
+        ", ".join(sorted(dropped)),
+    )
+    return dropped
+
 
 # Per-session env layered over the allowlist by agent_env(). A ContextVar rather
 # than a parameter because the spawn happens deep inside a backend, several calls

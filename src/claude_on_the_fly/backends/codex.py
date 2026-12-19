@@ -797,19 +797,27 @@ def _pane_env_file(env: dict[str, str], path: Path) -> Path | None:
     Only the keys cotf actually set are written. Forwarding all of `os.environ`
     would be hundreds of pairs, and the ones that matter are exactly the ones
     that differ from what the daemon inherited.
+
+    The turn-scoped keys (proxy, command broker, approvals) are the exception:
+    each is exported or unset whatever the daemon holds, because the shared
+    server's global environment came from whichever process started it. On
+    2026-12-18 that was a daemon holding a dead proxy, and every pane got it.
     """
+    scoped = sandbox.turn_scoped_keys()
     curated = {
         key: value
         for key, value in env.items()
-        if os.environ.get(key) != value and "\0" not in key
+        if (key in scoped or os.environ.get(key) != value) and "\0" not in key
     }
+    unset = sorted(scoped - env.keys())
     try:
         # O_NOFOLLOW + fchmod inside write_turn_file: a pre-planted symlink
         # at the predictable pane name must not redirect the token, and a
         # pre-existing loose-mode file is tightened before bytes land.
         tmux.write_turn_file(
             path,
-            "".join(
+            "".join(f"unset {key}\n" for key in unset)
+            + "".join(
                 f"export {key}={shlex.quote(value)}\n"
                 for key, value in sorted(curated.items())
             ),

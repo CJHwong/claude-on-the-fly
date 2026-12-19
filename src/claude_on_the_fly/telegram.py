@@ -29,7 +29,7 @@ from telegram.ext import (
 )
 from telegram.helpers import escape_markdown
 
-from claude_on_the_fly import logs, settings
+from claude_on_the_fly import logs, sandbox, settings
 from claude_on_the_fly.agent import (
     DATA_DIR,
     Response,
@@ -1606,6 +1606,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    sandbox.drop_inherited_turn_env()
     envfile.load_into_process()
     if args.migrate_workspaces:
         raise SystemExit(migrate_workspaces(apply=args.apply))
