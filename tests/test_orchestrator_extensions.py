@@ -291,3 +291,144 @@ class TestRecovery:
     async def test_no_hooks_means_no_tick_work(self, event_log):
         orch = _orch(event_log)
         await orch.recovery_tick()
+
+
+class NewIntake:
+    def __init__(self, *, suffix="", after_record=None):
+        self._suffix, self._after = suffix, after_record
+        self.recorded: list[str] = []
+        self.suffix_for: list[str] = []
+
+    def after_record(self, entry):
+        self.recorded.append(entry.turn_id)
+        if self._after:
+            raise self._after
+
+    def prompt_suffix(self, turn_id):
+        self.suffix_for.append(turn_id)
+        return self._suffix
+
+
+class TestAfterRecordAndPromptSuffix:
+    async def test_after_record_sees_the_entry_the_turn_runs_under(
+        self, event_log, tmp_path
+    ):
+        intake = NewIntake()
+        orch = _orch(event_log, intake=intake)
+        with (
+            patch("claude_on_the_fly.orchestrator.DATA_DIR", tmp_path),
+            patch("claude_on_the_fly.orchestrator.agent") as agent,
+        ):
+            agent.run = AsyncMock(return_value=Response(body="answered"))
+            await orch.on_message(4, "hello")
+            await _settle(orch)
+        assert len(intake.recorded) == 1
+        assert intake.recorded == intake.suffix_for
+
+    async def test_after_record_that_raises_refuses_and_forgets_the_entry(
+        self, event_log, tmp_path
+    ):
+        intake = NewIntake(after_record=PermissionError("readback unavailable"))
+        orch = _orch(event_log, intake=intake)
+        with (
+            patch("claude_on_the_fly.orchestrator.DATA_DIR", tmp_path),
+            patch("claude_on_the_fly.orchestrator.agent") as agent,
+        ):
+            agent.run = AsyncMock()
+            with pytest.raises(PermissionError, match="readback"):
+                await orch.on_message(4, "hello")
+            await _settle(orch)
+        agent.run.assert_not_called()
+        assert _pending(orch) == {}
+
+    async def test_the_suffix_reaches_the_agent_prompt(self, event_log, tmp_path):
+        intake = NewIntake(suffix="\n\n[handoff note]")
+        orch = _orch(event_log, intake=intake)
+        with (
+            patch("claude_on_the_fly.orchestrator.DATA_DIR", tmp_path),
+            patch("claude_on_the_fly.orchestrator.agent") as agent,
+        ):
+            agent.run = AsyncMock(return_value=Response(body="answered"))
+            await orch.on_message(4, "plain question")
+            await _settle(orch)
+        prompt = agent.run.call_args.args[2]
+        assert prompt.startswith("plain question\n\n[handoff note]")
+        assert len(intake.suffix_for) == 1
+
+    async def test_no_hooks_leave_the_prompt_as_it_was(self, event_log, tmp_path):
+        orch = _orch(event_log)
+        with (
+            patch("claude_on_the_fly.orchestrator.DATA_DIR", tmp_path),
+            patch("claude_on_the_fly.orchestrator.agent") as agent,
+        ):
+            agent.run = AsyncMock(return_value=Response(body="answered"))
+            await orch.on_message(4, "plain question")
+            await _settle(orch)
+        assert agent.run.call_args.args[2].startswith("plain question")
+        assert "[handoff note]" not in agent.run.call_args.args[2]
+
+
+class Life:
+    def __init__(self, name, calls, start_error=None):
+        self.name, self.calls, self.start_error = name, calls, start_error
+
+    async def on_start(self):
+        self.calls.append(("start", self.name))
+        if self.start_error:
+            raise self.start_error
+
+    def on_stop(self):
+        self.calls.append(("stop", self.name))
+
+
+def _run_stub(monkeypatch, calls, *, intake_error=None):
+    from unittest.mock import MagicMock
+
+    from claude_on_the_fly import extensions
+
+    def load(kind, context):
+        error = intake_error if kind is extensions.INTAKE else None
+        return Hooks((Life(kind.key, calls, error),))
+
+    monkeypatch.setattr(extensions, "load", load)
+    monkeypatch.setattr(
+        orchestrator_mod,
+        "_start_sandbox",
+        AsyncMock(return_value=(None, None, None)),
+    )
+    stub = MagicMock()
+    stub.describe = lambda: {}
+    stub.stop = AsyncMock()
+
+    async def start(_on_message):
+        calls.append(("frontend", "start"))
+        await asyncio.sleep(3600)
+
+    stub.start = start
+    original_wait = asyncio.Event.wait
+
+    async def stop_immediately(self):
+        self.set()
+        return await original_wait(self)
+
+    monkeypatch.setattr(asyncio.Event, "wait", stop_immediately)
+    return stub
+
+
+class TestRunLifecycle:
+    async def test_run_starts_the_hooks_before_the_frontend_and_stops_them(
+        self, monkeypatch
+    ):
+        calls: list[tuple[str, str]] = []
+        await orchestrator_mod.run(_run_stub(monkeypatch, calls), "test")
+        assert calls[:2] == [("start", "intake"), ("start", "recovery")]
+        assert calls[-2:] == [("stop", "intake"), ("stop", "recovery")]
+
+    async def test_a_hook_that_cannot_start_stops_the_daemon(self, monkeypatch):
+        from claude_on_the_fly.extensions import ExtensionError
+
+        calls: list[tuple[str, str]] = []
+        stub = _run_stub(monkeypatch, calls, intake_error=RuntimeError("no store"))
+        with pytest.raises(ExtensionError, match="no store"):
+            await orchestrator_mod.run(stub, "test")
+        assert ("frontend", "start") not in calls

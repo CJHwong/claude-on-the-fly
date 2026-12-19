@@ -97,7 +97,7 @@ class TestLoading:
             "jobs",
             "slack_suggestion",
         }
-        assert all(kind.version == 1 for kind in kinds)
+        assert all(kind.oldest == 1 and kind.version == 2 for kind in kinds)
 
 
 class Intake:
