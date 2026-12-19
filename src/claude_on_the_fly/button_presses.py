@@ -49,7 +49,12 @@ MARKER_NAME = "slack.button-presses.marker.json"
 LEDGER_VERSION = 1
 MARKER_VERSION = 1
 
-DROP_REASONS = ("duplicate", "ledger-write-failed", "retire-failed")
+DROP_REASONS = (
+    "duplicate",
+    "ledger-write-failed",
+    "retire-failed",
+    "refused-by-hook",
+)
 
 # A press line is about 520 bytes, so the limit is about 16,000 presses and the
 # kept half about 8,000; loading a full file at the first press after a restart

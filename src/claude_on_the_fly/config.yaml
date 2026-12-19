@@ -901,6 +901,19 @@ upgrade:
   # command: git checkout v1.4.0 && uv sync
 
 
+# Optional extension hooks: deployment code that runs at fixed points instead
+# of a patch to cotf's own files. Each subsystem has its own list of
+# `module:attribute` import paths, run in this order. Leave the section absent
+# for none. A path that does not load stops startup. See
+# docs/reference/config-yaml.md#extensions for each protocol and its failure
+# policy.
+# extensions:
+#   intake: []            # chat messages and queued turns; errors fail the turn
+#   recovery: []          # restart recovery; errors are logged and skipped
+#   jobs: []              # jobs worker runner/notifier; errors logged, skipped
+#   slack_suggestion: []  # suggestion-button presses; errors refuse the press
+
+
 # Optional verified delivery for a Codex PTY profile. Leave this section absent
 # for the default message flow. Use the absolute installed formatter path and
 # the SHA-256 of the reviewed executable. See docs/agent/backends.md.
