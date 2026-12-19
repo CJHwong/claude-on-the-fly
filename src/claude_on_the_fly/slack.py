@@ -2661,6 +2661,14 @@ class SlackFrontend(Frontend):
             await ack()
             await self._on_replay_action(body)
 
+        # The approval card too. A click on a user-token message reaches the
+        # app over Socket Mode (measured on a live install on 2026-12-19), so
+        # gating this on a bot token left user-token installs unable to grant.
+        @self._app.action(re.compile(r"^cotf-(grant|deny)$"))
+        async def handle_approval_action(ack, body):
+            await ack()
+            await self._on_approval_action(body)
+
         if self._is_bot_token:
             self._register_app_interactions()
             self._warm_task = asyncio.create_task(self._warm_skills())
@@ -2700,11 +2708,6 @@ class SlackFrontend(Frontend):
         @app.shortcut("cof_run_skill")
         async def handle_run_skill_shortcut(ack, shortcut):
             await self._handle_run_skill_shortcut(ack, shortcut)
-
-        @app.action(re.compile(r"^cotf-(grant|deny)$"))
-        async def handle_approval_action(ack, body):
-            await ack()
-            await self._on_approval_action(body)
 
         logger.info(
             "slack: skill picker registered (slash command: %s)",
@@ -2754,12 +2757,12 @@ class SlackFrontend(Frontend):
     ) -> bool:
         """Post Block Kit approve/deny buttons and wait for a click.
 
-        Requires a bot token: interaction payloads only reach a bot-token
-        install, so a user-token deployment has no way to receive the click and
-        denies instead of hanging until the caller's timeout.
+        Works under either token kind: Slack delivers the click on a user-token
+        message to the app as well. Under a user token the card is posted as
+        that user, and `slack.approvers` still decides who may answer it.
         """
         target = self._approval_target(chat_id)
-        if target is None or not self._is_bot_token:
+        if target is None:
             # Labelled `install`, not `bot_token`: the log filter masks any value
             # labelled `token`, and a masked bool hides why the ask was refused.
             logger.warning(
