@@ -781,8 +781,13 @@ class Orchestrator:
         )
 
     async def on_compact(self, chat_id: int) -> None:
-        """Queue a compaction for this chat. Runs in FIFO order like any turn."""
-        await self._enqueue(chat_id, Turn("", compact=True))
+        """Queue a compaction for this chat. Runs in FIFO order like any turn.
+
+        Unmarked: `$compact` returns before its message joins the pending queue,
+        so a marked start would take the next message's reaction and its
+        reply-suppression flag, and a silent sender's reply would be posted.
+        """
+        await self._enqueue(chat_id, Turn("", compact=True, unmarked=True))
 
     def current_profile(
         self, chat_id: int, *, persist: bool = False

@@ -4857,3 +4857,71 @@ async def test_run_alerts_daemon_failures_and_starts_the_canary(
 
     assert built == [{"cron_only": False}]
     canary.assert_awaited_once()
+
+
+class TestUnmarkedTurns:
+    """A turn no message asked for (a compaction, a slash command, a picker run)
+    starts without consuming a pending message, and keeps that across a restart."""
+
+    async def test_a_manual_compaction_is_unmarked(self, orch: Orchestrator) -> None:
+        seen: list[Turn] = []
+
+        async def capture(chat_id: int, turn: Turn) -> None:
+            seen.append(turn)
+
+        with patch.object(orch, "_process", side_effect=capture):
+            await orch.on_compact(1)
+            await orch._running[1]
+
+        assert [(t.compact, t.unmarked) for t in seen] == [(True, True)]
+
+    async def test_an_unmarked_turn_is_journaled_without_a_source_message(
+        self, orch: Orchestrator, frontend: StubFrontend
+    ) -> None:
+        frontend.route_for = lambda chat_id: {  # type: ignore[method-assign]
+            "channel": "D1",
+            "thread_ts": "1.0",
+            "message_ts": "2.0",
+            "suppress_reply": True,
+        }
+        release = asyncio.Event()
+
+        async def hold(chat_id: int, turn: Turn) -> None:
+            await release.wait()
+
+        with patch.object(orch, "_process", side_effect=hold):
+            await orch.on_message(1, "/simplify", unmarked=True)
+            (entry,) = orch._journal.pending()
+            release.set()
+            await orch._running[1]
+
+        # The newest pending message is somebody else's: neither its reaction
+        # target nor its suppression flag belongs to this run.
+        assert entry.route == {"channel": "D1", "thread_ts": "1.0", "unmarked": True}
+
+    async def test_an_unmarked_turn_starts_without_taking_a_message(
+        self, orch: Orchestrator, frontend: StubFrontend
+    ) -> None:
+        # The base class's default, which a frontend without reactions keeps.
+        with patch.object(orch, "_process_with_account", AsyncMock()):
+            await orch.on_message(1, "/simplify", unmarked=True)
+            await orch._running[1]
+            await orch.on_message(1, "hello")
+            await orch._running[1]
+        assert frontend.start_notifications == [1, 1]
+
+    async def test_an_unmarked_turn_resumes_unmarked(self, journaled) -> None:
+        journaled._journal.record(
+            PendingTurn(
+                chat_id=4,
+                text="/simplify",
+                route={"channel": "D1", "thread_ts": "1.0", "unmarked": True},
+                turn_id="t-1",
+                recorded_at=time.time(),
+            )
+        )
+        with patch.object(journaled, "_enqueue", AsyncMock()) as enqueue:
+            await journaled.resume_pending()
+
+        (_chat, turn), _ = enqueue.await_args
+        assert (turn.text, turn.unmarked) == ("/simplify", True)

@@ -3608,6 +3608,9 @@ class TestSlashCommandRouting:
         session_id, prompt = bot_frontend._on_message.await_args.args
         assert prompt == "/simplify make it lean"
         assert session_id == _session_key("D1", "111.222")
+        # No message asked for this run, so its start must not take the
+        # reaction (or the reply-suppression flag) of one that did.
+        assert bot_frontend._on_message.await_args.kwargs == {"unmarked": True}
 
     async def test_bare_command_opens_picker(self, bot_frontend):
         ack, respond = AsyncMock(), AsyncMock()
@@ -10040,3 +10043,30 @@ async def test_replay_and_markerless_work_preserve_silence(frontend, current):
     await frontend.notify_start(chat)
     assert frontend._in_flight[chat] == ("D1", "3.0")
     assert not frontend._in_flight_reply_suppressed[chat]
+
+
+async def test_a_manual_compact_queued_first_leaves_a_silent_reply_unposted(frontend):
+    """`$compact` from somebody else, then a silent sender's message, in a busy
+    thread: the compaction has no source message, so it must not consume the
+    silent message's flag and leave that message's reply to be posted."""
+    from claude_on_the_fly.orchestrator import Orchestrator
+
+    chat = _session_key("D1", "1.0")
+    frontend._react = AsyncMock()
+    frontend._unreact = AsyncMock()
+    frontend._remember_session(chat, "D1", "1.0")
+    frontend._pending_msg[chat] = deque([("D1", "2.0")])
+    frontend._pending_reply_suppressed[chat] = deque([True])
+    owner = Orchestrator(frontend, "slack")
+
+    async def run(chat_id, turn):
+        if not turn.compact:
+            await frontend.send(chat_id, Response(body="reply to the silent sender"))
+
+    with patch.object(owner, "_process_with_account", side_effect=run):
+        await owner.on_compact(chat)
+        await owner.on_message(chat, "alert")
+        await owner._running[chat]
+
+    frontend._app.client.chat_postMessage.assert_not_awaited()
+    assert not frontend._pending_msg.get(chat)

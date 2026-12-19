@@ -541,9 +541,9 @@ A sender in `silent_senders` is heard and never answered. It must also be allowe
 
 What still shows for a silent sender's plain message: the reactions on it, the
 assistant status line under a bot token, and an approval card if the turn needs
-a grant. The journal preserves reply suppression across restart. Automatic
-compaction, slash commands and picker runs have no source reaction and leave
-the next message's suppression flag in place.
+a grant. The journal preserves reply suppression across restart. A compaction
+(automatic or `$compact`), a slash command and a picker run have no source
+reaction and leave the next message's suppression flag in place.
 
 ## `telegram`
 
