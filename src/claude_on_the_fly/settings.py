@@ -476,9 +476,6 @@ RESTART_REQUIRED = (
     "agent.codex.chatgpt_via_broker",
     # PATH shims, written once into the agent's environment.
     "commands",
-    # Decides whether the approval service is constructed at all, and whether the
-    # shim and MCP config are written.
-    "permissions.mode",
     # Registered with Slack at startup. An edit that took effect locally would point
     # the daemon at a command nothing is listening for.
     "slack.slash_command",

@@ -1404,6 +1404,8 @@ class Orchestrator:
         # any partially-applied frontend status/reaction.
         typing_task: asyncio.Task | None = None
         sender_token = None
+        permissions_token = None
+        turn_gated = False
         env_token = None
         relay: sandbox.SessionRelay | None = None
         command_token: str | None = None
@@ -1466,6 +1468,11 @@ class Orchestrator:
             if self._egress is not None and sandbox_routes.current() != "off":
                 self._egress.begin_turn(chat_id, session)
                 session_overrides.update(await self._egress.env_for(chat_id, session))
+            # The mode this turn runs under, held for all of it. An edit to
+            # permissions.mode applies from the next turn.
+            turn_permissions = permissions.configured()
+            permissions_token = permissions.pin_turn(turn_permissions.mode)
+            turn_gated = turn_permissions.enabled
             if self._permissions is not None:
                 self._permissions.begin_turn(chat_id, session)
                 session_overrides.update(
@@ -1576,7 +1583,7 @@ class Orchestrator:
                     # is still held rather than dumping a digest above the reply.
                     await interim.aclose()
                     answered = True
-            if self._permissions is not None:
+            if self._permissions is not None and turn_gated:
                 # After the turn, because the tool count only exists once it is
                 # over. Reporting late beats not reporting: an ungated turn is
                 # exactly what an operator who enabled approvals must never
@@ -1707,6 +1714,8 @@ class Orchestrator:
                 sandbox.reset_session_env(env_token)
             if sender_token is not None:
                 sandbox.reset_session_sender(sender_token)
+            if permissions_token is not None:
+                permissions.reset_turn(permissions_token)
             if pane is not None:
                 # Ends the server, so a backend that left its pane running past
                 # the deadline is reaped here too. A process-group kill cannot
@@ -2370,10 +2379,11 @@ async def _start_sandbox(
     # the sandbox-off return so a fresh ask-mode deployment has both backends'
     # prompt/hook wiring available.
     permissions.check()
-    if permissions.configured().enabled:
-        permissions.write_shim()
-        permissions.write_mcp_config()
-        permissions.write_pty_settings()
+    # Written whether or not approvals are on: permissions.mode is live, and the
+    # first ask turn after an edit points claude and codex at these files.
+    permissions.write_shim()
+    permissions.write_mcp_config()
+    permissions.write_pty_settings()
     if not sandbox.enabled():
         # The ChatGPT login is brokered on its own when asked for, so an operator
         # can run the broker for a while before turning the jail on.
@@ -2528,15 +2538,13 @@ async def run(frontend: Frontend, platform: str) -> None:
         brokerd_client = getattr(broker_instance, "client", None) or getattr(
             command_broker, "brokerd_client", None
         )
-        session_permissions = (
-            SessionPermissions(
-                frontend,
-                platform,
-                brokerd_client=brokerd_client,
-                global_budget=global_budget,
-            )
-            if permissions.configured().enabled
-            else None
+        # Built whether or not approvals are on: permissions.mode is live. It
+        # starts nothing itself; a chat's service starts on its first ask turn.
+        session_permissions = SessionPermissions(
+            frontend,
+            platform,
+            brokerd_client=brokerd_client,
+            global_budget=global_budget,
         )
         orch = Orchestrator(
             frontend,

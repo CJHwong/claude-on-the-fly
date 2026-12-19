@@ -536,7 +536,7 @@ def test_check_reload_is_quiet_when_nothing_changed(operator_settings):
 @pytest.mark.parametrize(
     ("edit", "expected"),
     [
-        ("permissions:\n  mode: ask\n", ("permissions.mode",)),
+        ("broker:\n  privsep: legacy\n", ("broker.privsep",)),
         ("commands:\n  tools: []\n", ("commands",)),
     ],
 )
@@ -550,16 +550,13 @@ def test_check_reload_names_the_field_that_needs_a_restart(
 
 
 def test_startup_value_keeps_security_mode_pinned_until_restart(operator_settings):
-    operator_settings.write_text(
-        'sandbox:\n  mode: "off"\npermissions:\n  mode: "off"\n'
-    )
+    operator_settings.write_text('sandbox:\n  mode: "off"\n')
     settings.check_operator_settings()
 
-    operator_settings.write_text("sandbox:\n  mode: jail\npermissions:\n  mode: ask\n")
+    operator_settings.write_text("sandbox:\n  mode: jail\n")
 
     assert settings.startup_value("sandbox.mode") == "off"
-    assert settings.startup_value("permissions.mode") == "off"
-    assert settings.check_reload() == ("sandbox.mode", "permissions.mode")
+    assert settings.check_reload() == ("sandbox.mode",)
 
 
 @pytest.mark.parametrize(

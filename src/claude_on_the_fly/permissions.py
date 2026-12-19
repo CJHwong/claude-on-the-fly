@@ -47,6 +47,7 @@ import shlex
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -181,6 +182,22 @@ def parse(section: dict[str, object]) -> Permissions:
     )
 
 
+# The mode a chat turn started with. configured() runs at every spawn, and a
+# turn can spawn more than once (a retry, a compaction). Pinned, an edit to
+# permissions.mode mid-turn cannot hand one turn the approval flags without the
+# approval endpoint, or the reverse. Unset outside a turn: the file decides.
+_TURN_MODE: ContextVar[str | None] = ContextVar("cotf_permissions_turn", default=None)
+
+
+def pin_turn(mode: str) -> Token[str | None]:
+    """Hold `mode` for the rest of this turn. Reset with the token."""
+    return _TURN_MODE.set(mode)
+
+
+def reset_turn(token: Token[str | None]) -> None:
+    _TURN_MODE.reset(token)
+
+
 def configured() -> Permissions:
     """Resolved permissions config: the operator's file over bundled defaults.
 
@@ -192,9 +209,12 @@ def configured() -> Permissions:
     `warn` does it fall back to the bundled defaults (`off`), loudly.
     """
     merged = {**settings.bundled("permissions"), **settings.operator("permissions")}
-    # Mode decides whether the per-session service and generated approval
-    # artifacts exist, so it is restart-required. Timing remains live-reloadable.
-    merged["mode"] = settings.startup_value("permissions.mode", "off")
+    # Every field is live, mode included: the daemon writes the approval
+    # artifacts at every start and starts a chat's service on its first ask
+    # turn. Inside a turn, the mode it started with holds.
+    pinned = _TURN_MODE.get()
+    if pinned is not None:
+        merged["mode"] = pinned
     try:
         return parse(merged)
     except ConfigError as exc:

@@ -30,8 +30,9 @@ The executable must be on the daemon's PATH at startup, the tool must be under
 
 ## Approval prompts do not arrive
 
-Slack needs a bot token. Claude pty needs tmux. Confirm `permissions.mode: ask`, restart
-the chat daemon, and check that the spawned session receives an approval endpoint.
+Claude pty needs tmux. Confirm `permissions.mode: ask`; the next turn reads it, with no
+restart. Under a `*` sender allowlist, `slack.approvers` must name who may answer. Then
+check that the spawned session receives an approval endpoint.
 
 ## The live view shows a transcript instead of the live terminal
 

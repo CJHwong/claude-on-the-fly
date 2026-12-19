@@ -456,7 +456,7 @@ Operator overrides replace packaged entries by name. They do not inherit the pac
 
 | Key | Type / default | Values and effect | Lifecycle |
 |---|---|---|---|
-| `mode` | string / `off` | `off` or `ask` | Restart required |
+| `mode` | string / `off` | `off` or `ask` | Next turn |
 | `claude_mode` | string / `default` | `default`, `acceptEdits`, `manual`, `auto` | Next turn |
 | `ttl_seconds` | positive number / `1800` | Lifetime assigned to new grants | Next grant |
 | `timeout_seconds` | positive number / `300` | Operator answer window for subsequent requests | Next turn |

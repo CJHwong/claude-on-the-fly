@@ -54,7 +54,6 @@ migration window. See the [`security` reference](config-yaml.md#security).
 | `sandbox.egress` | Chat, jobs and sandboxed cron | Decides whether the per-session egress proxy is constructed, and whether it asks |
 | `accounts` | Chat and jobs daemons | Account profiles and credential broker routes are constructed at startup |
 | `commands` | Chat, jobs and sandboxed cron | PATH shims and command broker are constructed once |
-| `permissions.mode` | Chat daemon | Approval service and backend artifacts are constructed once |
 | `slack.slash_command` | Slack daemon | Registered with Slack at startup |
 | `slack.job_command` | Slack daemon | Trigger and producer queue are constructed together |
 | `jobs.queue_kind` | Slack and jobs daemons | Producer and worker must use the same adapter |

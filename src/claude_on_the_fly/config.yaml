@@ -283,7 +283,8 @@ commands:
       env_passthrough: [AWS_PROFILE, AWS_REGION, AWS_DEFAULT_REGION, AWS_PAGER, NO_COLOR]
 
 permissions:
-  # Whether a tool call can reach you for approval. Changing mode needs a restart.
+  # Whether a tool call can reach you for approval. A change applies from the
+  # next turn; a turn already running keeps the mode it started with.
   #
   #   off  (default)  Nothing is gated. Byte-identical to the behaviour before
   #                   this feature existed, including --permission-mode
