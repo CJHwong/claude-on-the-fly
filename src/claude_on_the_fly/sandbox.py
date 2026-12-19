@@ -832,7 +832,11 @@ def pin_turn() -> Token[tuple[str, str] | None]:
     Raises `SandboxModeError` on a broken value, so the turn that would have
     used it is refused rather than run on a guess. Reset with the token.
     """
-    return _TURN_SETTINGS.set((_configured_mode(), _configured_egress()))
+    try:
+        pinned = (_configured_mode(), _configured_egress())
+    except settings.SettingsError as exc:
+        raise SandboxModeError(f"cannot read the sandbox settings: {exc}") from exc
+    return _TURN_SETTINGS.set(pinned)
 
 
 def reset_turn(token: Token[tuple[str, str] | None]) -> None:

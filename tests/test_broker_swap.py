@@ -407,3 +407,47 @@ async def test_a_job_set_that_fails_to_stop_does_not_break_the_job(
         sandbox.reset_turn(token)
     assert "could not stop a replaced broker set" in caplog.text
     await brokers.stop()
+
+
+def test_the_fingerprint_does_not_raise_on_a_broken_accounts_edit(operator_settings):
+    """The build reads accounts and refuses the turn; the fingerprint must not.
+
+    A wholly malformed file never gets here: `sandbox.pin_turn` refuses first.
+    """
+    operator_settings.write_text("accounts: wrong-type")
+    assert sandbox_ops.services_fingerprint()
+
+
+async def test_releasing_no_set_is_a_no_op(operator_settings):
+    services = SandboxServices(StubFrontend(), GlobalApprovalBudget(), {})
+    await services.release(None)
+    await services.stop()
+
+
+async def test_the_worker_stop_also_stops_a_job_set_still_in_use(
+    operator_settings, monkeypatch, tmp_path
+):
+    operator_settings.write_text('sandbox:\n  mode: env\n  egress: "off"\n' + TOOL_A)
+    events: list[str] = []
+    _fake_job_build(monkeypatch, events)
+    brokers = JobBrokers()
+    token = sandbox.pin_turn()
+    try:
+        await brokers.start()
+        await _job_env(brokers, tmp_path)  # never exits: the worker is stopping
+        operator_settings.write_text(
+            'sandbox:\n  mode: env\n  egress: "off"\n' + TOOL_B
+        )
+        await brokers.ensure()
+    finally:
+        sandbox.reset_turn(token)
+    await brokers.stop()
+    assert {"stop:commands1", "stop:commands2"} <= set(events)
+
+
+def test_an_unreadable_settings_file_refuses_the_turn(operator_settings):
+    """Every caller of pin_turn refuses on SandboxModeError; a malformed file
+    must land there too, not escape as a SettingsError."""
+    operator_settings.write_text("sandbox: [")
+    with pytest.raises(sandbox.SandboxModeError, match="cannot read"):
+        sandbox.pin_turn()

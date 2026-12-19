@@ -61,11 +61,6 @@ def use(account: Account | None, *, mode: str | None = None) -> Generator[None]:
         _CURRENT.reset(token)
 
 
-def configuration(section: str) -> dict:
-    """One account-related section of the operator file, as it is now."""
-    return _configuration(section)
-
-
 def _configuration(section: str) -> dict:
     path = settings.operator_settings()
     if not path.is_file():

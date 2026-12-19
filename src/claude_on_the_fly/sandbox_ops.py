@@ -45,20 +45,30 @@ def services_fingerprint() -> str:
     route all reach the brokers at spawn. A daemon builds a fresh set when this
     changes; see `orchestrator.SandboxServices` and `jobs.brokers.JobBrokers`.
     """
-    from claude_on_the_fly import accounts
-
-    # The raw policy.mode, not the validated one: a typo must change the digest
-    # and fail in the build, where it refuses the turn, not here.
+    # Raw values, not validated ones: a typo must change the digest and fail in
+    # the build or account selection, where it refuses the turn, not here.
     return digest(
         [
             settings.bundled("commands"),
             settings.value("commands"),
-            accounts.configuration("accounts"),
+            _section_or_error("accounts"),
             settings.value("agent.codex.chatgpt_via_broker"),
             settings.get("COTF_POLICY_MODE", ""),
             settings.operator("policy"),
         ]
     )
+
+
+def _section_or_error(name: str) -> object:
+    """The section, or the error that reading it raised.
+
+    A broken section still changes the digest, so the next turn rebuilds and is
+    refused there, by the code that actually needs the section.
+    """
+    try:
+        return settings.operator(name)
+    except settings.SettingsError as exc:
+        return f"unreadable: {exc}"
 
 
 def _published_env() -> dict[str, str]:
