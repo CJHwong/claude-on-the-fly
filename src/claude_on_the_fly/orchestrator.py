@@ -862,7 +862,7 @@ class SandboxServices:
         idle = [held for held in self._retired if held.leases <= 0]
         self._retired = [held for held in self._retired if held.leases > 0]
         for held in idle:
-            await held.stop()
+            await sandbox_ops.stop_replaced(held.stop)
 
     async def stop(self) -> None:
         """Revoke every route out of the sandbox at once."""

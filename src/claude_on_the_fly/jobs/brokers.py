@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 from collections.abc import AsyncGenerator, Mapping
@@ -202,7 +203,9 @@ class JobBrokers:
         if command_broker is not None and self._leases.get(id(command_broker)):
             self._retired.append((credentials, command_broker))
             return
-        await _stop_set(credentials, command_broker)
+        await sandbox_ops.stop_replaced(
+            functools.partial(_stop_set, credentials, command_broker)
+        )
 
     async def _release(self, command_broker: commands.CommandBroker) -> None:
         key = id(command_broker)
@@ -212,7 +215,7 @@ class JobBrokers:
         del self._leases[key]
         for held in [h for h in self._retired if h[1] is command_broker]:
             self._retired.remove(held)
-            await _stop_set(*held)
+            await sandbox_ops.stop_replaced(functools.partial(_stop_set, *held))
 
     @property
     def command_broker(self) -> commands.CommandBroker | None:

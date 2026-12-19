@@ -9,7 +9,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
 from claude_on_the_fly import sandbox_routes as routes
@@ -45,15 +45,17 @@ def services_fingerprint() -> str:
     route all reach the brokers at spawn. A daemon builds a fresh set when this
     changes; see `orchestrator.SandboxServices` and `jobs.brokers.JobBrokers`.
     """
-    from claude_on_the_fly import accounts, policy
+    from claude_on_the_fly import accounts
 
+    # The raw policy.mode, not the validated one: a typo must change the digest
+    # and fail in the build, where it refuses the turn, not here.
     return digest(
         [
             settings.bundled("commands"),
             settings.value("commands"),
             accounts.configuration("accounts"),
             settings.value("agent.codex.chatgpt_via_broker"),
-            policy.policy_mode(),
+            settings.get("COTF_POLICY_MODE", ""),
             settings.operator("policy"),
         ]
     )
@@ -88,6 +90,18 @@ def restore_published_on_failure(urls: dict[str, str]) -> Iterator[None]:
             os.environ.pop(key, None)
         os.environ.update(saved_env)
         raise
+
+
+async def stop_replaced(stop: Callable[[], Awaitable[None]]) -> None:
+    """Stop a replaced broker set; a failure is logged, not raised.
+
+    It runs in the cleanup of whichever turn or job held the set last, and that
+    turn's result must not be lost to a socket that would not close.
+    """
+    try:
+        await stop()
+    except Exception:
+        logger.exception("sandbox: could not stop a replaced broker set")
 
 
 def directory() -> Path:

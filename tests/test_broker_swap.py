@@ -336,3 +336,74 @@ def test_a_nested_setting_reads_its_own_leaf(operator_settings):
     assert settings.value("agent.codex.chatgpt_via_broker") is True
     operator_settings.write_text("agent:\n  codex:\n    model: x\n")
     assert settings.value("agent.codex.chatgpt_via_broker", "unset") == "unset"
+
+
+async def test_a_bad_policy_mode_refuses_the_turn_instead_of_crashing(
+    operator_settings, monkeypatch
+):
+    operator_settings.write_text("sandbox:\n  mode: env\n" + TOOL_A)
+    events: list[str] = []
+    _fake_chat_build(monkeypatch, events)
+    services = SandboxServices(StubFrontend(), GlobalApprovalBudget(), {})
+    await services.start("env")
+
+    async def bad_build(_frontend, _budget=None):
+        from claude_on_the_fly import policy
+
+        policy.policy_mode()
+
+    monkeypatch.setattr(orchestrator_mod, "_start_sandbox", bad_build)
+    operator_settings.write_text(
+        "sandbox:\n  mode: env\n" + TOOL_A + "policy:\n  mode: enforc\n"
+    )
+    with pytest.raises(sandbox.SandboxUnavailable):
+        await _acquire(services)
+    await services.stop()
+
+
+async def test_a_replaced_set_that_fails_to_stop_does_not_break_the_turn(
+    operator_settings, monkeypatch, caplog
+):
+    operator_settings.write_text("sandbox:\n  mode: env\n" + TOOL_A)
+    events: list[str] = []
+    _fake_chat_build(monkeypatch, events)
+    services = SandboxServices(StubFrontend(), GlobalApprovalBudget(), {})
+    await services.start("env")
+    running = await _acquire(services)
+
+    async def broken_stop():
+        raise OSError("socket gone")
+
+    running.commands.stop = broken_stop
+    operator_settings.write_text("sandbox:\n  mode: env\n" + TOOL_B)
+    await services.release(await _acquire(services))
+    await services.release(running)
+    assert "could not stop a replaced broker set" in caplog.text
+    await services.stop()
+
+
+async def test_a_job_set_that_fails_to_stop_does_not_break_the_job(
+    operator_settings, monkeypatch, tmp_path, caplog
+):
+    operator_settings.write_text('sandbox:\n  mode: env\n  egress: "off"\n' + TOOL_A)
+    events: list[str] = []
+    _fake_job_build(monkeypatch, events)
+    brokers = JobBrokers()
+    token = sandbox.pin_turn()
+    try:
+        await brokers.start()
+        scope, _env = await _job_env(brokers, tmp_path)
+
+        async def broken_stop():
+            raise OSError("socket gone")
+
+        brokers.command_broker.stop = broken_stop
+        operator_settings.write_text(
+            'sandbox:\n  mode: env\n  egress: "off"\n' + TOOL_B
+        )
+        await brokers.ensure()
+        await scope.__aexit__(None, None, None)
+    finally:
+        sandbox.reset_turn(token)
+    assert "could not stop a replaced broker set" in caplog.text
+    await brokers.stop()
