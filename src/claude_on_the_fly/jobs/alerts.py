@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import httpx
@@ -254,6 +254,16 @@ class CronOriginAlertSink:
 def build_alert_sink(env: Mapping[str, str], *, cron_only: bool = True) -> Any | None:
     """The configured alert sink, or None when no target is configured.
 
+    Built from `env` once. A daemon uses `live_alert_sink` instead, which
+    follows edits to the targets.
+    """
+    sink = _platform_sinks(env, cron_only)
+    return None if sink is None else CooldownAlertSink(sink)
+
+
+def _platform_sinks(env: Mapping[str, str], cron_only: bool) -> Any | None:
+    """The Slack and Telegram sinks `env` configures, without the cooldown.
+
     Opt-in: with neither `slack.alert_target` nor `telegram.alert_target` set,
     nothing is built and failures stay where they always were (the entry's
     log). A target with no token is skipped with a warning rather than built
@@ -295,4 +305,69 @@ def build_alert_sink(env: Mapping[str, str], *, cron_only: bool = True) -> Any |
     sink: Any = MultiAlertSink(sinks)
     if cron_only:
         sink = CronOriginAlertSink(sink)
-    return CooldownAlertSink(sink)
+    return sink
+
+
+# What the platform sinks are built from. A change to any of them rebuilds the
+# sinks at the next alert.
+_ALERT_INPUTS = (
+    "SLACK_ALERT_TARGET",
+    "TELEGRAM_ALERT_TARGET",
+    "TELEGRAM_BOT_TOKEN",
+    "JOBS_SLACK_TOKEN",
+    "SLACK_TOKEN",
+)
+
+
+class LiveAlertSink:
+    """The platform sinks for the current alert settings, rebuilt on change.
+
+    Each alert reads the settings. When the targets or their tokens differ
+    from what the sinks were built with, the sinks are built again; with no
+    target the alert is dropped. Built once per distinct input, not per
+    alert, so a Slack thread a repeat replies under survives between alerts.
+    """
+
+    def __init__(
+        self, cron_only: bool, environment: Callable[[], Mapping[str, str]]
+    ) -> None:
+        self._cron_only = cron_only
+        self._environment = environment
+        self._built_from: tuple[str, ...] | None = None
+        self._inner: Any | None = None
+
+    def _current(self) -> Any | None:
+        env = self._environment()
+        inputs = tuple(env.get(name, "").strip() for name in _ALERT_INPUTS)
+        if inputs != self._built_from:
+            self._built_from = inputs
+            self._inner = _platform_sinks(env, self._cron_only)
+        return self._inner
+
+    async def alert(
+        self, origin: Mapping[str, Any], result: Result, *, repeat: bool = False
+    ) -> None:
+        inner = self._current()
+        if inner is not None:
+            await inner.alert(origin, result, repeat=repeat)
+
+
+def live_alert_sink(
+    *,
+    cron_only: bool,
+    environment: Callable[[], Mapping[str, str]] | None = None,
+) -> Any:
+    """A daemon's alert sink: follows edits to the alert targets.
+
+    Typed `Any` like `build_alert_sink`: the cooldown decides `repeat` itself,
+    so its `alert` takes no `repeat` argument and does not match `AlertSink`.
+
+    The cooldown wraps the live part, so its per-entry memory survives a
+    target change. Never None: with no target configured the alert is
+    dropped inside, and setting one later applies to the next alert.
+    """
+    if environment is None:
+        from claude_on_the_fly import settings
+
+        environment = settings.environment
+    return CooldownAlertSink(LiveAlertSink(cron_only, environment))

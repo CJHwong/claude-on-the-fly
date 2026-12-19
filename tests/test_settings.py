@@ -600,13 +600,13 @@ def test_worker_loop_settings_are_live():
     } & set(settings.RESTART_REQUIRED)
 
 
-def test_alert_target_settings_are_restart_required():
-    """The alert sinks are constructed once, at startup, in both the worker and
-    the cron producer — an edit cannot reach a live daemon."""
-    assert {
+def test_alert_target_settings_are_live():
+    """Each daemon's alert sink reads the targets on every alert and rebuilds
+    the platform sinks when they change."""
+    assert not {
         "slack.alert_target",
         "telegram.alert_target",
-    } <= set(settings.RESTART_REQUIRED)
+    } & set(settings.RESTART_REQUIRED)
 
 
 def test_check_reload_ignores_a_field_that_is_re_read(operator_settings):

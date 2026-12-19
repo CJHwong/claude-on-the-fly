@@ -46,7 +46,7 @@ from claude_on_the_fly.jobs.agent_runner import (
     OrchestratorAgentRunner,
     sweep_run_workspaces,
 )
-from claude_on_the_fly.jobs.alerts import build_alert_sink
+from claude_on_the_fly.jobs.alerts import live_alert_sink
 from claude_on_the_fly.jobs.brokers import JobBrokers
 from claude_on_the_fly.jobs.core import (
     AgentRunner,
@@ -234,9 +234,10 @@ def build_components(
     # Closes the producer's feedback loop: cron records attempts when it
     # enqueues, this records how they turned out, and its backoff reads both.
     recorder = KeyStateOutcomeRecorder(KeyStateStore(agent.DATA_DIR / "jobs"))
-    # Failure alerts: None when no target is configured, so an install that
-    # never set one behaves exactly as it did before.
-    alert_sink = build_alert_sink(env)
+    # Failure alerts follow config.yaml: each alert reads the current targets,
+    # so setting one applies without a restart. With none set, nothing is sent,
+    # as before.
+    alert_sink = live_alert_sink(cron_only=True)
     return queue, runner, notifier, recorder, alert_sink
 
 

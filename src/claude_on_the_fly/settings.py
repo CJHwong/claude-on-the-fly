@@ -485,10 +485,6 @@ RESTART_REQUIRED = (
     # The queue adapter is built once, and the worker on the other side of it was
     # started separately with the old value.
     "jobs.queue_kind",
-    # The alert sinks are constructed once, at startup, in the worker, the cron
-    # producer and the chat daemons.
-    "slack.alert_target",
-    "telegram.alert_target",
     # Decides whether credentials live in brokerd or in this process;
     # the brokers are constructed once at startup either way.
     "broker.privsep",

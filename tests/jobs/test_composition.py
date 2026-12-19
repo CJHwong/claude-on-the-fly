@@ -119,9 +119,11 @@ async def test_real_composition_alerts_a_failed_cron_job(
         lambda _profile=None: "claude:native:sonnet",
     )
 
+    # The sink reads the live settings, where the environment wins.
+    monkeypatch.setenv("SLACK_ALERT_TARGET", "C99")
+    monkeypatch.setenv("SLACK_TOKEN", "xoxb-test")
     queue, runner, notifier, recorder, alert_sink = cli.build_components(
-        token="xoxb-test",
-        env={"SLACK_ALERT_TARGET": "C99", "SLACK_TOKEN": "xoxb-test"},
+        token="xoxb-test", env={}
     )
     assert alert_sink is not None
     queue.enqueue(

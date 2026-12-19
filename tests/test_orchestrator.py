@@ -4871,8 +4871,8 @@ async def test_run_alerts_daemon_failures_and_starts_the_canary(
     built: list[dict] = []
     monkeypatch.setattr(
         orchestrator_mod,
-        "build_alert_sink",
-        lambda env, **kwargs: built.append(kwargs),
+        "live_alert_sink",
+        lambda **kwargs: built.append(kwargs),
     )
     canary = AsyncMock()
     monkeypatch.setattr(Orchestrator, "run_canary", canary)

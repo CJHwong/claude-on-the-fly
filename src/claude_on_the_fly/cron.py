@@ -2736,7 +2736,7 @@ def main() -> int:
     except (ValueError, sandbox.SandboxModeError) as exc:
         raise SystemExit(f"config error: {exc}") from exc
 
-    from claude_on_the_fly.jobs.alerts import build_alert_sink
+    from claude_on_the_fly.jobs.alerts import live_alert_sink
 
     queue = make_queue()
     daemon = CronDaemon(
@@ -2746,7 +2746,7 @@ def main() -> int:
         # Unfiltered: every alert this daemon sends is about its own schedule.
         # The cron-origin filter is for the worker, which also runs chat jobs, and
         # it dropped the missed-fires alert, whose origin is the daemon.
-        alert_sink=build_alert_sink(settings.environment(), cron_only=False),
+        alert_sink=live_alert_sink(cron_only=False),
     )
 
     async def _run() -> None:

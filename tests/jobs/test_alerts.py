@@ -18,6 +18,7 @@ from claude_on_the_fly.jobs.alerts import (
     TelegramAlertSink,
     _alert_body,
     build_alert_sink,
+    live_alert_sink,
 )
 from claude_on_the_fly.jobs.core import Result
 
@@ -638,3 +639,67 @@ def test_factory_skips_a_target_without_a_token(caplog) -> None:
         assert build_alert_sink({"TELEGRAM_ALERT_TARGET": "123"}) is None
     assert "SLACK_ALERT_TARGET" in caplog.text
     assert "TELEGRAM_ALERT_TARGET" in caplog.text
+
+
+# --- live targets -------------------------------------------------------------
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bool]] = []
+
+    async def alert(self, origin, result, *, repeat: bool = False) -> None:
+        self.calls.append((origin["entry"], repeat))
+
+
+async def test_a_live_sink_follows_the_alert_target(monkeypatch) -> None:
+    """slack.alert_target and telegram.alert_target are live: each alert
+    reads the current targets, so setting, changing or clearing one applies
+    to the next alert without a restart."""
+    env: dict[str, str] = {}
+    built: list[tuple[str, str]] = []
+
+    def fake_platform(environment, cron_only):
+        target = environment.get("SLACK_ALERT_TARGET", "")
+        if not target:
+            return None
+        built.append((target, str(cron_only)))
+        return _Recorder()
+
+    monkeypatch.setattr("claude_on_the_fly.jobs.alerts._platform_sinks", fake_platform)
+    sink = live_alert_sink(cron_only=False, environment=lambda: env)
+    fail = Result(ok=False, text="boom")
+
+    await sink.alert({"kind": "cron", "entry": "a"}, fail)
+    assert built == []
+
+    env["SLACK_ALERT_TARGET"] = "C1"
+    await sink.alert({"kind": "cron", "entry": "b"}, fail)
+    await sink.alert({"kind": "cron", "entry": "c"}, fail)
+    env["SLACK_ALERT_TARGET"] = "C2"
+    await sink.alert({"kind": "cron", "entry": "d"}, fail)
+
+    # Built once per distinct target, not once per alert.
+    assert built == [("C1", "False"), ("C2", "False")]
+
+
+async def test_a_target_change_keeps_the_cooldown(monkeypatch) -> None:
+    """The repeat window belongs to the entry, not to the target. Rebuilding
+    the platform sinks must not forget that an entry alerted a minute ago."""
+    env = {"SLACK_ALERT_TARGET": "C1"}
+    recorders: list[_Recorder] = []
+
+    def fake_platform(environment, cron_only):
+        recorders.append(_Recorder())
+        return recorders[-1]
+
+    monkeypatch.setattr("claude_on_the_fly.jobs.alerts._platform_sinks", fake_platform)
+    sink = live_alert_sink(cron_only=False, environment=lambda: env)
+    fail = Result(ok=False, text="boom")
+
+    await sink.alert({"kind": "cron", "entry": "x"}, fail)
+    env["SLACK_ALERT_TARGET"] = "C2"
+    await sink.alert({"kind": "cron", "entry": "x"}, fail)
+
+    assert recorders[0].calls == [("x", False)]
+    assert recorders[1].calls == [("x", True)]

@@ -62,7 +62,7 @@ from claude_on_the_fly.events import (
 )
 from claude_on_the_fly.heartbeat import HeartbeatWriter
 from claude_on_the_fly.interim import InterimProgress, interim_progress_enabled
-from claude_on_the_fly.jobs.alerts import ALERT_COOLDOWN_S, build_alert_sink
+from claude_on_the_fly.jobs.alerts import ALERT_COOLDOWN_S, live_alert_sink
 from claude_on_the_fly.jobs.core import Result
 from claude_on_the_fly.jobs.orphans import ProcessLedger
 from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
@@ -2544,7 +2544,7 @@ async def run(frontend: Frontend, platform: str) -> None:
             egress_manager=session_egress,
             permissions_manager=session_permissions,
             command_broker=command_broker,
-            alert_sink=build_alert_sink(settings.environment(), cron_only=False),
+            alert_sink=live_alert_sink(cron_only=False),
         )
         orch._sandbox_urls = sandbox_urls
         frontend.set_orchestrator(orch)

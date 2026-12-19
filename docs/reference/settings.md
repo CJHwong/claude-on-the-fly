@@ -57,8 +57,6 @@ migration window. See the [`security` reference](config-yaml.md#security).
 | `permissions.mode` | Chat daemon | Approval service and backend artifacts are constructed once |
 | `slack.slash_command` | Slack daemon | Registered with Slack at startup |
 | `slack.job_command` | Slack daemon | Trigger and producer queue are constructed together |
-| `slack.alert_target` | Chat, jobs and cron daemons | Alert sinks are constructed at startup |
-| `telegram.alert_target` | Chat, jobs and cron daemons | Alert sinks are constructed at startup |
 | `jobs.queue_kind` | Slack and jobs daemons | Producer and worker must use the same adapter |
 | `agent.codex.chatgpt_via_broker` | Chat and jobs daemons | Adds a route to the credential broker, which is built once |
 | `broker.privsep` | Chat and jobs daemons | Decides whether credentials live in `cotf-brokerd` or in the frontend process; brokers are constructed once either way |

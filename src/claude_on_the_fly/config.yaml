@@ -743,7 +743,8 @@ slack:
   # Background-job trigger. Absent means $job; set it empty ("") to turn jobs off.
   # Trigger and queue are constructed at Slack startup, so changing it needs a restart.
   # job_command: "$job"
-  # Failure-alert target: a Slack channel or DM id. Unset = no alerts. Needs a restart.
+  # Failure-alert target: a Slack channel or DM id. Unset = no alerts. The next
+  # alert reads it; no restart needed.
   # Gets cron and job failures, and this daemon's own: a message handler that
   # raises, or a startup canary that fails.
   # alert_target: C0123456789
@@ -779,9 +780,8 @@ telegram:
   # stats: summary
 
   # Failure-alert target for cron/job failures: a Telegram chat id (a DM chat
-  # id equals the user id). Unset means no alerts. The worker and the cron
-  # producer build their alert sinks at startup, so changing it needs a
-  # restart.
+  # id equals the user id). Unset means no alerts. The next alert reads it;
+  # no restart needed.
   # alert_target: 123456789
 
   # Per-chat persona, keyed by chat id, plus `default`. docs/reference/persona.md
