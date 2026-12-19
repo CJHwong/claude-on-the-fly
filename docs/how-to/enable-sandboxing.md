@@ -28,8 +28,8 @@ sandbox:
 
 1. [Preview and verify the pilot](sandbox-rollout.md). Drain pending work
    first. A changed policy holds newly sandboxed queue records until their
-   original limits match. Restart the jobs worker and the affected frontend
-   or scheduler together. Routing is pinned at startup.
+   original limits match. No restart is needed: the next turn or job reads
+   the rule.
 2. Try a benign read in the selected channel and an ordinary control channel.
    Check the logs for the effective sandbox mode and the broker decision.
    Threads, retries, compaction and Slack `$job` requests use the channel ID.
@@ -40,7 +40,7 @@ sandbox:
    `workspaces/scheduler/<name>` with a curated environment and its own
    broker token. Use absolute paths to read approved scripts. Only `jail`
    enforces OS restrictions. An unattended command cannot ask for approval.
-4. To roll back a pilot, remove its selectors and restart those same daemons.
+4. To roll back a pilot, remove its selectors. The next turn or job reads the change.
    To rename a scheduled definition, update its rule at the same time.
    A schedule reload with an unknown selector keeps the last valid schedule.
 
@@ -73,7 +73,8 @@ sandbox:
   mode: env
 ```
 
-Restart the chat daemon. Confirm a model turn works before tightening further.
+The next turn applies it; no restart is needed. Confirm a model turn works before
+tightening further.
 
 To add the jail:
 
@@ -291,5 +292,6 @@ one that was never requested. Startup also proves two things before accepting wo
 that the jail runs a trivial command, and that a jailed process cannot reach the
 internet directly.
 
-Changing `sandbox.mode` or `sandbox.egress` requires another restart. The other
-sandbox fields apply to the next spawned turn.
+A change to `sandbox.mode` or `sandbox.egress` applies from the next turn. The first
+jail turn after a change runs the same two checks before it spawns. If they fail, that
+turn is refused with a message, and the daemon log has the reason.

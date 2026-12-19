@@ -48,11 +48,6 @@ migration window. See the [`security` reference](config-yaml.md#security).
 
 | Setting | Restart | Reason |
 |---|---|---|
-| `sandbox.mode` | Chat and jobs | Broker, proxy and jail posture are constructed together |
-| `sandbox.chat` | Chat and jobs | Conversation IDs also govern Slack-origin background jobs |
-| `sandbox.profiles` | Affected chat, cron and jobs daemons | Named limits are bound to a turn and its broker tokens |
-| `sandbox.scheduler` | Cron and jobs | A single definition can run a shell and enqueue agent work |
-| `sandbox.egress` | Chat, jobs and sandboxed cron | Decides whether the per-session egress proxy is constructed, and whether it asks |
 | `accounts` | Chat and jobs daemons | Account profiles and credential broker routes are constructed at startup |
 | `extensions` | Chat and jobs daemons | Hooks are imported and bound once, at startup |
 | `commands` | Chat, jobs and sandboxed cron | PATH shims and command broker are constructed once |

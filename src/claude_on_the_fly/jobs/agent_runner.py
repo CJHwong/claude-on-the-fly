@@ -614,12 +614,37 @@ class OrchestratorAgentRunner:
         return self.timeout()
 
     async def run(self, job: Job) -> Result:
+        # The sandbox settings this job runs under, held for all of it. An edit
+        # applies from the next job.
+        try:
+            sandbox_token = sandbox.pin_turn()
+        except sandbox.SandboxModeError as exc:
+            logger.error("jobs: job=%s refused: %s", job.id, exc)
+            return Result(ok=False, text=f"Job refused: {exc}")
+        try:
+            return await self._run_routed(job)
+        finally:
+            sandbox.reset_turn(sandbox_token)
+
+    async def _run_routed(self, job: Job) -> Result:
         mode = sandbox_routes.policy().job(job.origin)
         with sandbox_routes.use(
             mode,
             self.brokers.urls if mode and self.brokers else None,
             target=sandbox_routes.target_for(job.origin),
         ):
+            if self.brokers is not None:
+                try:
+                    await self.brokers.ensure()
+                except sandbox.SandboxUnavailable:
+                    sandbox_ops.failure("unavailable", sandbox_routes.turn())
+                    return Result(
+                        ok=False,
+                        text=(
+                            "Job refused: the sandbox could not be set up, so the "
+                            "job did not run. The jobs log has the reason."
+                        ),
+                    )
             logger.info("jobs: job=%s sandbox=%s", job.id, sandbox.mode())
             result = await self._run_job(job)
             if not result.ok and sandbox.enabled():

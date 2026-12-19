@@ -119,7 +119,7 @@ def _mode(value: object, where: str) -> str:
 def _block(name: str, keys: set[str]) -> dict:
     from claude_on_the_fly.sandbox import SandboxModeError
 
-    data = settings.startup_value("sandbox." + name, {})
+    data = settings.value("sandbox." + name, {})
     if not isinstance(data, dict) or data.keys() - keys:
         raise SandboxModeError(
             f"sandbox.{name} must be a mapping with keys {', '.join(sorted(keys))}"

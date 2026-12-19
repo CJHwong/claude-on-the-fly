@@ -847,6 +847,9 @@ class _RecordingBrokers:
         self.model_envs: list[dict[str, str]] = []
         self.released = 0
 
+    async def ensure(self) -> None:
+        """Nothing to build: the fake's env is always there."""
+
     def for_job(self, workspace: Path, key: str, model_env=None):
         import contextlib
 

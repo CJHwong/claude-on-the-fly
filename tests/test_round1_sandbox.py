@@ -547,7 +547,7 @@ def test_f15_profile_tool_name_validated(monkeypatch):
     def fake_startup_value(path, default=None):
         return {"p": {"tools": {"../evil": {"allow": ["x"]}}}}
 
-    monkeypatch.setattr(settings, "startup_value", fake_startup_value)
+    monkeypatch.setattr(settings, "value", fake_startup_value)
     with pytest.raises(sandbox.SandboxModeError, match="tool"):
         sandbox_profiles.profiles()
 

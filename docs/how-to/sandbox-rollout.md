@@ -76,8 +76,9 @@ receives neither CLI through the test broker. The report omits provider output.
 
 ## Deploy, observe and pause
 
-Restart the affected worker and producers. Check a selected workload and an
-ordinary control, including the expected artifact or provider-side receipt.
+The next turn or job reads the change; no restart is needed. Check a selected
+workload and an ordinary control, including the expected artifact or
+provider-side receipt.
 
 ```sh
 claude-tui sandbox status
@@ -87,8 +88,8 @@ claude-tui sandbox pause --job sys-ping-gws
 claude-tui sandbox resume --job sys-ping-gws
 ```
 
-Status shows the routing fingerprint, OS mechanism and brokers present at
-successful startup. A heartbeat proves liveness. It cannot prove a live
+Status shows the current routing fingerprint, OS mechanism and brokers, as of
+the daemon's last heartbeat. A heartbeat proves liveness. It cannot prove a live
 request works. Exit 1 signals a stale or unknown running daemon. Exit 2
 signals a configuration or usage problem. Recheck `verify` after changing
 next-turn settings, which can change without a restart.
@@ -108,7 +109,7 @@ Resume does not replay skipped fires. A pause stays in effect across restarts.
 
 Pause the pilot and inspect the queue. Drain it under the original policy
 before changing that policy when possible. Remove the selector or restore the
-saved configuration, restart the same daemons and check `status`. New
+saved configuration and check `status`. New
 sandboxed file-queue jobs carry a policy fingerprint. A mismatch leaves
 the job pending and permits unrelated work to proceed. Restoring matching
 settings and lifting the pause releases it. Resume alone cannot override a

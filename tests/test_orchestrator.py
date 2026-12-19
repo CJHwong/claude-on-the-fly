@@ -1072,8 +1072,9 @@ class TestProcess:
         assert "<suggestions>" in nudge
 
     async def test_command_token_is_bound_to_the_turn_workspace_and_revoked(
-        self, frontend: StubFrontend, tmp_path: Path
+        self, frontend: StubFrontend, tmp_path: Path, monkeypatch
     ) -> None:
+        monkeypatch.setenv("COTF_SANDBOX", "env")
         command_broker = MagicMock()
         command_broker.agent_env.side_effect = lambda workspace: {
             orchestrator_mod.commands.ENDPOINT_ENV: "http://127.0.0.1:1234",
@@ -2864,12 +2865,13 @@ class TestSessionEgress:
 
 class TestEgressStartupFailure:
     async def test_a_proxy_that_cannot_start_still_completes_the_turn_lifecycle(
-        self, frontend: StubFrontend
+        self, frontend: StubFrontend, monkeypatch
     ) -> None:
         """Set outside the lifecycle try, this failure escaped _process entirely:
         the in-flight slot leaked so the heartbeat reported a phantom running job
         forever, notify_complete never ran so the frontend kept its typing
         indicator, and the drain task died with turns still queued."""
+        monkeypatch.setenv("COTF_SANDBOX", "env")
         egress_manager = MagicMock()
         egress_manager.env_for = AsyncMock(side_effect=OSError("address in use"))
         orch = Orchestrator(frontend, "test", egress_manager=egress_manager)
@@ -2881,9 +2883,12 @@ class TestEgressStartupFailure:
         # Reported without forwarding raw exception text to the chat.
         assert frontend.sent[-1][1].body == agent_mod.AGENT_FAILURE_NOTICE
 
-    async def test_the_drain_loop_survives_it(self, frontend: StubFrontend) -> None:
+    async def test_the_drain_loop_survives_it(
+        self, frontend: StubFrontend, monkeypatch
+    ) -> None:
         """The queue must keep draining: one failed turn is not a reason to strand
         every message behind it."""
+        monkeypatch.setenv("COTF_SANDBOX", "env")
         egress_manager = MagicMock()
         egress_manager.env_for = AsyncMock(side_effect=OSError("address in use"))
         orch = Orchestrator(frontend, "test", egress_manager=egress_manager)
@@ -3061,7 +3066,10 @@ class TestStartSandbox:
                 frontend, monkeypatch
             )
         try:
-            assert egress_manager is None
+            # The manager is built (sandbox.egress is live); no turn under
+            # egress off starts a proxy from it.
+            assert isinstance(egress_manager, orchestrator_mod.SessionEgress)
+            assert not orchestrator_mod.sandbox.egress_proxy_enabled()
             assert got_broker is not None
             assert got_commands is not None
             assert "egress=off" in "\n".join(r.getMessage() for r in caplog.records)
@@ -3097,9 +3105,9 @@ class TestStartSandbox:
             monkeypatch.setenv("COTF_SANDBOX_EGRESS", value)
             _, egress_manager, _ = await self._start_with(frontend, monkeypatch)
             try:
-                assert (egress_manager is not None) is wants_proxy, value
-                if egress_manager is not None:
-                    await egress_manager.close_all()
+                assert egress_manager is not None, value
+                assert orchestrator_mod.sandbox.egress_proxy_enabled() is wants_proxy
+                await egress_manager.close_all()
             finally:
                 os.environ.pop("COTF_COMMAND_ENDPOINT", None)
 
@@ -3774,6 +3782,7 @@ async def test_the_spawn_env_carries_both_egress_and_approval_routing(
     """Both managers publish into the same per-session ContextVar. An earlier
     revision assigned rather than merged, so whichever ran second silently dropped
     the other's routing."""
+    monkeypatch.setenv("COTF_SANDBOX", "env")
     from claude_on_the_fly import cotf_approve, sandbox
 
     operator_settings.write_text("permissions:\n  mode: ask\n")

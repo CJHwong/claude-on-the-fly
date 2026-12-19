@@ -393,12 +393,13 @@ async def _run(token: str) -> None:
         # opposite choice is silent and irreversible: the reads have happened.
         with sandbox_routes.use(sandbox_routes.policy().worker_mode()):
             await sandbox.verify_boundary()
+            jail_verified = sandbox.mode() == "jail"
 
         # After the boundary is proven and before anything claims work: a job's
         # agent needs the brokers a chat turn has, or every brokered tool fails
         # and a Linux-jailed job cannot reach its model. Nobody can answer a
         # prompt for a job, so everything that would ask is refused instead.
-        brokers = JobBrokers()
+        brokers = JobBrokers(jail_verified=jail_verified)
         await brokers.start()
 
         queue, runner, notifier, recorder, alert_sink = build_components(
@@ -412,7 +413,8 @@ async def _run(token: str) -> None:
         # The composition root knows the runner is the concrete
         # OrchestratorAgentRunner (build_components constructs it); the port type
         # only promises `run`, so the in_flight access needs the cast.
-        heartbeat.sandbox = brokers.startup_status()
+        # Read on every heartbeat: the routing and the brokers are live.
+        heartbeat.sandbox = brokers.startup_status
         heartbeat.set_extra_provider(
             lambda: _running_jobs(cast(OrchestratorAgentRunner, runner))
         )

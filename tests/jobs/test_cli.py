@@ -562,7 +562,7 @@ class TestRunLoopWiring:
                 order.append("brokers.stop")
 
         fake = FakeBrokers()
-        monkeypatch.setattr(cli, "JobBrokers", lambda: fake)
+        monkeypatch.setattr(cli, "JobBrokers", lambda **_kw: fake)
         handed: list = []
         monkeypatch.setattr(
             cli,

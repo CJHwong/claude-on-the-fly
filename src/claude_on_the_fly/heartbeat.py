@@ -374,7 +374,11 @@ class HeartbeatWriter:
         self._lock_path = self._state_dir / f"{frontend}.instance.lock"
         self._lock_fd: int | None = None
         self._instance_id = uuid4().hex
-        self.sandbox: dict | None = None
+        # The daemon's sandbox status, or a function returning it. A function
+        # is called on every write, because the routing is live and
+        # `cotf sandbox status` must see it as it is now.
+        self.sandbox: dict | Callable[[], dict] | None = None
+        self._last_sandbox: dict | None = None
         self._extra_timeout_s = extra_timeout_s
         # (done event, result holder) for the one outstanding provider call.
         self._extra_pending: tuple[threading.Event, dict] | None = None
@@ -513,6 +517,19 @@ class HeartbeatWriter:
         self._last_extra = holder.get("value", {})
         return self._last_extra
 
+    def _sandbox_status(self) -> dict | None:
+        """The sandbox status now, or the last good one if reading it fails."""
+        source = self.sandbox
+        if source is None or isinstance(source, dict):
+            return source
+        try:
+            self._last_sandbox = source()
+        except Exception as exc:
+            logger.warning(
+                "heartbeat: sandbox status for %s unavailable: %s", self._frontend, exc
+            )
+        return self._last_sandbox
+
     def write_once(self) -> None:
         """Synchronous single write — used at startup and from the run loop.
 
@@ -535,7 +552,7 @@ class HeartbeatWriter:
                 "resolved_executable": self._resolved_executable,
                 "instance_id": self._instance_id,
                 "extra": extra,
-                "sandbox": self.sandbox,
+                "sandbox": self._sandbox_status(),
             }
             tmp = self._path.with_name(
                 f"{self._path.name}.{self._pid}.{self._instance_id}.tmp"

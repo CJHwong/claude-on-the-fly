@@ -12,6 +12,7 @@ anything that would have asked the operator is refused instead.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -58,8 +59,18 @@ class JobBrokers:
     daemon's endpoint in its environment.
     """
 
-    def __init__(self, tools: tuple[commands.ShimmedTool, ...] | None = None) -> None:
+    def __init__(
+        self,
+        tools: tuple[commands.ShimmedTool, ...] | None = None,
+        *,
+        jail_verified: bool = False,
+    ) -> None:
         self._tools = tools
+        # sandbox.mode is live: a job's pinned mode can need services this
+        # worker did not start with. `ensure` builds them, and verifies the jail
+        # before the first jail job unless the start-up check already did.
+        self._jail_verified = jail_verified
+        self._lock = asyncio.Lock()
         self._credentials = None  # broker.Broker (legacy) or brokerd.RemoteBroker
         self._commands: commands.CommandBroker | None = None
         # One ask budget for every broker this worker builds, mirroring
@@ -116,6 +127,54 @@ class JobBrokers:
             ",".join(self._commands.shimmed) or "none",
         )
 
+    async def ensure(self) -> None:
+        """Make the services this job's pinned mode needs exist.
+
+        Call inside the job's route scope. Raises `sandbox.SandboxUnavailable`
+        when they cannot be built or the jail fails its check. Once built they
+        stay up until the worker stops.
+        """
+        if not self._missing():
+            return
+        async with self._lock:
+            if not self._missing():
+                return
+            try:
+                await self._build()
+            except Exception as exc:
+                logger.exception(
+                    "jobs: sandbox services for a %s job failed", sandbox.mode()
+                )
+                raise sandbox.SandboxUnavailable(str(exc)) from exc
+
+    def _missing(self) -> bool:
+        if not sandbox.enabled():
+            return False
+        if self._commands is None:
+            return True
+        return sandbox.mode() == "jail" and not self._jail_verified
+
+    async def _build(self) -> None:
+        if self._commands is None:
+            # A broker started for the codex ChatGPT login alone is replaced by
+            # the full set; it stays if the full set cannot be built.
+            login_only, self._credentials = self._credentials, None
+            try:
+                await self._start()
+            except Exception:
+                self._credentials = login_only
+                raise
+            if login_only is not None:
+                await login_only.stop()
+        if sandbox.mode() == "jail" and not self._jail_verified:
+            await sandbox.verify_boundary()
+            self._jail_verified = True
+
+    @property
+    def command_broker(self) -> commands.CommandBroker | None:
+        """The command broker, once built."""
+        return self._commands
+
     def startup_status(self) -> dict:
         return sandbox_ops.started("jobs", self._commands, self._credentials)
 
@@ -139,9 +198,13 @@ class JobBrokers:
         so the relay bridges it along with the brokers.
         """
         command_broker = self._commands
-        if command_broker is None or sandbox_routes.current() == "off":
+        if not sandbox.enabled():
             yield {}
             return
+        if command_broker is None:
+            # `ensure` runs before this for every job; reaching here means a
+            # caller skipped it. Refuse rather than spawn a sandboxed job bare.
+            raise sandbox.SandboxUnavailable("job brokers were not built")
         overrides: dict[str, str] = {}
         proxy: egress.EgressProxy | None = None
         token: str | None = None
