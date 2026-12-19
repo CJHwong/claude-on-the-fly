@@ -3876,6 +3876,7 @@ class TestStartGatesOnToken:
         frontend._on_suggestion_action = AsyncMock()
         frontend._on_continue_action = AsyncMock()
         frontend._on_replay_action = AsyncMock()
+        frontend._on_approval_action = AsyncMock()
         with patch("claude_on_the_fly.slack.AsyncSocketModeHandler") as handler_cls:
             handler_cls.return_value.start_async = AsyncMock()
             await frontend.start(AsyncMock())
@@ -3885,12 +3886,14 @@ class TestStartGatesOnToken:
         assert r"^cotf-sugg:" in patterns
         assert r"^cotf-continue$" in patterns
         assert r"^cotf-replay$" in patterns
+        # The approval card rides the same rule.
+        assert r"^cotf-(grant|deny)$" in patterns
         action_cbs = [
             call.args[0]
             for call in frontend._app.action.return_value.call_args_list
             if not isinstance(call.args[0], MagicMock)
         ]
-        assert len(action_cbs) == 3
+        assert len(action_cbs) == 4
         ack = AsyncMock()
         await action_cbs[0](ack, {"user": {"id": "U_ALLOWED"}})
         assert ack.await_count == 1
@@ -3901,6 +3904,9 @@ class TestStartGatesOnToken:
         await action_cbs[2](ack, {"user": {"id": "U_ALLOWED"}})
         assert ack.await_count == 3
         frontend._on_replay_action.assert_awaited_once()
+        await action_cbs[3](ack, {"user": {"id": "U_ALLOWED"}})
+        assert ack.await_count == 4
+        frontend._on_approval_action.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -5034,14 +5040,6 @@ class TestAskApprovalRefusals:
         frontend._is_bot_token = True
         assert await frontend.ask_approval(_request(), chat_id=999) is False
 
-    async def test_a_user_token_install_cannot_receive_the_click(self, frontend):
-        """Interaction payloads only reach a bot-token install, so asking would hang
-        until the caller's timeout and then deny anyway."""
-        frontend._is_bot_token = False
-        frontend._sessions[1] = ("C1", "1785382860.1")
-        assert await frontend.ask_approval(_request(), chat_id=1) is False
-        frontend._app.client.chat_postMessage.assert_not_awaited()
-
     async def test_the_refusal_names_the_install_kind_after_log_masking(
         self, frontend, caplog
     ):
@@ -5051,9 +5049,8 @@ class TestAskApprovalRefusals:
         from claude_on_the_fly.output_sanitize import SanitizingLogFilter
 
         frontend._is_bot_token = False
-        frontend._sessions[1] = ("C1", "1785382860.1")
         with caplog.at_level("WARNING", logger="claude_on_the_fly.slack"):
-            await frontend.ask_approval(_request(), chat_id=1)
+            await frontend.ask_approval(_request(), chat_id=None)
         record = next(r for r in caplog.records if "approval denied" in r.msg)
         SanitizingLogFilter().filter(record)
         assert "install=user-token" in record.getMessage()
@@ -5093,6 +5090,18 @@ class TestAskApprovalHappyPath:
         await self._answer(frontend, True)
         assert await asyncio.wait_for(task, timeout=2) is True
         assert frontend._pending_approvals == {}
+
+    async def test_a_user_token_install_asks_and_a_click_resolves_it(self, frontend):
+        """A click on a user-token message reaches the app over Socket Mode: a
+        live probe on 2026-12-19 received `block_actions` for a button posted
+        with an `xoxp` token. Denying unasked left user-token installs with no
+        way to grant anything."""
+        self._wire(frontend)
+        frontend._is_bot_token = False
+        task = asyncio.create_task(frontend.ask_approval(_request(), chat_id=1))
+        await self._answer(frontend, True)
+        assert await asyncio.wait_for(task, timeout=2) is True
+        frontend._app.client.chat_postMessage.assert_awaited_once()
 
     async def test_a_deny_click_resolves_the_wait(self, frontend):
         self._wire(frontend)
@@ -6962,10 +6971,10 @@ class TestRegisteredHandlers:
         )
 
     async def test_the_bot_token_surface_is_registered_and_wired(self, frontend):
-        """Slash commands, the picker, the shortcut, and the approval buttons only
-        reach a bot-token install, so a user token must not register them. The
-        suggestion buttons are the exception: they render on every reply, so their
-        handler lives in start() and is not token-gated."""
+        """Slash commands, the picker and the shortcut only reach a bot-token
+        install, so a user token must not register them. Every button handler
+        (suggestions, continue, replay, approvals) lives in start() instead,
+        because block_actions reach a user-token install too."""
         frontend._is_bot_token = True
         frontend._handle_slash_command = AsyncMock()
         frontend._handle_picker_submit = AsyncMock()
@@ -6987,23 +6996,8 @@ class TestRegisteredHandlers:
         await shortcut_cb("ack", "shortcut")
         frontend._handle_run_skill_shortcut.assert_awaited_once()
 
-        # Only the approval action registers here; the suggestion handler
-        # moved to start() so user-token installs get it too.
-        action_cbs = [
-            call.args[0]
-            for call in frontend._app.action.return_value.call_args_list
-            if not isinstance(call.args[0], MagicMock)
-        ]
-        assert len(action_cbs) == 1  # approval only
-        patterns = [
-            call.args[0].pattern for call in frontend._app.action.call_args_list
-        ]
-        assert r"^cotf-sugg:" not in patterns
-        assert r"^cotf-continue$" not in patterns
-        ack = AsyncMock()
-        await action_cbs[0](ack, {"user": {"id": "U_ALLOWED"}})
-        assert ack.await_count == 1
-        frontend._on_approval_action.assert_awaited_once()
+        # No button handler registers here: they all live in start().
+        frontend._app.action.assert_not_called()
 
     def test_the_slash_command_is_opt_in(self, frontend):
         """It is workspace-global, so registering it unasked would collide with

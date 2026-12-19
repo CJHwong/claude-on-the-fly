@@ -358,14 +358,28 @@ async def test_slack_routes_to_the_session_thread():
     assert frontend._approval_target(7) == ("C0FEED", "1700000000.123")
 
 
-async def test_slack_denies_on_a_user_token():
-    """Interaction payloads only reach a bot-token install, so a user-token
-    deployment would post a prompt nobody can answer."""
+async def test_slack_asks_on_a_user_token_too():
+    """A click on a user-token message reaches the app over Socket Mode
+    (measured on a live install on 2026-12-19), so a user-token deployment
+    asks like a bot-token one instead of denying unasked."""
+    from unittest.mock import AsyncMock
+
     from claude_on_the_fly.slack import SlackFrontend
 
     frontend = SlackFrontend(app_token="xapp-x", token="xoxp-user", user_id="U1")
     frontend._sessions[7] = ("C0FEED", None)
-    assert await frontend.ask_approval(make_request(), 7) is False
+    frontend._approver_ids = lambda: {"U1"}
+    frontend._app.client.chat_postMessage = AsyncMock(return_value={"ts": "1.1"})
+    frontend._app.client.chat_update = AsyncMock()
+    task = asyncio.create_task(frontend.ask_approval(make_request(), 7))
+    for _ in range(200):
+        await asyncio.sleep(0.005)
+        if frontend._pending_approvals:
+            break
+    frontend._app.client.chat_postMessage.assert_awaited_once()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 # --- diagnostic logging ---

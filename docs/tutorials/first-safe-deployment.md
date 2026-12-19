@@ -6,7 +6,9 @@ and makes selected tool calls wait for your approval.
 ## 1. Create the Slack app
 
 Follow [Slack setup](../how-to/slack.md) through token creation. Use a bot token
-(`xoxb-`): approval buttons do not work with a user-token installation.
+(`xoxb-`): the skill picker and the slash command need one. Approval buttons work
+with either token kind. Under a user token (`xoxp-`) the approval card is posted as
+that user, and `slack.approvers` still decides who may answer it.
 
 Put the two Slack tokens in `~/.claude-on-the-fly/.env`:
 
