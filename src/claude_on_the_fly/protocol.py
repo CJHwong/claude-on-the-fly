@@ -14,7 +14,12 @@ from claude_on_the_fly.source_event import SourceEvent
 
 class IncomingMessageHandler(Protocol):
     def __call__(
-        self, chat_id: int, text: str, *, source_event: SourceEvent | None = None
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        source_event: SourceEvent | None = None,
+        unmarked: bool = False,
     ) -> Awaitable[None]: ...
 
 
@@ -136,6 +141,10 @@ class Frontend(ABC):
 
     async def retire_failed_turn(self, chat_id: int, route: dict) -> None:
         """Remove only this failed source from frontend queue bookkeeping."""
+
+    async def notify_unmarked_start(self, chat_id: int) -> None:
+        """Start work without consuming a pending user message."""
+        await self.notify_start(chat_id)
 
     async def notify_start(self, chat_id: int) -> None:
         """Signal that processing has started for the next pending message.
