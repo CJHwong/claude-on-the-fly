@@ -489,3 +489,15 @@ class TestBothPhasesResume:
         assert [(entry.turn_id, entry.route) for entry in nudge] == [
             ("held", {"channel": "C1"})
         ]
+
+
+class TestTakeExclude:
+    def test_an_excluded_entry_stays_without_a_replay_charge(self, journal):
+        now = time.time()
+        journal.record(PendingTurn(chat_id=1, text="a", turn_id="t-a", recorded_at=now))
+        journal.record(PendingTurn(chat_id=1, text="b", turn_id="t-b", recorded_at=now))
+        replay, nudge = journal.take(exclude={"t-a"})
+        assert [t.turn_id for t in replay] == ["t-b"]
+        assert nudge == []
+        kept = {t.turn_id: t.replays for t in journal.pending()}
+        assert kept == {"t-a": 0, "t-b": 1}

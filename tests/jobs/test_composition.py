@@ -235,3 +235,26 @@ def test_cmd_run_calls_setup_logging_and_wires_token(monkeypatch, tmp_path) -> N
 
     assert rc == 0
     assert seen["token"] == "xoxb-wired"
+
+
+def test_a_jobs_hook_wraps_the_runner_and_notifier(monkeypatch, tmp_path: Path) -> None:
+    from claude_on_the_fly import extensions
+
+    monkeypatch.setattr(agent, "DATA_DIR", tmp_path)
+    monkeypatch.delenv("JOBS_QUEUE_KIND", raising=False)
+    monkeypatch.setattr(
+        "slack_sdk.web.async_client.AsyncWebClient", lambda **kwargs: object()
+    )
+    seen = []
+
+    class Wrap:
+        def wrap(self, runner, notifier):
+            seen.append((type(runner).__name__, type(notifier).__name__))
+            return ("wrapped", runner), ("wrapped", notifier)
+
+    monkeypatch.setattr(
+        extensions, "load", lambda kind, context: extensions.Hooks((Wrap(),))
+    )
+    _, runner, notifier, _, _ = cli.build_components(token="xoxb-test", env={})
+    assert seen == [("OrchestratorAgentRunner", "RoutingNotifier")]
+    assert runner[0] == "wrapped" and notifier[0] == "wrapped"

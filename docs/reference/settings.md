@@ -27,7 +27,8 @@ refuses to load instead of falling back: an unparseable file, an unknown
 top-level or nested security key, or a malformed security section/field stops
 startup with the problem named. Security sections are `accounts`, `routing`,
 `egress`, `commands`, `permissions`, `sandbox`, `slack`, `telegram`,
-`security`, `policy`, `jobs`, `broker`, `limits`, `agent`, `verified_reply`.
+`security`, `policy`, `jobs`, `broker`, `limits`, `agent`, `verified_reply`,
+`extensions`.
 Non-security sections still degrade independently, and
 `security.strict_config: warn` restores degrade-and-log everywhere for a
 migration window. See the [`security` reference](config-yaml.md#security).
@@ -53,6 +54,7 @@ migration window. See the [`security` reference](config-yaml.md#security).
 | `sandbox.scheduler` | Cron and jobs | A single definition can run a shell and enqueue agent work |
 | `sandbox.egress` | Chat, jobs and sandboxed cron | Decides whether the per-session egress proxy is constructed, and whether it asks |
 | `accounts` | Chat and jobs daemons | Account profiles and credential broker routes are constructed at startup |
+| `extensions` | Chat and jobs daemons | Hooks are imported and bound once, at startup |
 | `commands` | Chat, jobs and sandboxed cron | PATH shims and command broker are constructed once |
 | `slack.slash_command` | Slack daemon | Registered with Slack at startup |
 | `slack.job_command` | Slack daemon | Trigger and producer queue are constructed together |

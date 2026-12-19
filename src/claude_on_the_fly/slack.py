@@ -34,6 +34,7 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from claude_on_the_fly import (
     button_presses,
     checks,
+    extensions,
     logs,
     sandbox,
     settings,
@@ -1841,6 +1842,8 @@ class SlackFrontend(Frontend):
         # synchronous guard that stops a re-tap from sending twice, and the press
         # ledger is its durable half across a restart or a cap eviction.
         self._spent_menus: dict[tuple[str, str, str], None] = {}
+        # `extensions.slack_suggestion`, loaded by `start`. Empty: presses run as before.
+        self.suggestion_hooks = extensions.Hooks()
         self._in_flight: dict[int, tuple[str, str]] = {}
         self._in_flight_reply_suppressed: dict[int, bool] = {}
         # session -> (channel, ts, body) of the running turn's progress messages,
@@ -2629,6 +2632,9 @@ class SlackFrontend(Frontend):
     # --- Lifecycle ---
 
     async def start(self, on_message: IncomingMessageHandler) -> None:
+        # First, so a configured hook that does not load stops the daemon before
+        # it listens for a single press.
+        self.suggestion_hooks = _load_suggestion_hooks(self)
         self._on_message = on_message
         self._open_press_ledger()
 
@@ -3144,6 +3150,23 @@ class SlackFrontend(Frontend):
             self._remember_session(chat_id, channel, thread_ts)
         else:
             await self._enter_command_session(channel, sender_id, thread_ts)
+        # Deployment hooks see the press with its thread registered and before
+        # the ledger records it. Closed: a refusal, or a hook that raises, sends
+        # nothing; the menu stays spent, as for any press past the gate above.
+        if not self.suggestion_hooks.empty and not (
+            await self.suggestion_hooks.before_record(
+                extensions.SuggestionPress(
+                    chat_id=chat_id,
+                    channel=channel,
+                    message_ts=ts,
+                    block_id=block_id,
+                    sender_id=sender_id,
+                    body=body,
+                )
+            )
+        ):
+            drop("refused-by-hook")
+            return
         # Mirror the typed-message bookkeeping: one (channel, ts) and one
         # suppressed flag per dispatched turn, so notify_start pairs this
         # turn's reactions with its own message instead of the next one's.
@@ -3395,9 +3418,17 @@ class SlackFrontend(Frontend):
 
         A copy, because `_ingest_event` is handed a dict the caller still holds
         and mutating the stored one would corrupt a later replay.
+
+        An event that names another channel is dropped: the press that
+        released this backlog authorized this channel only. An event with no
+        channel field is this channel's own backlog and replays.
         """
         for event in self._fresh_backlog(events):
             ts = str(event.get("ts") or "")
+            saved_channel = str(event.get("channel") or "")
+            if saved_channel and saved_channel != channel:
+                logger.warning("continue: saved event channel changed, dropping")
+                continue
             replay = dict(event)
             replay[_TYPED_TEXT_KEY] = event.get(
                 _TYPED_TEXT_KEY, event.get("text") or ""
@@ -6383,6 +6414,14 @@ def main() -> None:
         # traceback. The supervisor already treats exit 2 as a clean refusal.
         sys.stderr.write(f"claude-slack: {exc}\n")
         raise SystemExit(2) from None
+
+
+def _load_suggestion_hooks(frontend: object) -> extensions.Hooks:
+    """`extensions.slack_suggestion`, bound to this frontend."""
+    return extensions.load(
+        extensions.SLACK_SUGGESTION,
+        extensions.ExtensionContext(platform="slack", frontend=frontend),
+    )
 
 
 def migrate_workspaces(*, apply: bool) -> int:

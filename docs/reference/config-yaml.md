@@ -681,11 +681,34 @@ reads whatever the prepare step changes, so a fetch is fine and a checkout is no
 
 See [Upgrade safely](../how-to/upgrade-safely.md).
 
+## `extensions`
+
+Deployment code that runs at fixed points, instead of a patch to cotf's own files.
+Each key is a list of `module:attribute` import paths. The hooks run in list order.
+The section is absent by default, which means no hooks.
+
+| Key | Protocol (version) | Called | When a hook raises | Lifecycle |
+|---|---|---|---|---|
+| `intake` | `IntakeHook` (1) | `claim` on each chat message; `dispatch` before each agent turn; `cancel` on `$stop`; `on_failure` when a queued turn raises | The turn fails (closed) | Restart required |
+| `recovery` | `RecoveryHook` (1) | `owned` and `resume` at startup recovery; `tick` on the idle loop | Logged, that hook skipped (open) | Restart required |
+| `jobs` | `JobsHook` (1) | `wrap(runner, notifier)` once, when the jobs worker starts | Logged, that hook skipped (open) | Restart required |
+| `slack_suggestion` | `SuggestionHook` (1) | `before_record(press)` after the thread is registered, before the press ledger records it | The press is refused (closed) | Restart required |
+
+Intake and suggestion hooks fail closed because a skipped hook could let out a reply
+the hook exists to stop. Recovery and jobs hooks fail open so that one broken hook
+cannot stop the daemon.
+
+A callable attribute (usually a class) is called once with an `ExtensionContext`
+carrying the platform and the frontend; anything else is used as it is. Every method
+is optional. A hook that sets `api_version` must match its subsystem's version. A path
+that does not import, or a version mismatch, stops startup. The protocols are in
+`src/claude_on_the_fly/extensions.py`.
+
 ## `security`
 
 | Key | Type / default | Effect | Lifecycle |
 |---|---|---|---|
-| `strict_config` | string / `enforce` | `enforce` (default): broken security config **refuses to load** instead of degrading to weaker bundled defaults, at three places — (1) the whole file: unparseable YAML, duplicate keys, or `config.yaml` not a regular file; (2) unknown keys: an unrecognised top-level section, or an unrecognised nested key inside a security section; (3) a security section that is not a mapping, or a security field whose value cannot be read as its type. Security sections are `accounts`, `routing`, `egress`, `commands`, `permissions`, `sandbox`, `slack`, `telegram`, `security`, `policy`, `jobs`, `broker`, `limits`, `agent`, `verified_reply`. Individual readers add their own refusals on top (e.g. a malformed `egress.never_ask`, an unusable `permissions` block, a bad `commands` tool entry). `warn` restores the old degrade-and-log behaviour for a migration window: the broken piece falls back to bundled/code defaults and everything else still loads. An unrecognised `strict_config` value itself is an error in both modes | Immediate |
+| `strict_config` | string / `enforce` | `enforce` (default): broken security config **refuses to load** instead of degrading to weaker bundled defaults, at three places — (1) the whole file: unparseable YAML, duplicate keys, or `config.yaml` not a regular file; (2) unknown keys: an unrecognised top-level section, or an unrecognised nested key inside a security section; (3) a security section that is not a mapping, or a security field whose value cannot be read as its type. Security sections are `accounts`, `routing`, `egress`, `commands`, `permissions`, `sandbox`, `slack`, `telegram`, `security`, `policy`, `jobs`, `broker`, `limits`, `agent`, `verified_reply`, `extensions`. Individual readers add their own refusals on top (e.g. a malformed `egress.never_ask`, an unusable `permissions` block, a bad `commands` tool entry). `warn` restores the old degrade-and-log behaviour for a migration window: the broken piece falls back to bundled/code defaults and everything else still loads. An unrecognised `strict_config` value itself is an error in both modes | Immediate |
 | `taint` | string / `warn` (new installs seed `enforce`) | Execution-risk taint gate for cloned/downloaded content: `enforce` refuses to execute tainted paths until a path+digest-bound approval clears them; `warn` logs; `off` disables | Immediate |
 | `output_sanitize` | string / `on` | Sanitize untrusted output (ANSI/control stripping, secret-shape masking, length caps) before prompts/logs; `off` disables the command-broker pass | Next turn |
 
