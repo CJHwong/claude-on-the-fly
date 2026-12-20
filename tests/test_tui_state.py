@@ -160,7 +160,15 @@ def _write_schedule(path: Path, jobs: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Retention defaults on and would add its own job row; these tests
     # are about the written entries, so opt out explicitly.
-    path.write_text(yaml.safe_dump({"workspace_retention_days": 0, "entries": jobs}))
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "workspace_retention_days": 0,
+                "scratch_retention_days": 0,
+                "entries": jobs,
+            }
+        )
+    )
 
 
 class TestJobs:

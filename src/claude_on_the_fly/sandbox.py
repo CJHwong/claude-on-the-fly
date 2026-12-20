@@ -35,7 +35,13 @@ from contextvars import ContextVar, Token
 from pathlib import Path
 from typing import TypedDict
 
-from claude_on_the_fly import sandbox_linux, sandbox_macos, sandbox_routes, settings
+from claude_on_the_fly import (
+    sandbox_linux,
+    sandbox_macos,
+    sandbox_routes,
+    scratch,
+    settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -258,12 +264,14 @@ _MODES = ("off", "env", "jail")
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # codex exports this to every child; a daemon carrying it was started by one.
-_AGENT_CHILD_VARS = frozenset({"CODEX_THREAD_ID"})
+# Set by cotf on every turn it starts, so a daemon started from inside one
+# carries that chat's values: they name another chat's thread and scratch.
+_AGENT_CHILD_VARS = frozenset({"CODEX_THREAD_ID", scratch.ENV})
 
 
 def turn_scoped_keys() -> frozenset[str]:
     """Keys a turn sets for itself: a pane must set or unset each explicitly."""
-    return _PROXY_VARS | _PASSTHROUGH_ENDPOINTS
+    return _PROXY_VARS | _PASSTHROUGH_ENDPOINTS | {scratch.ENV}
 
 
 def _loopback(value: str) -> bool:
@@ -1105,7 +1113,28 @@ def _account_env(env: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def agent_env() -> dict[str, str] | None:
+def agent_env(*, workspace: Path | None = None) -> dict[str, str] | None:
+    """`_curated_env()`, plus the chat's scratch directory when given its workspace.
+
+    With a workspace the result is always a dict: an unsandboxed turn with no
+    overrides would otherwise inherit the daemon's environment, and the agent's
+    instructions name `$COTF_SCRATCH`. A workspace that is no chat's gets the
+    variable removed, so a value inherited from elsewhere cannot point it at
+    another chat's directory.
+    """
+    env = _curated_env()
+    if workspace is None:
+        return env
+    env = dict(os.environ) if env is None else env
+    directory = scratch.ensure(workspace)
+    if directory is None:
+        env.pop(scratch.ENV, None)
+    else:
+        env[scratch.ENV] = str(directory)
+    return env
+
+
+def _curated_env() -> dict[str, str] | None:
     """Environment for a spawned agent, or None to inherit the parent's unchanged.
 
     None only when there is nothing to add: sandboxing off *and* no per-session
@@ -3213,6 +3242,7 @@ def _linux_grants(
     granted_writes = _extra_write_paths(cap=None)
     protected = _write_grant_protected(granted_writes)
     nested_denied, nested_denied_dirs, nested_pins = _nested_project_denies(project)
+    own_scratch = scratch.directory_for(workspace, data_dir)
     scoped = scoped_sessions()
     selected = accounts.current()
     account_codex = selected is not None and selected.backend == "codex"
@@ -3277,6 +3307,9 @@ def _linux_grants(
         # at would not exist inside the namespace.
         codex_write_home,
         Path(os.path.realpath(codex_home / "sessions")),
+        # This chat's scratch directory and no other (see scratch.py). Under the
+        # opaque data dir, so without the bind it would not exist in here.
+        *([own_scratch] if own_scratch is not None else []),
         # Operator write grants. Last so a narrower entry cannot be shadowed by
         # one of the fixed grants above; bwrap applies these by depth, not by
         # argv order, so position here is for the reader rather than the kernel.
@@ -4078,6 +4111,9 @@ def wrap(argv: list[str], workspace: Path, *, sender: str | None = None) -> list
     # chain here means the CLI only ever writes files into a directory that is
     # already there.
     _ensure_session_mount_sources(workspace, sender)
+    # Same reason: the Linux bind needs a source, and on macOS an agent creating
+    # the chain itself would stat ancestors the profile does not grant.
+    scratch.ensure(workspace)
     # Fail-closed on a corrupt taint registry in enforce mode, on either
     # platform, before any spawn: see _jail_taint_paths.
     taint_paths = _jail_taint_paths()
@@ -4132,6 +4168,7 @@ def wrap(argv: list[str], workspace: Path, *, sender: str | None = None) -> list
         codex_home=codex_write,
         codex_operator_home=_codex_operator_home(),
         codex_auth_file=_codex_auth_denied(),
+        scratch=scratch.directory_for(workspace, DATA_DIR),
         pane_socket=_pane_socket(),
         base=base,
         profile=_JAIL_PROFILE,

@@ -182,6 +182,27 @@ and redirect the client through a base URL.
 Provider-side tools and browsing may execute outside the local process entirely. Local
 sandbox and egress logs cannot observe or confine provider infrastructure.
 
+## Scratch directories
+
+Each chat has a scratch directory beside its workspace:
+`DATA_DIR/workspaces/slack/dm/U1` gets `DATA_DIR/scratch/slack/dm/U1`. A turn
+receives its path as `COTF_SCRATCH`. Under `jail`, a turn may write its own scratch
+directory and no other chat's.
+
+It exists because of a limit on the workspace. Before each jailed turn, the jail
+scans the workspace for nested repositories and denies their `.git/hooks`. A
+workspace with more than 4,096 directories is refused. Agents filled workspaces with
+clones and test environments, so busy chats crossed the limit. The jail does not
+scan the scratch directory, so a clone there costs the workspace nothing.
+
+The scan protects an operator who later runs git in a workspace outside the jail.
+Nobody runs git in a scratch directory outside a turn. A hook planted there runs only
+in a later jailed turn of the same chat. If you run git there by hand, you take that
+risk back.
+
+The scratch sweep (`scratch_retention_days`, 14 days by default) removes whole
+entries. Keep nothing in scratch that must last.
+
 ## Known limits
 
 Recorded because they are deliberate or structural, not because they are

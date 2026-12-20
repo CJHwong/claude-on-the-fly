@@ -14,8 +14,9 @@ entries:
 
 | Key | Type / default | Constraints |
 |---|---|---|
-| `entries` | list / required | The entries below. The legacy root key `jobs` is accepted and migrated to `entries`. An empty list is allowed only when `workspace_retention_days` is present |
+| `entries` | list / required | The entries below. The legacy root key `jobs` is accepted and migrated to `entries`. An empty list is allowed only when `workspace_retention_days` or `scratch_retention_days` is present |
 | `workspace_retention_days` | integer / `30` | Age for the built-in daily workspace sweep (03:30 local), which runs **by default** whether or not this key is present. `N` changes the age (max 3650); `0` disables the sweep; removing the key restores 30. An entry named `workspace-retention` conflicts with the built-in job while the sweep is enabled |
+| `scratch_retention_days` | integer / `14` | Age for the built-in daily scratch sweep (03:45 local), which runs **by default**. It removes each top-level entry in a chat's scratch directory (`$COTF_SCRATCH`) when nothing inside it changed for `N` days, and a chat's scratch directory that is empty and unused for `N` days. `N` changes the age (max 3650); `0` disables the sweep; removing the key restores 14. An entry named `scratch-retention` conflicts with the built-in job while the sweep is enabled |
 
 ## Entry fields
 

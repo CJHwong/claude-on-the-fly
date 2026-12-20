@@ -184,6 +184,7 @@ These apply to existing installs on upgrade, because the key was never set:
 | `limits.max_concurrent_turns` | Bundled `4` merges in: excess turns queue instead of spawning unbounded agent CLIs; there is no "unlimited" spelling | Set your own higher value; `0`/negative are rejected |
 | `jobs.require_signed` | `true`: unsigned legacy queue payloads are quarantined like forgeries; invalid signatures never run | `jobs.require_signed: false` for a one-time legacy-queue migration, then back to `true` once drained |
 | Workspace retention | Daily sweep on by default, 30 days, even with no `workspace_retention_days` key | `workspace_retention_days: 0` in `cron.yaml` (removing the key restores 30) |
+| Scratch retention | Daily sweep on by default: a scratch entry unused for 14 days is removed, even with no `scratch_retention_days` key | `scratch_retention_days: 0` in `cron.yaml` (removing the key restores 14) |
 | Egress bounds | CONNECT only to port 443 unless `egress.allowed_ports` adds more; tunnel/session byte, lifetime, idle and concurrency caps apply | Add ports explicitly; `0`/`off`/`none` disables a named cap |
 | `security.output_sanitize` | `on`: untrusted output is sanitized before prompts/logs | `security.output_sanitize: "off"` (command-broker pass only) |
 

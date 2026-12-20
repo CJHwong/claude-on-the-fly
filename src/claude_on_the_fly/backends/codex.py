@@ -1200,7 +1200,7 @@ async def _run_codex_exec(
     # target with no link and refuses the first turn on such a host.
     codex_state.ensure_home(workspace)
     logger.debug("codex exec: cwd=%s cmd=%s", workspace, agent.argv_for_log(wrapped))
-    curated = sandbox.agent_env()
+    curated = sandbox.agent_env(workspace=workspace)
     # `TMUX` names a server, and a tmux client obeys it over every other hint. A
     # daemon started from inside the operator's tmux carries it into every child,
     # so forwarding it sends claude-pty -- which takes no `-S` and can only be

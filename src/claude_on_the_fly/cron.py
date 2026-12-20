@@ -56,6 +56,7 @@ from claude_on_the_fly import (
     sandbox,
     sandbox_ops,
     sandbox_routes,
+    scratch,
     settings,
     workspace_retention,
 )
@@ -145,6 +146,24 @@ MAX_LOG_BLOCK_BYTES = 256 * 1024
 # install that never opted in. `workspace_retention_days: 0` is the
 # explicit opt-out.
 DEFAULT_WORKSPACE_RETENTION_DAYS = 30
+# Scratch holds clones and snapshots, nothing meant to last (see scratch.py), so
+# its default is shorter. `scratch_retention_days: 0` turns it off.
+DEFAULT_SCRATCH_RETENTION_DAYS = 14
+# Root keys besides the entry list, each a built-in daily sweep.
+_RETENTION_KEYS = {
+    "workspace_retention_days": (
+        "workspace-retention",
+        "workspaces",
+        DEFAULT_WORKSPACE_RETENTION_DAYS,
+        "30 3 * * *",
+    ),
+    "scratch_retention_days": (
+        "scratch-retention",
+        "scratch",
+        DEFAULT_SCRATCH_RETENTION_DAYS,
+        "45 3 * * *",
+    ),
+}
 # Longest single producer-item string interpolated into a prompt. Item fields
 # come from an external system (a tracker summary, a PR title) and are
 # untrusted data: one field must not be able to flood the prompt or bury the
@@ -287,6 +306,10 @@ EXAMPLE_YAML = """\
 # 30 days (memory, inbox/outbox, personas and git trees are protected).
 # Set top-level `workspace_retention_days: N` to change the age, or 0
 # to disable the sweep.
+#
+# A second daily sweep removes entries in each chat's scratch directory
+# ($COTF_SCRATCH) unused for 14 days. Set top-level
+# `scratch_retention_days: N` to change the age, or 0 to disable it.
 #
 # Every entry needs:
 #   name     letters, digits, '-' and '_' only
@@ -589,6 +612,8 @@ class CronEntry:
     success_marker: str | None = None
     record_usage: bool = False
     retention_days: int | None = None
+    # Which tree a retention entry sweeps: "workspaces" or "scratch".
+    retention_target: str = "workspaces"
 
     @property
     def kind(self) -> Literal["prompt", "producer", "command", "retention"]:
@@ -1075,13 +1100,13 @@ def load_config(path: Path, text: str | None = None) -> list[CronEntry]:
     # under the correctly-spelled key ran -- or, for the retention typo,
     # while the default sweep the operator meant to disable kept running.
     unknown_root = sorted(
-        str(k) for k in data if k not in ("entries", "jobs", "workspace_retention_days")
+        str(k) for k in data if k not in ("entries", "jobs", *_RETENTION_KEYS)
     )
     if unknown_root:
         raise ValueError(
             f"cron config has unrecognised top-level key(s) {unknown_root}, "
-            "which do nothing. Root keys are 'entries' (legacy: 'jobs') "
-            "and 'workspace_retention_days'"
+            "which do nothing. Root keys are 'entries' (legacy: 'jobs'), "
+            "'workspace_retention_days' and 'scratch_retention_days'"
         )
     if "entries" in data and "jobs" in data:
         raise ValueError(
@@ -1089,17 +1114,11 @@ def load_config(path: Path, text: str | None = None) -> list[CronEntry]:
             "keep one -- the other would be silently ignored"
         )
     key = "entries" if "entries" in data else "jobs"
-    days = _positive_int(
-        data,
-        "workspace_retention_days",
-        DEFAULT_WORKSPACE_RETENTION_DAYS,
-        "cron config",
-        max_value=3650,
-    )
-    entries_raw = data.get(key, [] if "workspace_retention_days" in data else None)
+    retention_only = any(name in data for name in _RETENTION_KEYS)
+    entries_raw = data.get(key, [] if retention_only else None)
     if not isinstance(entries_raw, list):
         raise ValueError(f"{key!r} must be a list")
-    if not entries_raw and "workspace_retention_days" not in data:
+    if not entries_raw and not retention_only:
         raise ValueError(f"{key!r} must contain at least one entry")
     seen: set[str] = set()
     config_dir = path.parent
@@ -1107,15 +1126,24 @@ def load_config(path: Path, text: str | None = None) -> list[CronEntry]:
         _validate_entry(item, index, seen, config_dir)
         for index, item in enumerate(entries_raw)
     ]
-    if days:
-        name = "workspace-retention"
+    for setting, (name, target, default, schedule) in _RETENTION_KEYS.items():
+        days = _positive_int(data, setting, default, "cron config", max_value=3650)
+        if not days:
+            continue
         if name in seen:
             raise ValueError(
                 f"{name!r} conflicts with the built-in retention job "
-                f"({days} days by default); rename the entry or set "
-                "'workspace_retention_days: 0' to disable the sweep"
+                f"({default} days by default); rename the entry or set "
+                f"'{setting}: 0' to disable the sweep"
             )
-        entries.append(CronEntry(name=name, cron="30 3 * * *", retention_days=days))
+        entries.append(
+            CronEntry(
+                name=name,
+                cron=schedule,
+                retention_days=days,
+                retention_target=target,
+            )
+        )
     return entries
 
 
@@ -2213,6 +2241,16 @@ class CronDaemon:
 
     async def _run_retention(self, entry: CronEntry) -> None:
         assert entry.retention_days is not None
+        if entry.retention_target == "scratch":
+            count, size = await asyncio.to_thread(
+                scratch.sweep,
+                agent.DATA_DIR,
+                entry.retention_days,
+                apply=True,
+                stopping=self._stop.is_set,
+            )
+            append_log(entry.name, f"Removed {count} entries ({size} bytes)\n")
+            return
         count, size = await asyncio.to_thread(
             workspace_retention.sweep,
             agent.DATA_DIR,
