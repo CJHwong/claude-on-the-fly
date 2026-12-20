@@ -24,8 +24,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -287,6 +289,9 @@ def _turn_owned(key: str, value: str) -> bool:
     """Whether an inherited variable belongs to the turn that started us."""
     if key in _PASSTHROUGH_ENDPOINTS or key in _AGENT_CHILD_VARS:
         return True
+    if key == "TMPDIR":
+        # A jailed macOS turn's own temp directory. The operator's survives.
+        return _TURN_TMPDIR_RE.fullmatch(value) is not None
     if key in _PROXY_VARS and key.lower() != "no_proxy":
         # An egress proxy is always loopback; an operator's corporate proxy
         # is not, and must survive.
@@ -821,6 +826,51 @@ def validated_tmpdir() -> Path:
     return tmpdir
 
 
+# Each jailed macOS turn's temp directory lives here. Linux needs none: its jail
+# mounts a private tmpfs on /tmp for every turn.
+_TURN_TMP_ROOT = Path("/private/tmp")
+_TURN_TMPDIR_RE = re.compile(r"/private/tmp/cotf-[0-9a-f]{12}/?")
+
+
+def turn_tmpdir(workspace: Path) -> Path:
+    """The chat's temp directory: /private/tmp/cotf-<12 hex of its workspace>.
+
+    Short on purpose. macOS caps a Unix socket path at 104 bytes, and tmux, ssh
+    and others create sockets in TMPDIR; the per-user /var/folders path already
+    spends about half of that. Per chat rather than per turn, so a tool's temp
+    cache survives between one chat's turns the way it did before.
+    """
+    digest = hashlib.sha256(os.path.realpath(workspace).encode()).hexdigest()
+    return _TURN_TMP_ROOT / f"cotf-{digest[:12]}"
+
+
+def ensure_turn_tmpdir(workspace: Path) -> Path:
+    """Create the chat's temp directory 0700, or refuse one planted for it.
+
+    /private/tmp is writable by every local user, so the name may already be
+    taken. A link or a file there would redirect this chat's temp files, and a
+    directory another user owns is theirs to read. Our own directory with loose
+    permissions is tightened, like the tmux turn files.
+    """
+    path = turn_tmpdir(workspace)
+    with contextlib.suppress(FileExistsError):
+        path.mkdir(mode=0o700)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise SandboxBoundaryError(
+            f"sandbox: {path} exists and is not a directory; refusing to use it "
+            "as this chat's TMPDIR. Remove it and retry."
+        )
+    if info.st_uid != os.getuid():
+        raise SandboxBoundaryError(
+            f"sandbox: {path} is owned by uid {info.st_uid}, not this daemon; "
+            "refusing to use it as this chat's TMPDIR. Remove it and retry."
+        )
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        os.chmod(path, 0o700)
+    return path
+
+
 # The sandbox settings a chat turn or a job started with: (mode, egress). A turn
 # spawns more than once (a retry, a compaction), and each spawn decides its
 # boundary from these. Pinned, an edit mid-turn cannot give one spawn the jail
@@ -1131,6 +1181,9 @@ def agent_env(*, workspace: Path | None = None) -> dict[str, str] | None:
         env.pop(scratch.ENV, None)
     else:
         env[scratch.ENV] = str(directory)
+    if mode() == "jail" and _platform() == "darwin":
+        # The profile hides every other chat's temp directory and grants this one.
+        env["TMPDIR"] = str(ensure_turn_tmpdir(workspace))
     return env
 
 
@@ -4211,6 +4264,7 @@ def wrap(argv: list[str], workspace: Path, *, sender: str | None = None) -> list
         codex_operator_home=_codex_operator_home(),
         codex_auth_file=_codex_auth_denied(),
         scratch=scratch.directory_for(workspace, DATA_DIR),
+        turn_tmpdir=ensure_turn_tmpdir(workspace),
         pane_socket=_pane_socket(),
         base=base,
         profile=_JAIL_PROFILE,

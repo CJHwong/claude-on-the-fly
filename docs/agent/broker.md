@@ -426,6 +426,21 @@ It judges an entry by the newest `lstat` mtime anywhere inside, so one edited fi
 keeps a whole clone. It never follows a link and never crosses a device. It refuses
 to run where `shutil.rmtree.avoids_symlink_attacks` is false.
 
+## Per-chat TMPDIR on macOS
+
+`sandbox.turn_tmpdir` is `/private/tmp/cotf-<first 12 hex of sha256(realpath of the
+workspace)>`. It is 31 bytes, so sockets that tools create in `TMPDIR` stay under the
+104-byte macOS limit. `ensure_turn_tmpdir` creates it 0700 before the wrap and refuses a
+link, a file, or a directory another user owns, because `/private/tmp` is writable by
+every local user. `agent_env(workspace=...)` exports it as `TMPDIR` only when the turn
+is jailed on macOS; Linux keeps its private tmpfs `/tmp`.
+
+Both bases follow the shared `/private/tmp/` write allow with a deny of every
+`cotf-<12 hex>` directory, then allow `_TURN_TMPDIR`. The hex class is written out
+twelve times: SBPL regex accepts `{12}` and then matches nothing, which the first
+real-jail run of this change showed. `_turn_owned` treats a `cotf-*` `TMPDIR` as the
+turn's own, so a daemon restarted from inside a turn does not adopt one chat's folder.
+
 ## Linux jail
 
 `sandbox_linux.py` builds bubblewrap argv; `sandbox.py` owns which paths, beside the

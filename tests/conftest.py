@@ -118,6 +118,25 @@ def isolate_jobs_dir(tmp_path, monkeypatch):
     return root
 
 
+@pytest.fixture(scope="session")
+def _turn_tmp_root(tmp_path_factory):
+    return tmp_path_factory.mktemp("isolated-private-tmp")
+
+
+@pytest.fixture(autouse=True)
+def isolate_turn_tmp_root(_turn_tmp_root, monkeypatch):
+    """Keep jailed-macOS-turn temp directories out of the real /private/tmp.
+
+    `sandbox.ensure_turn_tmpdir` creates one per workspace before every macOS
+    wrap. Tests drive that branch on Linux too, where /private/tmp does not
+    exist, and on a Mac each run left empty `cotf-*` directories behind. The
+    real-jail parity test sets the real root back, because the profiles name it.
+    Outside each test's own tmp_path, because some tests list that directory.
+    """
+    monkeypatch.setattr("claude_on_the_fly.sandbox._TURN_TMP_ROOT", _turn_tmp_root)
+    return _turn_tmp_root
+
+
 @pytest.fixture(autouse=True)
 def isolate_env_file(tmp_path, monkeypatch):
     """Keep the whole suite off the developer's real `.env`.

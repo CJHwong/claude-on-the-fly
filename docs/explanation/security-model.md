@@ -204,6 +204,14 @@ risk back.
 The scratch sweep (`scratch_retention_days`, 14 days by default) removes whole
 entries. Keep nothing in scratch that must last.
 
+## Temporary files on macOS
+
+A jailed macOS turn gets its chat's own `TMPDIR` under `/private/tmp/cotf-...`. Other
+chats' jailed turns cannot read or write it. Anything that follows `TMPDIR` is covered:
+Python's `tempfile`, pytest, and most build tools. Files written to a `/tmp` path by
+name, and macOS `mktemp` with no template, still land in shared space. On Linux each
+jailed turn has a private `/tmp`, so this applies only to macOS.
+
 ## Known limits
 
 Recorded because they are deliberate or structural, not because they are

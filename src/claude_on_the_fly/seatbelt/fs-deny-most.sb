@@ -436,6 +436,12 @@
 (allow file-write* (subpath (param "_TMPDIR")))
 (allow file-write* (subpath "/private/var/folders/"))
 (allow file-write* (subpath "/private/tmp/"))
+;; Each jailed turn's TMPDIR is /private/tmp/cotf-<12 hex> (sandbox.turn_tmpdir).
+;; Hide every chat's, then grant this turn its own. Other /tmp paths stay shared,
+;; so a tool that writes /tmp/x by name keeps working. The hex class is spelled
+;; out twelve times: SBPL regex accepts `{12}` and then matches nothing.
+(deny file-read* file-write* (regex #"^/private/tmp/cotf-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f](/|$)"))
+(allow file-read* file-write* (subpath (param "_TURN_TMPDIR")))
 (allow file-write* (subpath "/dev/"))
 
 ;; -- Mandatory write denies within allowed areas (mirrors fs-allow-reads.sb) --
