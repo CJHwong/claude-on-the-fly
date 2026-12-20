@@ -204,31 +204,6 @@ def test_a_write_grant_protects_every_claude_settings_variant_but_not_links(
     assert claude / "settings-link.json" not in protected
 
 
-def test_a_write_grant_with_too_many_directories_refuses_instead_of_protecting_a_prefix(
-    tmp_path, data_dir, monkeypatch
-):
-    root = tmp_path / "grant"
-    for name in ("a", "b", "c"):
-        (root / name).mkdir(parents=True)
-    monkeypatch.setattr(sandbox, "_NESTED_SCAN_MAX_DIRS", 2)
-    with pytest.raises(sandbox.SandboxBoundaryError, match="more than 2 directories"):
-        sandbox._write_grant_protected([str(root)])
-
-
-# --- workspace: nested repositories ------------------------------------------
-
-
-def test_a_workspace_with_too_many_directories_refuses_to_be_jailed(
-    tmp_path, monkeypatch
-):
-    project = tmp_path / "ws"
-    for name in ("a", "b", "c"):
-        (project / name).mkdir(parents=True)
-    monkeypatch.setattr(sandbox, "_NESTED_SCAN_MAX_DIRS", 2)
-    with pytest.raises(sandbox.SandboxBoundaryError, match="more than 2 directories"):
-        sandbox._nested_project_denies(project)
-
-
 def test_a_workspace_with_too_many_nested_repositories_refuses_to_be_jailed(
     tmp_path, monkeypatch
 ):

@@ -189,11 +189,12 @@ Each chat has a scratch directory beside its workspace:
 receives its path as `COTF_SCRATCH`. Under `jail`, a turn may write its own scratch
 directory and no other chat's.
 
-It exists because of a limit on the workspace. Before each jailed turn, the jail
-scans the workspace for nested repositories and denies their `.git/hooks`. A
-workspace with more than 4,096 directories is refused. Agents filled workspaces with
-clones and test environments, so busy chats crossed the limit. The jail does not
-scan the scratch directory, so a clone there costs the workspace nothing.
+It keeps the workspace small. Before each jailed turn, the jail scans the whole
+workspace for nested repositories and denies their `.git/hooks`. The scan has no
+size limit, but its cost grows with the workspace: about 2 seconds for 98,056
+directories, and a warning in the log past 5 seconds. A workspace holding more than
+256 nested repositories is refused, because the jail would need a rule for each.
+The jail does not scan the scratch directory, so a clone there costs nothing.
 
 The scan protects an operator who later runs git in a workspace outside the jail.
 Nobody runs git in a scratch directory outside a turn. A hook planted there runs only
