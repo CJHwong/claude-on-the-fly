@@ -2,8 +2,9 @@
 
     python -m claude_on_the_fly.audit --data-dir DIR [TRANSCRIPT_OR_DIR ...]
 
-Reads claude transcripts (`*.jsonl`, default `~/.claude/projects`) and judges every
-recorded call against the `config.yaml` in DIR with `sandbox.mode: jail` forced:
+Reads claude transcripts (`*.jsonl`, default `~/.claude/projects`) and codex rollouts
+(`rollout-*.jsonl`, default `~/.codex/sessions`) and judges every recorded call
+against the `config.yaml` in DIR with `sandbox.mode: jail` forced:
 
 - each brokered tool call, by the broker's own checks, and whether it reached the
   shim at all (a bare name) or bypassed it (a path, or a variable holding one);
@@ -13,19 +14,24 @@ recorded call against the `config.yaml` in DIR with `sandbox.mode: jail` forced:
 Run it with the Python that has cotf installed, so the policy judged is the one
 that ships. The counts are what the history did, not what an agent will do next:
 a refusal the agent never hit before can still happen.
+
+A codex command is replayed only when its `cmd` is a plain string literal; one built
+at run time is counted under "Not replayed", so the report never looks cleaner than
+the history it read.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
 import shlex
+import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -62,8 +68,21 @@ class Command:
 class Tally:
     calls: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
     refused: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
-    blocked_writes: dict[str, int] = field(default_factory=Counter)
-    blocked_reads: dict[str, int] = field(default_factory=Counter)
+    blocked_writes: Counter[str] = field(default_factory=Counter)
+    blocked_reads: Counter[str] = field(default_factory=Counter)
+    not_replayed: Counter[str] = field(default_factory=Counter)
+
+    def merge(self, other: Tally) -> None:
+        for name, kinds in other.calls.items():
+            self.calls[name].update(kinds)
+        for name, reasons in other.refused.items():
+            self.refused[name].update(reasons)
+        for mine, theirs in (
+            (self.blocked_writes, other.blocked_writes),
+            (self.blocked_reads, other.blocked_reads),
+            (self.not_replayed, other.not_replayed),
+        ):
+            mine.update(theirs)
 
 
 # --- splitting a Bash call into commands ---
@@ -291,7 +310,9 @@ def writable(path: Path, grants: Grants) -> bool:
 
 
 def readable(path: Path, grants: Grants) -> bool:
-    if _under(path, grants.get("masked", [])):
+    # By name, as macOS hides them, so a tree too big for the Linux sweep still
+    # counts every `.env*` read inside it as blocked.
+    if path.name.startswith(".env") or _under(path, grants.get("masked", [])):
         return False
     if _under(path, [*grants.get("read_only", []), *grants.get("read_write", [])]):
         return True
@@ -316,7 +337,7 @@ def _resolve(target: str, cwd: Path, home: Path) -> Path:
 # --- one transcript ---
 
 
-def _tool_uses(transcript: Path) -> Iterator[tuple[str | None, str, dict]]:
+def _claude_tool_uses(transcript: Path) -> Iterator[tuple[str | None, str, dict]]:
     for line in transcript.read_text(errors="replace").splitlines():
         try:
             record = json.loads(line)
@@ -327,6 +348,195 @@ def _tool_uses(transcript: Path) -> Iterator[tuple[str | None, str, dict]]:
         for item in record.get("message", {}).get("content", []) or []:
             if isinstance(item, dict) and item.get("type") == "tool_use":
                 yield record.get("cwd"), item.get("name", ""), item.get("input") or {}
+
+
+# --- reading codex rollouts ---
+
+# The tool name a rollout's unreplayable call is reported under; `replay` counts
+# it instead of judging it.
+_NOT_REPLAYED = "<not replayed>"
+_NOT_LITERAL = "codex cmd is not a string literal"
+_UNREADABLE = "codex call arguments are not readable"
+_JAIL_REFUSES = "the jail refuses this directory"
+_EXEC_CALL = re.compile(r"tools\.exec_command\s*\(")
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+
+
+@dataclass
+class ExecCall:
+    """One `tools.exec_command` call; `command` is None when it is not a literal."""
+
+    command: str | None
+    workdir: str | None = None
+
+
+def _string_end(text: str, start: int) -> int:
+    """Index just past the JS string literal opening at `start`, or -1."""
+    quote = text[start]
+    index = start + 1
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+            continue
+        if text[index] == quote:
+            return index + 1
+        index += 1
+    return -1
+
+
+def _object_at(text: str, start: int) -> tuple[str, list[tuple[int, int]]] | None:
+    """The `{...}` source opening at `start`, and where its strings sit in it."""
+    depth = 0
+    strings: list[tuple[int, int]] = []
+    index = start
+    while index < len(text):
+        char = text[index]
+        if char in "'\"`":
+            end = _string_end(text, index)
+            if end < 0:
+                return None
+            strings.append((index - start, end - start))
+            index = end
+            continue
+        depth += {"{": 1, "}": -1}.get(char, 0)
+        if depth == 0:
+            return text[start : index + 1], strings
+        index += 1
+    return None
+
+
+def _unescape(body: str) -> str:
+    out: list[str] = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char != "\\" or index + 1 == len(body):
+            out.append(char)
+            index += 1
+            continue
+        code = body[index + 1]
+        if code == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", body[index + 2 : index + 6]):
+            out.append(chr(int(body[index + 2 : index + 6], 16)))
+            index += 6
+            continue
+        out.append(_ESCAPES.get(code, code))
+        index += 2
+    return "".join(out)
+
+
+def _literal_field(source: str, strings: list[tuple[int, int]], key: str) -> object:
+    """A key's value if it is a lone string literal, None if absent, else ...
+
+    `...` (Ellipsis) marks a value built at run time: a variable, a template with
+    `${}`, a concatenation or a method call.
+    """
+    pattern = re.compile(rf"(?<![\w$])[\"']?{key}[\"']?(?=\s*[:,}}])")
+    for match in pattern.finditer(source):
+        # A quoted key is a string of its own; any other match inside one is text.
+        key_string = (match.start(), match.end())
+        if any(
+            start <= match.start() < end and (start, end) != key_string
+            for start, end in strings
+        ):
+            continue
+        rest = source[match.end() :].lstrip()
+        if not rest.startswith(":"):
+            return ...  # shorthand `{cmd}`
+        value_at = len(source) - len(rest[1:].lstrip())
+        if source[value_at : value_at + 1] not in ("'", '"', "`"):
+            return ...
+        end = _string_end(source, value_at)
+        body = source[value_at + 1 : end - 1]
+        if source[value_at] == "`" and "${" in body:
+            return ...
+        if source[end:].lstrip()[:1] not in (",", "}"):
+            return ...
+        return _unescape(body)
+    return None
+
+
+def exec_commands(script: str) -> list[ExecCall]:
+    """Every `tools.exec_command` call in a codex code-mode cell."""
+    calls: list[ExecCall] = []
+    for match in _EXEC_CALL.finditer(script):
+        brace = (
+            match.end()
+            + len(script[match.end() :])
+            - len(script[match.end() :].lstrip())
+        )
+        found = _object_at(script, brace) if script[brace : brace + 1] == "{" else None
+        if found is None:
+            calls.append(ExecCall(None))
+            continue
+        command = _literal_field(*found, "cmd")
+        workdir = _literal_field(*found, "workdir")
+        calls.append(
+            ExecCall(
+                command if isinstance(command, str) else None,
+                workdir if isinstance(workdir, str) else None,
+            )
+        )
+    return calls
+
+
+def _older_call(payload: dict) -> tuple[str | None, str | None]:
+    """(command, workdir) from a pre-code-mode call; command None if unreadable."""
+    if payload.get("type") == "local_shell_call":
+        action = payload.get("action") or {}
+        arguments = {
+            "command": action.get("command"),
+            "workdir": action.get("working_directory"),
+        }
+    else:
+        try:
+            arguments = json.loads(payload.get("arguments") or "")
+        except json.JSONDecodeError:
+            return None, None
+    command = arguments.get("cmd") or arguments.get("command")
+    if isinstance(command, list):
+        command = shlex.join(str(word) for word in command)
+    return (command if isinstance(command, str) else None), arguments.get("workdir")
+
+
+def _codex_calls(payload: dict) -> Iterator[tuple[str | None, str | None, str]]:
+    """(command, workdir, reason) per shell call in one rollout item."""
+    kind = payload.get("type")
+    if kind == "custom_tool_call" and payload.get("name") == "exec":
+        for call in exec_commands(str(payload.get("input") or "")):
+            yield call.command, call.workdir, _NOT_LITERAL
+    elif kind == "local_shell_call" or (
+        kind == "function_call" and payload.get("name") in ("exec_command", "shell")
+    ):
+        command, workdir = _older_call(payload)
+        yield command, workdir, _UNREADABLE
+
+
+def _codex_tool_uses(rollout: Path) -> Iterator[tuple[str | None, str, dict]]:
+    cwd: str | None = None
+    for line in rollout.read_text(errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        payload = record.get("payload") or {}
+        if record.get("type") in ("session_meta", "turn_context") and payload.get(
+            "cwd"
+        ):
+            cwd = str(payload["cwd"])
+            continue
+        for command, workdir, reason in _codex_calls(payload):
+            if command is None:
+                yield cwd, _NOT_REPLAYED, {"reason": reason}
+                continue
+            # The jail is built once, for the session's workspace; `workdir`
+            # only moves where the command's relative paths land.
+            yield cwd, "Bash", {"command": command, "workdir": workdir}
+
+
+def _tool_uses(transcript: Path) -> Iterator[tuple[str | None, str, dict]]:
+    if transcript.name.startswith("rollout-"):
+        return _codex_tool_uses(transcript)
+    return _claude_tool_uses(transcript)
 
 
 def _replay_bash(
@@ -364,6 +574,31 @@ def _check_read(path: Path, grants: Grants, tally: Tally, home: Path) -> None:
         tally.blocked_reads[group(path, home)] += 1
 
 
+def memoized_grants(
+    build: Callable[[Path], Grants],
+) -> Callable[[Path], Grants]:
+    """`build` once per workspace, refusals included.
+
+    `functools.cache` keeps no record of a call that raised. A refused workspace
+    costs a walk of thousands of directories, and one session can make hundreds
+    of calls in it, so the refusal is kept and raised again.
+    """
+    built: dict[Path, Grants | RuntimeError] = {}
+
+    def grants_for(cwd: Path) -> Grants:
+        if cwd not in built:
+            try:
+                built[cwd] = build(cwd)
+            except RuntimeError as refusal:
+                built[cwd] = refusal
+        found = built[cwd]
+        if isinstance(found, RuntimeError):
+            raise found
+        return found
+
+    return grants_for
+
+
 def replay(
     transcript: Path,
     tools: dict[str, Any],
@@ -371,14 +606,26 @@ def replay(
     tally: Tally,
     *,
     home: Path,
-) -> None:
-    """Add one transcript's calls to `tally`."""
+) -> Path | None:
+    """Add one transcript's calls to `tally`; return the first call's directory."""
+    first: Path | None = None
     for raw_cwd, name, tool_input in _tool_uses(transcript):
         cwd = Path(raw_cwd) if raw_cwd else home
-        grants = grants_for(cwd)
+        first = first or cwd
+        if name == _NOT_REPLAYED:
+            tally.not_replayed[tool_input["reason"]] += 1
+            continue
+        try:
+            grants = grants_for(cwd)
+        except RuntimeError:
+            # SandboxBoundaryError and the dotenv sweep refusal: the jail would
+            # not start in this directory at all, so there is no call to judge.
+            tally.not_replayed[_JAIL_REFUSES] += 1
+            continue
         if name == "Bash":
+            runs_in = cwd / tool_input["workdir"] if tool_input.get("workdir") else cwd
             _replay_bash(
-                str(tool_input.get("command", "")), cwd, tools, grants, tally, home
+                str(tool_input.get("command", "")), runs_in, tools, grants, tally, home
             )
         elif name in _FILE_WRITERS and tool_input.get(_FILE_WRITERS[name]):
             _check_write(
@@ -391,6 +638,27 @@ def replay(
             _check_read(
                 _resolve(tool_input["file_path"], cwd, home), grants, tally, home
             )
+    return first
+
+
+def workspace_label(cwd: Path | None, data_dir: Path, home: Path) -> str:
+    """The chat or job a directory belongs to, for the per-workspace table.
+
+    `slack/channel/C1` for a channel (its threads folded in), `slack/dm/U1`, and
+    `cron/<entry>`; anything else by its first two levels under home or root.
+    """
+    if cwd is None:
+        return "unknown"
+    try:
+        parts = cwd.relative_to(data_dir / "workspaces").parts
+    except ValueError:
+        parts = ()
+    if parts:
+        return "/".join(parts[: 2 if parts[0] == "cron" else 3])
+    try:
+        return "~/" + "/".join(cwd.relative_to(home).parts[:1])
+    except ValueError:
+        return "/".join(cwd.parts[:3]).replace("//", "/")
 
 
 # --- the report ---
@@ -402,11 +670,39 @@ def _table(header: str, rows: list[str]) -> list[str]:
     return [header, "|" + "---|" * header.count("|", 1), *rows, ""]
 
 
-def render(tally: Tally, *, transcripts: int) -> str:
+def _risk(tally: Tally) -> tuple[int, int]:
+    blocked = (
+        sum(sum(reasons.values()) for reasons in tally.refused.values())
+        + sum(tally.blocked_writes.values())
+        + sum(tally.blocked_reads.values())
+    )
+    return blocked, sum(tally.not_replayed.values())
+
+
+def _workspace_rows(workspaces: Mapping[str, Tally]) -> list[str]:
+    ordered = sorted(workspaces.items(), key=lambda item: (*_risk(item[1]), item[0]))
+    rows = []
+    for label, tally in reversed(ordered):
+        calls = sum(sum(kinds.values()) for kinds in tally.calls.values())
+        refused = sum(sum(reasons.values()) for reasons in tally.refused.values())
+        rows.append(
+            f"| {label} | {calls} | {refused} | {sum(tally.blocked_writes.values())} "
+            f"| {sum(tally.blocked_reads.values())} | {sum(tally.not_replayed.values())} |"
+        )
+    return rows
+
+
+def render(
+    tally: Tally,
+    *,
+    transcripts: int,
+    workspaces: Mapping[str, Tally] | None = None,
+) -> str:
     lines = [
         "# Transcript audit",
         "",
         f"{transcripts} transcripts, judged as if `sandbox.mode: jail`.",
+        "`.env*` files are counted as hidden wherever they are, as macOS hides them.",
         "",
         "## Brokered tools",
         "",
@@ -430,9 +726,23 @@ def render(tally: Tally, *, transcripts: int) -> str:
             for reason, count in Counter(reasons).most_common()
         ],
     )
+    if workspaces:
+        lines += [
+            "## By workspace",
+            "",
+            "Most blocked first. A workspace with only zeros switches to the jail",
+            "without a refusal its history would have hit.",
+            "",
+        ]
+        lines += _table(
+            "| Workspace | Brokered calls | Refused | Blocked writes | Blocked reads "
+            "| Not replayed |",
+            _workspace_rows(workspaces),
+        )
     for title, blocked in (
         ("Blocked writes", tally.blocked_writes),
         ("Blocked reads", tally.blocked_reads),
+        ("Not replayed", tally.not_replayed),
     ):
         lines += [f"## {title}", ""]
         lines += _table(
@@ -445,11 +755,14 @@ def render(tally: Tally, *, transcripts: int) -> str:
     return "\n".join(lines)
 
 
-def _transcripts(paths: list[Path]) -> list[Path]:
+def _transcripts(paths: list[Path], since_days: float | None = None) -> list[Path]:
     found: list[Path] = []
     for path in paths:
         found += sorted(path.rglob("*.jsonl")) if path.is_dir() else [path]
-    return found
+    if since_days is None:
+        return found
+    cutoff = time.time() - since_days * 86400
+    return [path for path in found if path.stat().st_mtime >= cutoff]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -458,21 +771,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--home", type=Path, default=Path.home())
+    parser.add_argument(
+        "--since", type=float, metavar="DAYS", help="Only files changed in this window"
+    )
     parser.add_argument("paths", nargs="*", type=Path)
     args = parser.parse_args(argv)
     # Before any cotf module reads them: DATA_DIR is fixed at import, and the
     # grants below are the jail's whatever the file says.
     os.environ["COTF_DATA_DIR"] = str(args.data_dir)
     os.environ["COTF_SANDBOX"] = "jail"
-    from claude_on_the_fly import commands, sandbox
+    from claude_on_the_fly import commands, sandbox, settings
+
+    # The audit sets this itself to judge as if jailed, so the settings layer's
+    # "move it to config.yaml" warning would send the operator after a variable
+    # they never set.
+    settings._LEGACY_WARNED.add("COTF_SANDBOX")
 
     tools = {tool.name: tool for tool in commands.load_tools()}
-    grants_for = cache(sandbox._linux_grants)
-    transcripts = _transcripts(args.paths or [args.home / ".claude" / "projects"])
-    tally = Tally()
+    grants_for = memoized_grants(
+        functools.partial(sandbox._linux_grants, sweep_dotenvs=False)
+    )
+    defaults = [
+        path
+        for path in (
+            args.home / ".claude" / "projects",
+            args.home / ".codex" / "sessions",
+        )
+        if path.exists()
+    ]
+    transcripts = _transcripts(args.paths or defaults, args.since)
+    total = Tally()
+    workspaces: dict[str, Tally] = defaultdict(Tally)
     for transcript in transcripts:
-        replay(transcript, tools, grants_for, tally, home=args.home)
-    print(render(tally, transcripts=len(transcripts)))
+        one = Tally()
+        first = replay(transcript, tools, grants_for, one, home=args.home)
+        workspaces[workspace_label(first, args.data_dir, args.home)].merge(one)
+        total.merge(one)
+    print(render(total, transcripts=len(transcripts), workspaces=workspaces))
     return 0
 
 

@@ -363,7 +363,7 @@ def test_main_judges_a_config_as_if_jailed(audit, tmp_path, monkeypatch, capsys)
     )
     seen: dict = {}
 
-    def grants(workspace):
+    def grants(workspace, **_kw):
         seen["mode"] = __import__("os").environ["COTF_SANDBOX"]
         return {"read_write": [workspace]}
 
@@ -396,7 +396,7 @@ def test_main_reads_every_transcript_under_home_by_default(
     (data / "config.yaml").write_text("")
     from claude_on_the_fly import sandbox
 
-    monkeypatch.setattr(sandbox, "_linux_grants", lambda _ws: {})
+    monkeypatch.setattr(sandbox, "_linux_grants", lambda _ws, **_kw: {})
     audit.main(["--data-dir", str(data), "--home", str(home)])
     assert "2 transcripts" in capsys.readouterr().out
 

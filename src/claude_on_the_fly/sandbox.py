@@ -3176,8 +3176,13 @@ def _linux_grants(
     *,
     backend: str | object | None = _RESOLVE_BACKEND,
     sender: str | None = None,
+    sweep_dotenvs: bool = True,
 ) -> LinuxGrants:
     """The deny-most contract as mount lists. Mirrors fs-deny-most.sb.
+
+    `sweep_dotenvs=False` leaves out the `.env*` files found by walking the
+    granted trees. Only `audit` passes it: it judges by file name instead, which is
+    the macOS rule, and must not stop on a tree the Linux sweep refuses.
 
     `backend` names the spawning backend for the cross-backend credential
     rules; the default resolves it from the account/config, and an
@@ -3382,7 +3387,7 @@ def _linux_grants(
         # are masked whenever the running turn's state lives in its
         # per-thread home instead.
         "masked": [
-            *_linux_masked(data_dir),
+            *_linux_masked(data_dir, sweep_dotenvs=sweep_dotenvs),
             *(
                 [codex / "auth.json"]
                 if (codex_auth is not None or backend != "codex")
@@ -3423,7 +3428,7 @@ def _linux_grants(
     return grants
 
 
-def _linux_masked(data_dir: Path) -> list[Path]:
+def _linux_masked(data_dir: Path, *, sweep_dotenvs: bool = True) -> list[Path]:
     """Paths a coarser grant would otherwise expose, named individually.
 
     None of them has a macOS counterpart, because seatbelt expresses each with a
@@ -3453,7 +3458,6 @@ def _linux_masked(data_dir: Path) -> list[Path]:
     that check mirrors the profile's own read denies, which had no rule for a
     dotenv outside the data dir.
     """
-    from claude_on_the_fly import codex_state, envfile
 
     masked: list[Path] = []
     auth_sock = os.environ.get("SSH_AUTH_SOCK")
@@ -3469,7 +3473,17 @@ def _linux_masked(data_dir: Path) -> list[Path]:
             masked += sorted(
                 Path(os.path.realpath(found)) for found in base.rglob(".env*")
             )
-    masked += _dotenvs_under(Path(p) for p in _extra_read_paths(cap=None))
+    if sweep_dotenvs:
+        masked += _swept_dotenvs()
+    return masked
+
+
+def _swept_dotenvs() -> list[Path]:
+    """`.env*` files under the trees an operator granted or cotf mounts wholesale."""
+    from claude_on_the_fly import codex_state, envfile
+
+    found: list[Path] = []
+    found += _dotenvs_under(Path(p) for p in _extra_read_paths(cap=None))
     # And the write grants, for the same reason and one sharper. A read grant
     # leaks a token; a write grant also lets a turn rewrite one, so a token
     # left unmasked here can be replaced rather than merely read. The two are
@@ -3478,7 +3492,7 @@ def _linux_masked(data_dir: Path) -> list[Path]:
     # the read list would cover that tree solely by luck -- measured on a real
     # host, where the granted tree happened to also be reachable through a
     # symlink inside the claude config directory.
-    masked += _dotenvs_under(
+    found += _dotenvs_under(
         (Path(p) for p in _extra_write_paths(cap=None)),
         source="sandbox.write_paths",
         cap=None,
@@ -3491,7 +3505,7 @@ def _linux_masked(data_dir: Path) -> list[Path]:
     # home, `~/.agents/skills/<skill>/.env`. macOS covers this with a regex per
     # `_CODEX_LINK_*` slot; a mount namespace has no patterns, so the files are
     # resolved now.
-    masked += _dotenvs_under(
+    found += _dotenvs_under(
         codex_state.shared_link_targets(),
         source="the codex home's links",
         cap=None,
@@ -3501,12 +3515,12 @@ def _linux_masked(data_dir: Path) -> list[Path]:
     # a mount namespace has no patterns, so each file is named. Measured on a
     # real home: a plugin marketplace keeps a service `.env` inside its cache,
     # under both `~/.claude/plugins` and `~/.codex/plugins`.
-    masked += _dotenvs_under(
+    found += _dotenvs_under(
         [envfile.claude_config_dir(), _codex_operator_home()],
         source="the claude and codex config trees",
         cap=None,
     )
-    return masked
+    return found
 
 
 # Directories worth never descending into during the operator sweep. A grant is an
