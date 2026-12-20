@@ -39,6 +39,15 @@ def _cell(script: str) -> str:
     )
 
 
+@pytest.fixture(autouse=True)
+def _restore_audit_environment(monkeypatch):
+    """`audit.main` writes COTF_DATA_DIR and COTF_SANDBOX into `os.environ`.
+    Recording both here lets monkeypatch remove them after each test; a leaked
+    COTF_DATA_DIR changes which branch every later test takes."""
+    monkeypatch.setenv("COTF_DATA_DIR", "unset")
+    monkeypatch.setenv("COTF_SANDBOX", "unset")
+
+
 def _rollout(directory: Path, *lines: str, name: str = "rollout-a.jsonl") -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / name
