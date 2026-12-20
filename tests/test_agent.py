@@ -4007,20 +4007,21 @@ class TestOutboxSurvivesAFilesystemThatSaysNo:
         outbox.mkdir()
         vanishing = outbox / "report.txt"
         vanishing.write_text("body")
-        real_stat = Path.stat
+        real_lstat = Path.lstat
         seen = 0
 
-        def stat_then_vanish(self, *args, **kwargs):
-            # The realistic version of this: the file passes the is_file() check
-            # and the agent deletes it before the size is read.
+        def lstat_then_vanish(self):
+            # The realistic version of this: the file passes the regular-file
+            # check and the agent deletes it before the size is read. Patch
+            # `lstat` itself: from Python 3.14 it no longer goes through `stat`.
             nonlocal seen
             if self.name == "report.txt":
                 seen += 1
                 if seen > 1:
                     vanishing.unlink(missing_ok=True)
-            return real_stat(self, *args, **kwargs)
+            return real_lstat(self)
 
-        monkeypatch.setattr(Path, "stat", stat_then_vanish)
+        monkeypatch.setattr(Path, "lstat", lstat_then_vanish)
         with caplog.at_level("WARNING", logger="claude_on_the_fly.agent"):
             assert collect_outbox(tmp_path / OUTBOX_DIRNAME) == []
         assert "cannot stat" in "\n".join(r.getMessage() for r in caplog.records)

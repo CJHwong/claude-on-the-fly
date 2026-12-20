@@ -16,7 +16,10 @@ import shutil
 import tempfile
 from pathlib import Path
 
-_ORIGINAL_HOME = Path.home()
+# An xdist worker imports this file with HOME already pointing at the
+# controller's fake home, so `Path.home()` there is a scratch directory under
+# TMPDIR that the jail grants. The controller passes the real home down.
+_ORIGINAL_HOME = Path(os.environ.setdefault("COTF_TEST_REAL_HOME", str(Path.home())))
 _TEST_HOME = tempfile.mkdtemp(prefix="cotf-test-home-")
 # A dedicated scratch dir beside the fake home, not the real TMPDIR. The jail
 # grants write access to TMPDIR, and `validated_tmpdir` refuses a TMPDIR that

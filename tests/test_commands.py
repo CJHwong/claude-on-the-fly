@@ -1305,6 +1305,36 @@ async def test_stdin_for_a_command_that_never_reads_it_does_not_fail_the_run(
         await broker.stop()
 
 
+@pytest.mark.parametrize("error", [BrokenPipeError, ConnectionResetError])
+async def test_collect_treats_a_closed_stdin_as_the_command_finishing(error):
+    """The live test above only hits the broken pipe when the child wins the race.
+    This one makes the pipe closed every time, so the branch is always covered."""
+
+    class ClosedStdin:
+        closed = False
+
+        def write(self, _payload):
+            pass
+
+        async def drain(self):
+            raise error
+
+        def close(self):
+            self.closed = True
+
+    class FinishedProcess:
+        stdin = ClosedStdin()
+        stdout = None
+        stderr = None
+
+        async def wait(self):
+            return 0
+
+    proc = FinishedProcess()
+    assert await commands.CommandBroker._collect(proc, b"x") == (b"", b"", False)
+    assert proc.stdin.closed
+
+
 async def test_read_capped_handles_an_absent_stream():
     """A process spawned without a pipe has None for that stream."""
     assert await commands._read_capped(None) == (b"", False)
