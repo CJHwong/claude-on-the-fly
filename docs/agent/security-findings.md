@@ -335,6 +335,20 @@ exist yet.
 
 ## Accepted, not fixing
 
+**A turn can slow its own chat's later turns by planting folders.** The nested-repository
+scan walks the whole workspace before each jailed turn. It refused a workspace over
+4,096 directories, which also refused every busy chat. The cap is gone: the walk now
+lists each folder once (98,056 directories in about 2 s on Avery, against 9.4 s
+before), and a scan over 5 s is logged with its size. A planted tree slows only the
+chat that planted it, and the 256-repository cap still refuses rather than protect a
+prefix.
+
+**A folder the daemon cannot list is skipped by that scan**, as `os.walk` always did. A
+turn can `chmod 000` a folder holding a repository, and the scan then protects nothing
+inside it. Git run there by the operator fails on the same permissions, so a hook
+cannot run until someone restores them. Kept as before; noted because a fail-closed
+scan would instead refuse the whole workspace.
+
 **One conversation can read another's transcripts** when `scope_sessions` is explicitly
 off, or the turn is unjailed (`off`/`env`). Scoped under `jail` is now the default, so
 this is an opt-out posture, not the design position. In the opt-out state protection is
