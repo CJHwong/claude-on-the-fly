@@ -1292,10 +1292,13 @@ def _loads_strict_json(text: str) -> object:
 # (the reserved `@schedule` key-state item -- an item keyed `@schedule`
 # would share the schedule bookkeeping file), backslashes, and `.`/`..`
 # segments are all refused at the producer boundary rather than sanitised
-# into a collision downstream.
+# into a collision downstream. `:` and `+` are allowed because producers
+# key items by ISO event time (`ACE-1-parked-2026-12-19T22:11:13+00:00`);
+# neither forges a log line or a path, and `jobs.keys.safe_segment`
+# maps both injectively when the key becomes a filename.
 _ITEM_KEY_RE = re.compile(
-    r"[A-Za-z0-9][A-Za-z0-9._#-]{0,127}"
-    r"(?:/[A-Za-z0-9][A-Za-z0-9._#-]{0,127})*"
+    r"[A-Za-z0-9][A-Za-z0-9._#:+-]{0,127}"
+    r"(?:/[A-Za-z0-9][A-Za-z0-9._#:+-]{0,127})*"
 )
 
 

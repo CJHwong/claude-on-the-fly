@@ -260,6 +260,27 @@ def test_g13_item_key_whitelist_rejects_reserved_and_forging():
     assert cron.valid_item_key("ACE-1234")
 
 
+def test_g13_item_key_whitelist_accepts_an_iso_timestamp():
+    """Producers put event times in keys. Avery's builder-workshop-tick has keyed
+    each Rhapsody park by its ISO time since 12-09; the first whitelist refused
+    `:` and `+`, and every park notice was dropped as an unusable key."""
+    first = "ACE-18462-parked-2026-12-19T22:11:13+00:00"
+    second = "ACE-18462-parked-2026-12-20T03:38:40+00:00"
+    out = "\n".join(
+        [
+            f'{{"key": "{first}"}}',
+            '{"key": "a: b"}',
+            '{"key": "x@2026-12-19T22:11:13+00:00"}',
+            '{"key": "a\\\\b:1"}',
+            '{"key": "a/../b+1"}',
+        ]
+    )
+    assert [i["key"] for i in cron.parse_items(out, "p")] == [first]
+    assert cron.valid_item_key(second)
+    assert safe_segment(first) != safe_segment(second)
+    assert ":" not in safe_segment(first) and "+" not in safe_segment(first)
+
+
 def test_g13_session_segment_digest_separates_collisions():
     assert safe_segment("ACE-1234") == "ACE-1234"
     assert session_segment("jira/ACE-1") != session_segment("jira.ACE-1")
