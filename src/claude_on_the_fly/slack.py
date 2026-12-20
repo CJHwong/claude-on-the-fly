@@ -1392,6 +1392,26 @@ def _is_public_https_url(url: object) -> bool:
     return address.is_global
 
 
+def _payload_origin(payload: Mapping[str, Any]) -> str:
+    """Where a payload came from, for a drop log: type, subtype, channel, user.
+
+    A dropped payload is otherwise invisible: the operator cannot tell a
+    shared channel from a stray event. Only routing fields are read, never
+    the text, so a foreign workspace's message content stays out of the log.
+    """
+
+    def field(key: str) -> str:
+        value = payload.get(key)
+        if isinstance(value, Mapping):
+            value = value.get("id")
+        return value if isinstance(value, str) and value else "-"
+
+    return (
+        f"type={field('type')} subtype={field('subtype')} "
+        f"channel={field('channel')} user={field('user')}"
+    )
+
+
 def _payload_team_ids(payload: Mapping[str, Any]) -> set[str]:
     """Every team id a Slack payload asserts, across its shapes.
 
@@ -1959,9 +1979,10 @@ class SlackFrontend(Frontend):
             return True
         if teams != {self._team_id}:
             logger.warning(
-                "slack: dropping payload for team(s) %s (bound team %s)",
+                "slack: dropping payload for team(s) %s (bound team %s): %s",
                 sorted(teams),
                 self._team_id,
+                _payload_origin(payload),
             )
             return False
         return True
