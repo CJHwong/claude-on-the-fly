@@ -21,11 +21,8 @@ from claude_on_the_fly import sandbox, sandbox_macos
 
 
 @pytest.fixture
-def tmp_root(tmp_path, monkeypatch):
-    root = tmp_path / "private-tmp"
-    root.mkdir()
-    monkeypatch.setattr(sandbox, "_TURN_TMP_ROOT", root)
-    return root
+def tmp_root(isolate_turn_tmp_root):
+    return isolate_turn_tmp_root
 
 
 def test_the_name_is_a_short_hash_of_the_resolved_workspace(tmp_path, tmp_root):
@@ -39,8 +36,9 @@ def test_the_name_is_a_short_hash_of_the_resolved_workspace(tmp_path, tmp_root):
     assert sandbox.turn_tmpdir(tmp_path) != sandbox.turn_tmpdir(workspace)
 
 
-def test_the_real_path_leaves_room_for_unix_sockets():
+def test_the_real_path_leaves_room_for_unix_sockets(monkeypatch):
     """macOS caps a socket path at 104 bytes; tmux and ssh put theirs in TMPDIR."""
+    monkeypatch.setattr(sandbox, "_TURN_TMP_ROOT", Path("/private/tmp"))
     path = str(sandbox.turn_tmpdir(Path("/x")))
     assert re.fullmatch(r"/private/tmp/cotf-[0-9a-f]{12}", path)
     assert len(path) <= 31

@@ -300,6 +300,8 @@ def test_a_macos_turn_keeps_its_temp_files_from_other_chats(world, monkeypatch, 
     import shutil as _shutil
 
     monkeypatch.setenv("COTF_SANDBOX_FS", mode)
+    # The profiles name the real root; the suite-wide fixture redirects it.
+    monkeypatch.setattr(sandbox, "_TURN_TMP_ROOT", Path("/private/tmp"))
     project = world["project"]
     other = sandbox.ensure_turn_tmpdir(world["data"] / "workspaces" / "other-chat")
     own = sandbox.turn_tmpdir(project)
