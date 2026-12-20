@@ -1,10 +1,11 @@
 """Per-chat scratch directories: where a turn puts large working trees.
 
-The jail scans a workspace for nested repositories before every jailed turn and
-refuses one over 4,096 directories. Agents filled workspaces with cloned source,
-review snapshots and test environments, because the workspace is the one place
-that is private to the chat and kept between turns. A scratch directory keeps
-both properties and sits outside the workspace, so the scan never walks it.
+The jail scans a workspace for nested repositories before every jailed turn, so
+its cost grows with the workspace: about 2 s for the largest one measured, 98,056
+directories. Agents filled workspaces with cloned source, review snapshots and
+test environments, because the workspace is the one place that is private to the
+chat and kept between turns. A scratch directory keeps both properties and sits
+outside the workspace, so the scan never walks it.
 
 `DATA_DIR/workspaces/slack/dm/U1` gets `DATA_DIR/scratch/slack/dm/U1`, exported
 to the turn as `COTF_SCRATCH`. A jailed turn is granted its own scratch

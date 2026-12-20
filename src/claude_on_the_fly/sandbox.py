@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar, Token
 from pathlib import Path
 from typing import TypedDict
@@ -2674,7 +2674,7 @@ def _data_dir_link_targets() -> list[Path]:
 def _write_grant_protected(granted: list[str]) -> list[Path]:
     """The existing protected paths inside `granted`, minus any the operator named.
 
-    The whole granted tree is walked (bounded like the workspace scan):
+    The whole granted tree is walked (`_scan_tree`, no size cap):
     a repository two levels down was writable, hooks and all, while the
     root one was protected. Only paths that exist are returned: the
     workspace gets placeholders for absent denies, and an operator's own
@@ -2687,29 +2687,18 @@ def _write_grant_protected(granted: list[str]) -> list[Path]:
         if not root.is_dir():
             candidates += [root / name for name in _GRANT_PROTECTED_NAMES]
             continue
-        for visited, (parent, dirnames, _filenames) in enumerate(
-            os.walk(root, followlinks=False), start=1
-        ):
-            if visited > _NESTED_SCAN_MAX_DIRS:
-                raise SandboxBoundaryError(
-                    f"sandbox: write grant {root} has more than "
-                    f"{_NESTED_SCAN_MAX_DIRS} directories; refusing to "
-                    "protect a prefix of it. Narrow sandbox.write_paths."
-                )
-            here = Path(parent)
-            dirnames[:] = [
-                name
-                for name in dirnames
-                if name not in _NESTED_SCAN_PRUNED
-                and name != ".git"
-                and not (here / name).is_symlink()
+        for here, entries in _scan_tree(root):
+            # Only names the listing holds can exist, so the per-name stat that
+            # follows is skipped for the rest. Order is unchanged.
+            candidates += [
+                here / name
+                for name in _GRANT_PROTECTED_NAMES
+                if name.split("/", 1)[0] in entries
             ]
-            candidates += [here / name for name in _GRANT_PROTECTED_NAMES]
-            claude_dir = here / ".claude"
-            if claude_dir.is_dir() and not claude_dir.is_symlink():
+            if _real_dir(entries.get(".claude")):
                 candidates += sorted(
                     path
-                    for path in claude_dir.glob("settings*.json")
+                    for path in (here / ".claude").glob("settings*.json")
                     if not path.is_symlink()
                 )
     protected: list[Path] = []
@@ -2743,15 +2732,75 @@ def _rename_pins(protected: list[Path], granted: list[str]) -> list[Path]:
     return pins
 
 
-# Bounds for the nested-repository scan. A workspace is agent-writable,
-# so the walk itself is an attack surface (a tree planted to make every
-# spawn crawl); past the bound the spawn refuses rather than protecting
-# a prefix and claiming the whole.
-_NESTED_SCAN_MAX_DIRS = 4096
+# The nested-repository scan has no folder cap. It had one (4,096), which
+# refused every busy workspace. One listing per folder makes the walk cheap:
+# 98,056 folders took about 2 s on a laptop before this change removed the
+# per-name stat calls. A workspace is agent-writable, so a planted tree can
+# still slow its own chat's turns; a slow scan is logged instead. The
+# repository cap stays: it bounds the rules and binds the jail is built from,
+# and past it the spawn refuses rather than protecting a prefix.
 _NESTED_SCAN_MAX_REPOS = 256
+_NESTED_SCAN_SLOW_S = 5.0
 _NESTED_SCAN_PRUNED = frozenset(
     {"node_modules", ".venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
 )
+
+
+def _real_dir(entry: os.DirEntry[str] | None) -> bool:
+    """A directory that is not a link. An entry that vanished counts as absent."""
+    if entry is None:
+        return False
+    try:
+        return entry.is_dir(follow_symlinks=False)
+    except OSError:
+        return False
+
+
+def _scan_tree(root: Path) -> Iterator[tuple[Path, dict[str, os.DirEntry[str]]]]:
+    """Each folder under `root`, top-down, with its entries by name.
+
+    The order is `os.walk`'s: a folder, then each child folder's subtree in
+    listing order. It never follows a link, never enters `.git` or a pruned
+    name, and skips a folder it cannot list, as `os.walk` did.
+    """
+    stack = [root]
+    while stack:
+        here = stack.pop()
+        try:
+            with os.scandir(here) as listing:
+                entries = {entry.name: entry for entry in listing}
+        except OSError:
+            continue
+        yield here, entries
+        children = [
+            here / name
+            for name, entry in entries.items()
+            if name not in _NESTED_SCAN_PRUNED and name != ".git" and _real_dir(entry)
+        ]
+        stack.extend(reversed(children))
+
+
+def _entry_exists(entry: os.DirEntry[str]) -> bool:
+    """`Path.exists()` for a listed entry: a link counts only if its target does."""
+    return not entry.is_symlink() or os.path.exists(entry.path)
+
+
+def _listed_and_real(
+    here: Path, entries: dict[str, os.DirEntry[str]], name: str
+) -> bool:
+    """Whether `here / name` exists and is not itself a link.
+
+    A one-part name is answered from the listing. A longer one (`.claude/
+    settings.json`) is checked on disk only when its first part is listed.
+    """
+    first, _, rest = name.partition("/")
+    entry = entries.get(first)
+    if entry is None:
+        return False
+    if not rest:
+        return not entry.is_symlink()
+    candidate = here / name
+    return candidate.exists() and not candidate.is_symlink()
 
 
 def _nested_project_denies(
@@ -2785,29 +2834,15 @@ def _nested_project_denies(
             if path.name not in ("settings.json", "settings.local.json")
             and not path.is_symlink()
         )
+    started = time.monotonic()
     visited = 0
     repos = 0
-    for parent, dirnames, _filenames in os.walk(project, followlinks=False):
+    for here, entries in _scan_tree(project):
         visited += 1
-        if visited > _NESTED_SCAN_MAX_DIRS:
-            raise SandboxBoundaryError(
-                f"sandbox: workspace {project} has more than "
-                f"{_NESTED_SCAN_MAX_DIRS} directories; refusing to jail a "
-                "tree too large to scan for nested repositories. Narrow "
-                "the workspace or remove generated trees."
-            )
-        here = Path(parent)
-        dirnames[:] = [
-            name
-            for name in dirnames
-            if name not in _NESTED_SCAN_PRUNED
-            and name != ".git"
-            and not (here / name).is_symlink()
-        ]
         if here == project:
             continue
-        dot_git = here / ".git"
-        if dot_git.is_dir() and not dot_git.is_symlink():
+        dot_git = entries.get(".git")
+        if _real_dir(dot_git):
             repos += 1
             if repos > _NESTED_SCAN_MAX_REPOS:
                 raise SandboxBoundaryError(
@@ -2815,26 +2850,33 @@ def _nested_project_denies(
                     f"{_NESTED_SCAN_MAX_REPOS} nested repositories; "
                     "refusing to protect a prefix of them."
                 )
-            denied += [dot_git / "hooks", dot_git / "config"]
-            denied_dirs.append(dot_git / "hooks")
-            pins.append(dot_git)
-        elif dot_git.exists():
-            denied.append(dot_git)
+            denied += [here / ".git/hooks", here / ".git/config"]
+            denied_dirs.append(here / ".git/hooks")
+            pins.append(here / ".git")
+        elif dot_git is not None and _entry_exists(dot_git):
+            denied.append(here / ".git")
         for name in _PROJECT_WRITE_DENIES:
             if name.startswith(".git/"):
                 continue
-            candidate = here / name
-            if candidate.exists() and not candidate.is_symlink():
-                denied.append(candidate)
+            if _listed_and_real(here, entries, name):
+                denied.append(here / name)
                 if name in _PROJECT_WRITE_DENY_DIRS:
-                    denied_dirs.append(candidate)
-        nested_claude = here / ".claude"
-        if nested_claude.is_dir() and not nested_claude.is_symlink():
+                    denied_dirs.append(here / name)
+        if _real_dir(entries.get(".claude")):
             denied += sorted(
                 path
-                for path in nested_claude.glob("settings*.json")
+                for path in (here / ".claude").glob("settings*.json")
                 if not path.is_symlink() and path not in denied
             )
+    elapsed = time.monotonic() - started
+    if elapsed > _NESTED_SCAN_SLOW_S:
+        logger.warning(
+            "sandbox: scanning workspace %s for nested repositories took %.1fs "
+            "over %d directories; large working trees belong in $COTF_SCRATCH",
+            project,
+            elapsed,
+            visited,
+        )
     return denied, denied_dirs, pins
 
 
