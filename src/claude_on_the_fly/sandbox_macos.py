@@ -229,6 +229,7 @@ def jail_argv(
     ancestor_paths: list[str] | None = None,
     codex_auth_file: Path | str | None = None,
     scratch: Path | str | None = None,
+    turn_tmpdir: Path | str | None = None,
     profile: Path | None = None,
     sandbox_exec: str = "sandbox-exec",
 ) -> list[str]:
@@ -264,6 +265,10 @@ def jail_argv(
         # deny that sits above it.
         "-D",
         f"_SCRATCH_DIR={scratch or Path(project) / '.cotf-unused-scratch'}",
+        # The chat's temp directory (sandbox.turn_tmpdir); the same inert filler
+        # when a caller has none.
+        "-D",
+        f"_TURN_TMPDIR={turn_tmpdir or Path(project) / '.cotf-unused-tmpdir'}",
         "-D",
         f"_TMPDIR={tmpdir}",
         # Both profiles reference these, unlike _EXTRA_* below, so they are always

@@ -237,12 +237,14 @@ system prompt has the agent read it every turn. Not fixed by `scope_sessions`.
 off, or the turn is unjailed — not only readable. Scoped (the default) under `jail`,
 the grant covers only the running conversation's store.
 
-**macOS jailed turns share `/tmp`.** Both seatbelt bases allow writes to all of
-`/private/tmp/` and `/private/var/folders/`, and cotf passes the operator's `TMPDIR`
-through. So one chat's jailed turn can read and replace another chat's temporary
-files. The Linux jail gives each turn a private `/tmp`. The per-chat scratch directory
-does not fix this. A fix needs a per-turn `TMPDIR` short enough for the 104-byte Unix
-socket path limit on macOS, and then a narrower write grant. Open.
+**macOS jailed turns share `/tmp`, except for their own `TMPDIR`.** Both seatbelt bases
+allow writes to all of `/private/tmp/` and `/private/var/folders/`. Partly fixed: a
+jailed macOS turn now gets `TMPDIR=/private/tmp/cotf-<12 hex>` for its chat, and both
+bases hide every other chat's `cotf-*` directory. Still shared: files a turn writes to a
+`/tmp` path by name, macOS `/usr/bin/mktemp` with no template (it ignores `TMPDIR` and
+uses `/var/folders`), and anything else under `/var/folders`. Narrowing those grants
+can break the agent binaries and tools that write there by name; not measured yet.
+The Linux jail gives each turn a private `/tmp`. Open for the residue.
 
 ### Frontends and journal
 

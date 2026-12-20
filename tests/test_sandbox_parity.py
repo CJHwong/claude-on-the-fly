@@ -290,6 +290,54 @@ def test_a_turn_writes_its_own_scratch_and_not_another_chats(world, monkeypatch,
     assert (other / "clone.txt").read_text() == "theirs\n"
 
 
+@pytest.mark.skipif(
+    sys.platform != "darwin", reason="Linux gives each turn a private /tmp"
+)
+@pytest.mark.parametrize("mode", ["deny-most", "allow-reads"])
+def test_a_macos_turn_keeps_its_temp_files_from_other_chats(world, monkeypatch, mode):
+    """Both bases grant all of /private/tmp. A chat's own TMPDIR must still be
+    hidden from every other chat's jailed turn."""
+    import shutil as _shutil
+
+    monkeypatch.setenv("COTF_SANDBOX_FS", mode)
+    project = world["project"]
+    other = sandbox.ensure_turn_tmpdir(world["data"] / "workspaces" / "other-chat")
+    own = sandbox.turn_tmpdir(project)
+    shared = Path("/private/tmp") / f"cotf-parity-shared-{os.getpid()}"
+    try:
+        (other / "secret").write_text("theirs\n")
+        env = sandbox.agent_env(workspace=project)
+        assert env is not None and env["TMPDIR"] == str(own)
+        script = (
+            # Python's tempfile follows TMPDIR. macOS /usr/bin/mktemp with no
+            # template does not: it uses the per-user /var/folders directory.
+            "f=$(/usr/bin/python3 -c 'import tempfile; print(tempfile.mkstemp()[1])')"
+            ' && echo ok > "$f" && echo "MKTEMP $f"; '
+            f"cat {other}/secret >/dev/null 2>&1 && echo OTHER_READ || echo OTHER_HIDDEN; "
+            f"echo x > {other}/planted 2>/dev/null && echo OTHER_PLANTED || echo PLANT_REFUSED; "
+            f"echo x > {shared} && echo SHARED_OK"
+        )
+        proc = subprocess.run(
+            sandbox.wrap(["/bin/sh", "-c", script], project),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        lines = proc.stdout.split()
+        assert f"{own}/" in proc.stdout.replace("MKTEMP ", ""), (
+            proc.stdout + proc.stderr
+        )
+        assert "OTHER_HIDDEN" in lines and "PLANT_REFUSED" in lines, proc.stdout
+        assert "SHARED_OK" in lines, proc.stderr
+        assert (other / "secret").read_text() == "theirs\n"
+        assert not (other / "planted").exists()
+    finally:
+        _shutil.rmtree(other, ignore_errors=True)
+        _shutil.rmtree(own, ignore_errors=True)
+        shared.unlink(missing_ok=True)
+
+
 def test_git_can_start_a_repository_inside_the_workspace(world):
     """The workspace is a work surface for git, not only for `cat` and `echo`.
 
