@@ -252,6 +252,10 @@
 (allow file-read-metadata (path-ancestors (param "_EXTRA_4")))
 (allow file-read-metadata (path-ancestors (param "_EXTRA_5")))
 (allow file-read-metadata (path-ancestors (param "_EXTRA_6")))
+;; The chat's scratch directory sits under the opaque data dir, so `mkdir -p` and
+;; `cd` inside it stat parents the profile hides. Metadata on its ancestors only:
+;; never a listing, so no other chat's scratch directory is named.
+(allow file-read-metadata (path-ancestors (param "_SCRATCH_DIR")))
 ;; Metadata on the directories between $HOME and the project dir. The subpath
 ;; grant on _PROJECT_DIR does not reach its parents, and the opaque $HOME denies
 ;; stat() on them, so a tool that canonicalizes its cwd fails before it starts:
@@ -424,6 +428,11 @@
 ;; its lock beside it, so read alone leaves the pane unreachable.
 (allow file-write* (subpath (string-append (param "_DATA_DIR") "/panes")))
 (allow file-write* (subpath (param "_PROJECT_DIR")))
+;; This chat's scratch directory (scratch.py): large working trees kept out of the
+;; workspace so the nested-repository scan stays bounded. Under the data dir, so
+;; after its denies (last-match-wins); it is another chat's only by name.
+(allow file-write* (subpath (param "_SCRATCH_DIR")))
+(allow file-read* (subpath (param "_SCRATCH_DIR")))
 (allow file-write* (subpath (param "_TMPDIR")))
 (allow file-write* (subpath "/private/var/folders/"))
 (allow file-write* (subpath "/private/tmp/"))

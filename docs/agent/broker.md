@@ -400,6 +400,32 @@ permitted" and one to the agent's own cache succeeds, and under `deny-most` a ja
 `uv-cache/` with `archive-v0`, `wheels-v6` and `interpreter-v4`. The read grant alone
 does not break uv: it writes only where `UV_CACHE_DIR` points.
 
+## Per-chat scratch
+
+`scratch.directory_for` maps a workspace under `DATA_DIR/workspaces` to the same
+relative path under `DATA_DIR/scratch`. Anything else, the workspaces root included,
+maps to None. `wrap()` calls `scratch.ensure` before either platform builds its jail,
+for the reason `_ensure_session_mount_sources` exists: a bwrap bind needs its source,
+and a seatbelt turn cannot create the chain under a data dir it may not write.
+
+- Linux: `_linux_grants` adds the chat's directory to `read_write`. Without the bind
+  it would not exist inside the opaque data dir.
+- macOS: `jail_argv` passes `-D _SCRATCH_DIR`. Both bases allow writes to it after
+  the `_PROJECT_DIR` allow, and `deny-most` also allows reads. With no chat scratch,
+  the parameter carries a name under the project that does not exist, the same fill
+  rule as the unused `_WRITE_*` slots. The project path itself would re-open every
+  project write deny placed above the scratch allow.
+
+`agent_env(workspace=...)` exports `COTF_SCRATCH`. With a workspace it always returns
+a dict, so an unsandboxed turn gets the variable too. `COTF_SCRATCH` is in
+`_AGENT_CHILD_VARS` and `turn_scoped_keys()`, so a restarted daemon drops another
+chat's value and a tmux pane always sets or unsets it.
+
+The sweep finds chat directories by `MARKER`, which `ensure` touches on every turn.
+It judges an entry by the newest `lstat` mtime anywhere inside, so one edited file
+keeps a whole clone. It never follows a link and never crosses a device. It refuses
+to run where `shutil.rmtree.avoids_symlink_attacks` is false.
+
 ## Linux jail
 
 `sandbox_linux.py` builds bubblewrap argv; `sandbox.py` owns which paths, beside the

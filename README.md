@@ -85,6 +85,8 @@ uv run claude-slack  # or claude-telegram, claude-cron, claude-jobs
 
 Workspace retention is **on by default**: the cron engine inserts a built-in daily job at 03:30 local time that removes workspace output older than 30 days, whether or not `cron.yaml` mentions it. Set top-level `workspace_retention_days: N` in `cron.yaml` to change the age, or `workspace_retention_days: 0` to disable cleanup — removing the key does **not** disable it, it restores the 30-day default. From the checkout, preview eligible files first with `uv run python -m claude_on_the_fly.workspace_retention --days 30`. The scheduler runs the sweep directly and records its result in the job log.
 
+Each chat also has a scratch directory for large working trees such as clones, exported to the agent as `$COTF_SCRATCH`. A second daily sweep at 03:45 removes scratch entries unused for 14 days. Set `scratch_retention_days: N` in `cron.yaml` to change the age, or `0` to disable it.
+
 The sweep covers task output throughout `workspaces/`, including Slack channels, DMs and group DMs, Telegram, cron and background jobs. Keyed workspace directories and session records are preserved. Files outside `workspaces/`, including shared memory, transcripts, configuration, credentials, the job queue and daemon state, stay under their existing lifecycle policies. Workspace memory, inboxes, outboxes and Git checkouts are protected. Directory structure, symlinks, persona files and multiply linked files are preserved. Other regular files expire according to modification time.
 
 ## Documentation

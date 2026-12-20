@@ -1100,7 +1100,7 @@ async def _exec_pty(
         cwd=workspace,
         limit=16 * 1024 * 1024,
         start_new_session=True,
-        env=sandbox.agent_env(),
+        env=sandbox.agent_env(workspace=workspace),
     )
     agent.track_agent_process(proc, cmd)
 

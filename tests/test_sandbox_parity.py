@@ -267,6 +267,29 @@ def test_contract_holds_on_this_platform(case, world):
     assert not failures, f"{case.what} ({path}): " + "; ".join(failures)
 
 
+@pytest.mark.parametrize("mode", ["deny-most", "allow-reads"])
+def test_a_turn_writes_its_own_scratch_and_not_another_chats(world, monkeypatch, mode):
+    """The scratch grant is per chat. A turn that could write another chat's
+    scratch could plant a hook in that chat's clone."""
+    monkeypatch.setenv("COTF_SANDBOX_FS", mode)
+    data, project = world["data"], world["project"]
+    other = data / "scratch" / "other"
+    other.mkdir(parents=True, exist_ok=True)
+    (other / "clone.txt").write_text("theirs\n")
+    own = data / "scratch" / "parity"
+    assert (
+        _run(
+            ["/bin/sh", "-c", f"mkdir -p {own}/clone && cd {own}/clone && echo ok > f"],
+            project,
+        )
+        == 0
+    )
+    assert (own / "clone" / "f").read_text() == "ok\n"
+    assert not _can_write(str(other / "clone.txt"), project)
+    assert not _can_write(str(other / "planted"), project)
+    assert (other / "clone.txt").read_text() == "theirs\n"
+
+
 def test_git_can_start_a_repository_inside_the_workspace(world):
     """The workspace is a work surface for git, not only for `cat` and `echo`.
 

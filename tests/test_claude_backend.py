@@ -1187,6 +1187,33 @@ class TestTheDelegatedPtyStartupGate:
             await claude_mod._exec_pty(Path("/tmp"), ["claude-pty"])
         return taken
 
+    async def test_a_pty_turn_is_told_its_chats_scratch_directory(
+        self, monkeypatch
+    ) -> None:
+        from claude_on_the_fly import agent as agent_mod
+        from claude_on_the_fly import scratch
+
+        monkeypatch.setenv("COTF_SANDBOX", "off")
+        workspace = agent_mod.DATA_DIR / "workspaces" / "slack" / "dm" / "UPTY"
+        workspace.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(
+            claude_mod.pty_install, "ensure_workspace_trusted", lambda _ws: None
+        )
+        monkeypatch.setattr(
+            claude_mod.sandbox, "claude_pty_startup_is_delegated", lambda: False
+        )
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=self._proc()) as spawn,
+            patch.object(
+                claude_mod.agent, "_kill_process_tree", new_callable=AsyncMock
+            ),
+        ):
+            await claude_mod._exec_pty(workspace, ["claude-pty"])
+        env = spawn.call_args.kwargs["env"]
+        assert env[scratch.ENV] == str(
+            agent_mod.DATA_DIR.resolve() / "scratch/slack/dm/UPTY"
+        )
+
     async def test_the_gate_is_taken_when_the_lock_is_delegated(
         self, monkeypatch
     ) -> None:

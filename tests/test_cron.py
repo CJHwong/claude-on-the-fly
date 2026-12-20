@@ -971,7 +971,7 @@ class TestReload:
         path.write_text("entries: not-a-list", encoding="utf-8")
         cron._maybe_reload()
 
-        assert set(cron._state) == {"a", "workspace-retention"}
+        assert set(cron._state) == {"a", "workspace-retention", "scratch-retention"}
 
 
 class TestStop:
@@ -1163,7 +1163,11 @@ class TestMigration:
 
         assert summary is not None
         written = load_config(tmp_path / "cron.yaml")
-        assert [e.name for e in written] == ["hello", "workspace-retention"]
+        assert [e.name for e in written] == [
+            "hello",
+            "workspace-retention",
+            "scratch-retention",
+        ]
         assert not legacy.exists(), "the old name must stop being loadable"
         kept = tmp_path / "schedule.yaml.migrated"
         assert "# my notes" in kept.read_text(), "the original is preserved verbatim"
@@ -1500,7 +1504,12 @@ class TestMaybeReload:
         _os.utime(path, (0, 0))
         with caplog.at_level("INFO", logger="claude_on_the_fly.cron"):
             cron._maybe_reload()
-        assert set(cron._state) == {"a", "b", "workspace-retention"}
+        assert set(cron._state) == {
+            "a",
+            "b",
+            "workspace-retention",
+            "scratch-retention",
+        }
         assert "reloaded (+1 -0 ~0)" in "\n".join(
             r.getMessage() for r in caplog.records
         )
@@ -1547,7 +1556,7 @@ class TestUnknownKeyIsFatalOnlyAtStartup:
         with caplog.at_level("ERROR", logger="claude_on_the_fly.cron"):
             cron._maybe_reload()
 
-        assert set(cron._state) == {"a", "workspace-retention"}
+        assert set(cron._state) == {"a", "workspace-retention", "scratch-retention"}
         assert cron._state["a"].next_fire == before
         assert "keeping prior entries" in caplog.text
         assert "unknown key 'model'" in caplog.text
@@ -1604,7 +1613,7 @@ class TestRunLoop:
         for state in cron._state.values():
             state.next_fire = datetime(2000, 1, 1)
         await asyncio.wait_for(cron.run(), timeout=5)
-        assert fired == ["a", "workspace-retention"]
+        assert fired == ["a", "workspace-retention", "scratch-retention"]
         assert all(s.next_fire.year > 2000 for s in cron._state.values())
 
     async def test_an_entry_whose_time_has_not_come_is_skipped(
@@ -1981,13 +1990,13 @@ class TestSummary:
             for line in capsys.readouterr().err.splitlines()
             if line.startswith("  ")
         ]
-        # The two configured entries plus the built-in retention job.
-        assert len(lines) == 3
+        # The two configured entries plus the two built-in sweeps.
+        assert len(lines) == 4
         # Every row pads the name to the longest one's width, so every later
         # column starts at the same offset.
         assert [line.index("next:") for line in lines].count(
             lines[0].index("next:")
-        ) == 3
+        ) == 4
 
     async def test_a_one_shot_row_shows_its_at_time_not_cron(
         self, tmp_path: Path, capsys

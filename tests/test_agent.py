@@ -639,6 +639,22 @@ def _make_proc(returncode: int, stdout: bytes, stderr: bytes = b""):
     return proc
 
 
+async def test_a_native_turn_is_told_its_chats_scratch_directory(monkeypatch):
+    from claude_on_the_fly import agent as agent_mod
+    from claude_on_the_fly import scratch
+
+    monkeypatch.setenv("COTF_SANDBOX", "off")
+    workspace = agent_mod.DATA_DIR / "workspaces" / "slack" / "dm" / "UNATIVE"
+    workspace.mkdir(parents=True, exist_ok=True)
+    proc = _make_proc(0, _ndjson(_result_line(result="ok")))
+    with patch("asyncio.create_subprocess_exec", return_value=proc) as spawn:
+        await _exec(workspace, ["claude", "-p", "hi"])
+    env = spawn.call_args.kwargs["env"]
+    assert env[scratch.ENV] == str(
+        agent_mod.DATA_DIR.resolve() / "scratch/slack/dm/UNATIVE"
+    )
+
+
 class TestExec:
     async def test_success_returns_parsed_stream(self):
         stream = _ndjson(

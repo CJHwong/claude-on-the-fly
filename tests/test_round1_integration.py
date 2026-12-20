@@ -140,7 +140,11 @@ def test_cron_retention_defaults_on_and_zero_opts_out(tmp_path):
             tmp_path, "entries:\n  - name: a\n    cron: '* * * * *'\n    prompt: x\n"
         )
     )
-    retention = [e for e in entries if e.kind == "retention"]
+    retention = [
+        e
+        for e in entries
+        if e.kind == "retention" and e.retention_target == "workspaces"
+    ]
     assert len(retention) == 1
     assert retention[0].retention_days == cron.DEFAULT_WORKSPACE_RETENTION_DAYS == 30
 
@@ -151,7 +155,7 @@ def test_cron_retention_defaults_on_and_zero_opts_out(tmp_path):
             "entries:\n  - name: a\n    cron: '* * * * *'\n    prompt: x\n",
         )
     )
-    assert [e.name for e in entries] == ["a"]
+    assert [e.name for e in entries] == ["a", "scratch-retention"]
 
 
 def test_cron_retention_name_conflict_names_the_opt_out(tmp_path):

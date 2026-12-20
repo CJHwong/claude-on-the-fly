@@ -875,6 +875,7 @@ class TestCronTab:
         config = tmp_path / "cron.yaml"
         config.write_text(
             "workspace_retention_days: 0\n"
+            "scratch_retention_days: 0\n"
             "jobs:\n"
             + "".join(
                 f'  - name: {name}\n    cron: "*/5 * * * *"\n    prompt: {"x" * 120}\n'

@@ -2999,7 +2999,7 @@ class TestHostingIsChosenFromTheEnvironment:
         monkeypatch.setattr(
             codex_mod.sandbox,
             "agent_env",
-            lambda: {
+            lambda **_kw: {
                 "TMUX_TMPDIR": str(tmp_path / "sock"),
                 "CLAUDE_PTY_TMUX_SESSION": "cotf-chat-9",
             },
@@ -3039,7 +3039,7 @@ class TestHostingIsChosenFromTheEnvironment:
         monkeypatch.setattr(
             codex_mod.sandbox,
             "agent_env",
-            lambda: {
+            lambda **_kw: {
                 "TMUX_TMPDIR": str(tmp_path / "sock"),
                 "CLAUDE_PTY_TMUX_SESSION": "cotf-chat-9",
             },
@@ -3069,7 +3069,7 @@ class TestHostingIsChosenFromTheEnvironment:
             return 0, ""
 
         monkeypatch.setattr(codex_mod, "_run_codex_plain", fake_plain)
-        monkeypatch.setattr(codex_mod.sandbox, "agent_env", lambda: {})
+        monkeypatch.setattr(codex_mod.sandbox, "agent_env", lambda **_kw: {})
         rollout = tmp_path / "rollout.jsonl"
         rollout.write_text(_rollout_text(_task_complete("unhosted")))
         with patch.object(
@@ -3081,6 +3081,31 @@ class TestHostingIsChosenFromTheEnvironment:
 
         assert taken == ["plain"]
         assert out["body"] == "unhosted"
+
+
+async def test_a_codex_turn_is_told_its_chats_scratch_directory(monkeypatch):
+    """The agent's instructions name `$COTF_SCRATCH`; the plain arm must carry it."""
+    from claude_on_the_fly import agent, scratch
+
+    monkeypatch.setenv("COTF_SANDBOX", "off")
+    workspace = agent.DATA_DIR / "workspaces" / "slack" / "dm" / "UCODEX"
+    workspace.mkdir(parents=True, exist_ok=True)
+    seen: dict = {}
+
+    async def fake_plain(wrapped, workspace, env, follower, timeout):
+        seen["env"] = env
+        return 0, ""
+
+    monkeypatch.setattr(codex_mod, "_run_codex_plain", fake_plain)
+    rollout = workspace / "rollout.jsonl"
+    rollout.write_text(_rollout_text(_task_complete("ok")))
+    with patch.object(
+        codex_mod.transcript, "_find_codex_rollout_by_cwd", lambda _c, **_k: rollout
+    ):
+        await codex_mod._run_codex_exec(workspace, ["codex", "exec", "p"], None)
+    assert seen["env"][scratch.ENV] == str(
+        agent.DATA_DIR.resolve() / "scratch/slack/dm/UCODEX"
+    )
 
 
 async def test_codex_never_inherits_this_processes_stdin(tmp_path: Path):

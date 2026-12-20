@@ -43,10 +43,11 @@ def missing_files(text: str) -> list[str]:
 @pytest.mark.parametrize("path", example_files(), ids=lambda p: p.parent.name)
 def test_example_entry_loads_and_names_real_files(path: Path, tmp_path: Path):
     entries = yaml.safe_load(path.read_text())
-    # The default workspace-retention entry rides along with any config.
+    # The two default sweeps ride along with any config.
     assert [e.name for e in load(entries, tmp_path)] == [
         path.parent.name,
         "workspace-retention",
+        "scratch-retention",
     ]
     assert missing_files(path.read_text()) == []
 
@@ -62,7 +63,7 @@ def test_every_example_ships_an_entry():
 
 def test_recipe_page_entries_load(tmp_path: Path):
     entries = [e for block in recipe_blocks() for e in yaml.safe_load(block)]
-    assert len(load(entries, tmp_path)) == len(entries) + 1 > 0  # + retention
+    assert len(load(entries, tmp_path)) == len(entries) + 2 > 0  # + both sweeps
 
 
 def test_docs_name_only_real_example_paths():

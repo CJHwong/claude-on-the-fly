@@ -228,6 +228,7 @@ def jail_argv(
     runtime_paths: list[str] | None = None,
     ancestor_paths: list[str] | None = None,
     codex_auth_file: Path | str | None = None,
+    scratch: Path | str | None = None,
     profile: Path | None = None,
     sandbox_exec: str = "sandbox-exec",
 ) -> list[str]:
@@ -257,6 +258,12 @@ def jail_argv(
         f"_DATA_DIR={data_dir}",
         "-D",
         f"_PROJECT_DIR={project}",
+        # Both bases reference it. With no chat scratch it gets a name that does
+        # not exist, under the project, for the reason the unused _WRITE_* slots
+        # do: the project itself as a write allow re-opens every project write
+        # deny that sits above it.
+        "-D",
+        f"_SCRATCH_DIR={scratch or Path(project) / '.cotf-unused-scratch'}",
         "-D",
         f"_TMPDIR={tmpdir}",
         # Both profiles reference these, unlike _EXTRA_* below, so they are always
