@@ -135,6 +135,40 @@ def test_a_bound_install_accepts_a_payload_that_asserts_no_team_unless_required(
     assert frontend._team_ok({"user": {"id": "U1"}}, require=True) is False
 
 
+def test_a_foreign_team_drop_names_the_event_and_never_its_text(frontend, caplog):
+    frontend._team_id = "T1"
+    event = {
+        "type": "message",
+        "subtype": "bot_message",
+        "channel": "C9",
+        "user": "U9",
+        "team": "T2",
+        "text": "secret customer words",
+    }
+    with caplog.at_level(logging.WARNING, logger=slack_mod.logger.name):
+        assert frontend._team_ok(event) is False
+    line = caplog.records[-1].getMessage()
+    assert "['T2']" in line and "bound team T1" in line
+    assert "type=message" in line and "subtype=bot_message" in line
+    assert "channel=C9" in line and "user=U9" in line
+    assert "secret customer words" not in line
+
+
+def test_a_foreign_team_drop_reads_nested_interaction_fields(frontend, caplog):
+    frontend._team_id = "T1"
+    body = {
+        "type": "block_actions",
+        "team": {"id": "T2"},
+        "channel": {"id": "C9"},
+        "user": {"id": "U9", "team_id": "T2"},
+    }
+    with caplog.at_level(logging.WARNING, logger=slack_mod.logger.name):
+        assert frontend._team_ok(body, require=True) is False
+    line = caplog.records[-1].getMessage()
+    assert "type=block_actions" in line and "subtype=-" in line
+    assert "channel=C9" in line and "user=U9" in line
+
+
 # --- quotas and trigger dedupe ---
 
 
