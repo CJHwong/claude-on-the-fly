@@ -540,6 +540,28 @@ than silence. An invalid policy logs an error once per configuration and preserv
 the existing trusted-bot behavior instead of silently discarding work.
 `silent_senders` remains independent: it applies only to an allowed event.
 
+### Unlisted bots that tag the agent
+
+An unlisted bot is dropped. When its post tags the agent, the drop is logged at INFO
+(`skipped: untrusted ... bot_id=B...`), and the first such post also raises a card in
+`alert_target`. The card names the bot, its app, the channel and a link to the post,
+and shows the start of the text. It has two buttons:
+
+| Button | Effect |
+|---|---|
+| Allow (only when it tags me) | The bot counts as listed in `allowed_senders`, with the implied policy `mode: selective`, `process_if: [explicitly_mentions_agent]`. A `bot_policies` entry of your own for that bot wins over the implied one. The post that raised the card is answered once, if it is under 24 hours old. |
+| Ignore | No more cards for that bot. Its drops keep the INFO line. |
+
+- Only `slack.approvers` may press. With an `allowed_senders` of `"*"` and no
+  approvers, nobody can, so no card is posted and a WARNING says why.
+- No `alert_target`: the INFO line only.
+- A bot in `blocked_senders` or `silent_senders` gets no card.
+- One card per bot is open at a time. Open cards live in memory, so after a
+  restart the bot's next tagged post asks again.
+- The answers are stored in `DATA_DIR/state/slack-bot-approvals.json` (0600), never in
+  `config.yaml`. To revoke one, delete its entry, or add the bot to `blocked_senders`,
+  which wins over an allow. Both take effect on the next message.
+
 ### Silent senders
 
 A sender in `silent_senders` is heard and never answered. It must also be allowed.

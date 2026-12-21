@@ -3877,6 +3877,7 @@ class TestStartGatesOnToken:
         frontend._on_continue_action = AsyncMock()
         frontend._on_replay_action = AsyncMock()
         frontend._on_approval_action = AsyncMock()
+        frontend._on_bot_card_action = AsyncMock()
         with patch("claude_on_the_fly.slack.AsyncSocketModeHandler") as handler_cls:
             handler_cls.return_value.start_async = AsyncMock()
             await frontend.start(AsyncMock())
@@ -3888,12 +3889,14 @@ class TestStartGatesOnToken:
         assert r"^cotf-replay$" in patterns
         # The approval card rides the same rule.
         assert r"^cotf-(grant|deny)$" in patterns
+        # So does the first-contact card for an unlisted bot.
+        assert r"^cotf-bot-(allow|ignore)$" in patterns
         action_cbs = [
             call.args[0]
             for call in frontend._app.action.return_value.call_args_list
             if not isinstance(call.args[0], MagicMock)
         ]
-        assert len(action_cbs) == 4
+        assert len(action_cbs) == 5
         ack = AsyncMock()
         await action_cbs[0](ack, {"user": {"id": "U_ALLOWED"}})
         assert ack.await_count == 1
@@ -3907,6 +3910,9 @@ class TestStartGatesOnToken:
         await action_cbs[3](ack, {"user": {"id": "U_ALLOWED"}})
         assert ack.await_count == 4
         frontend._on_approval_action.assert_awaited_once()
+        await action_cbs[4](ack, {"user": {"id": "U_ALLOWED"}})
+        assert ack.await_count == 5
+        frontend._on_bot_card_action.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

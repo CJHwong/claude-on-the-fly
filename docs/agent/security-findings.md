@@ -251,6 +251,16 @@ before the jail scope on any macOS host grows, and measure what narrowing breaks
 
 ### Frontends and journal
 
+**An approver's click can now widen the Slack bot allowlist at runtime.** The first
+tagged post from an unlisted bot raises a card in `slack.alert_target`, and "Allow"
+writes the bot to `state/slack-bot-approvals.json` as trusted, with an implied
+mention-only policy. The click passes the same gates as a permission card (team,
+`slack.approvers`, not silent, the click from the card's own channel and ts), and
+`blocked_senders` still wins. Accepted: it replaces a hand edit of `allowed_senders`
+by the same people, and it never writes `config.yaml`. The trust is per bot ID, so an
+allowed bot that later relays outside text that tags the agent starts a turn; the
+mention policy narrows that, and blocking the ID revokes it.
+
 **Forwarded and quoted Slack messages carry no untrusted-content boundary.** The allowlist
 gates the forwarder, not the original author. `system_prompt.md` now says a forwarded or
 quoted approval does not count, but it still says nothing about the rest of a forward's
