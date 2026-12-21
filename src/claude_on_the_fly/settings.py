@@ -232,6 +232,7 @@ FIELDS: dict[str, Field] = {
     "slack.slash_command": Field("SLACK_SLASH_COMMAND"),
     "slack.job_command": Field("SLACK_JOB_COMMAND"),
     "slack.alert_target": Field("SLACK_ALERT_TARGET"),
+    "slack.unlisted_bots": Field("SLACK_UNLISTED_BOTS"),
     "slack.startup_canary": Field("SLACK_STARTUP_CANARY"),
     "slack.progress_end_label": Field("SLACK_PROGRESS_END_LABEL"),
     "slack.session_cap": Field("SLACK_SESSION_CAP"),

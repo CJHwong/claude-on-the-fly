@@ -40,6 +40,7 @@ from claude_on_the_fly import (
     settings,
     slack_decisions,
 )
+from claude_on_the_fly import slack_bot_approvals as bot_approvals
 from claude_on_the_fly.agent import (
     DATA_DIR,
     MAX_ATTACHMENT_BYTES,
@@ -127,6 +128,8 @@ TAG_REQUIRED_CHANNEL_TYPES = frozenset({"channel", "group"})
 # (catch-up history carries no channel_type of its own) and dropped if they
 # still cannot be named.
 KNOWN_CHANNEL_TYPES = frozenset({"channel", "group", "im", "mpim"})
+# `slack.unlisted_bots`: what a post from an unlisted bot that tags us gets.
+_UNLISTED_BOT_MODES = frozenset({"ask", "allow", "drop"})
 # How long an untagged channel message sits unanswered before the bot says why.
 # 0, the default, turns the notice off entirely -- nothing is scheduled and no
 # per-thread state is recorded, so an install that does not want the bot speaking
@@ -1760,6 +1763,8 @@ class SlackFrontend(Frontend):
         self._pinned_allowed_user_ids = allowed_user_ids
         self._pinned_blocked_senders = blocked_senders
         self._pinned_allowed_bot_ids = allowed_bot_ids
+        # Read by `_allowed_bot_ids`, which the init log below already calls.
+        self._bot_approvals_cache: tuple[Path, bot_approvals.BotApprovals] | None = None
         self._pinned_silent_sender_ids = silent_sender_ids
         self._pinned_bot_policies = bot_policies
         self._pinned_approver_ids = approver_ids
@@ -1826,6 +1831,13 @@ class SlackFrontend(Frontend):
         self._watermarks_restored = False
         self._failed_events_cache: tuple[Path, FailedSlackEvents] | None = None
         self._press_ledger_cache: tuple[Path, button_presses.PressLedger] | None = None
+        # Open first-contact cards for unlisted bots: nonce -> card, and the
+        # bot's one open nonce, so a chatty bot cannot fill the alert channel.
+        # In memory only: after a restart the next tagged post asks again.
+        self._bot_cards: dict[str, bot_approvals.BotCard] = {}
+        self._bot_card_by_bot: dict[str, str] = {}
+        # Unknown `slack.unlisted_bots` values already warned about.
+        self._warned_unlisted_modes: set[str] = set()
         self._active_channels: dict[str, str] = {}  # channel_id -> last event_ts
         # (channel_id, thread_ts) -> last event_ts. History omits thread replies.
         self._active_threads: dict[tuple[str, str], str] = {}
@@ -2106,10 +2118,24 @@ class SlackFrontend(Frontend):
     @property
     def _allowed_bot_ids(self) -> set[str]:
         """Bot senders that bypass the @mention gate, by `B…` prefix."""
+        # An approver's "allow" on a first-contact card counts as a listing.
+        return self._listed_bot_ids() | self._bot_approvals.allowed()
+
+    def _listed_bot_ids(self) -> set[str]:
+        """Bots the operator listed in config, before any approval."""
         pinned = self._pinned_allowed_bot_ids
         if pinned is not None:
-            return pinned
+            return set(pinned)
         return {sid for sid in self._configured_senders() if sid.startswith("B")}
+
+    def _implied_policy_applies(self, bot_id: str) -> bool:
+        """Whether a bot gets the mention-only policy for lack of its own."""
+        if bot_id in self._bot_approvals.allowed():
+            return True
+        return (
+            self._unlisted_bots_mode() == "allow"
+            and bot_id not in self._listed_bot_ids()
+        )
 
     @property
     def _processed_ts(self) -> ProcessedEvents:
@@ -2146,6 +2172,16 @@ class SlackFrontend(Frontend):
         if cached is None or cached[0] != path:
             cached = (path, button_presses.PressLedger(path))
             self._press_ledger_cache = cached
+        return cached[1]
+
+    @property
+    def _bot_approvals(self) -> bot_approvals.BotApprovals:
+        """Approver decisions about unlisted bots, surviving a restart."""
+        path = DATA_DIR / "state" / bot_approvals.STATE_NAME
+        cached = self._bot_approvals_cache
+        if cached is None or cached[0] != path:
+            cached = (path, bot_approvals.BotApprovals(path))
+            self._bot_approvals_cache = cached
         return cached[1]
 
     @property
@@ -2365,6 +2401,11 @@ class SlackFrontend(Frontend):
             return _INVALID_BOT_POLICY
         present = bot_id in policies
         raw = policies.get(bot_id)
+        if not present and self._implied_policy_applies(bot_id):
+            # Allowed from a card, or admitted by `unlisted_bots: allow`: reach
+            # the agent only by tagging it, unless the operator wrote a policy
+            # of their own, which wins.
+            present, raw = True, bot_approvals.IMPLIED_POLICY
         # repr, not a hash: the block is a handful of keys, and an equal repr
         # means an equal parse. A miss costs one re-parse, never a wrong answer.
         # Presence rides along: absent and present-but-null both read as None,
@@ -2716,6 +2757,12 @@ class SlackFrontend(Frontend):
         async def handle_approval_action(ack, body):
             await ack()
             await self._on_approval_action(body)
+
+        # The first-contact card for an unlisted bot. Same reasoning.
+        @self._app.action(re.compile(r"^cotf-bot-(allow|ignore)$"))
+        async def handle_bot_card_action(ack, body):
+            await ack()
+            await self._on_bot_card_action(body)
 
         if self._is_bot_token:
             self._register_app_interactions()
@@ -3080,6 +3127,211 @@ class SlackFrontend(Frontend):
                 )
                 return
         future.set_result(action.get("action_id") == "cotf-grant")
+
+    def _unlisted_bots_mode(self) -> str:
+        """`slack.unlisted_bots`: ask (default), allow or drop.
+
+        An unknown value asks, with one warning: a typo must not admit bots.
+        """
+        raw = str(settings.get("SLACK_UNLISTED_BOTS", "") or "").strip().lower()
+        if raw in _UNLISTED_BOT_MODES:
+            return raw
+        if raw and raw not in self._warned_unlisted_modes:
+            self._warned_unlisted_modes.add(raw)
+            logger.warning(
+                "slack: slack.unlisted_bots=%r is not ask, allow or drop; using ask",
+                raw,
+            )
+        return "ask"
+
+    async def _refuse_unlisted_bot(
+        self, event: dict, subtype: object, bot_id: str, user_id: str
+    ) -> bool:
+        """Whether an unlisted bot's post is refused. False admits it.
+
+        Only a post that tags us can get in, and `slack.unlisted_bots` decides
+        how: `allow` admits it with the mention-only policy, `ask` drops it and
+        offers an approver a card, `drop` only drops it. A tagged drop goes to
+        INFO so someone can trace "it never answered"; the rest of bot traffic
+        is routine and stays at DEBUG.
+        """
+        tags_us = f"<@{self._user_id}>" in str(event.get("text") or "")
+        mode = self._unlisted_bots_mode()
+        blocked = bool({bot_id, user_id} & self._blocked_senders)
+        if tags_us and mode == "allow" and not blocked:
+            logger.info(
+                "slack: admitted unlisted bot %s (slack.unlisted_bots: allow)", bot_id
+            )
+            return False
+        self._skip(tags_us, "untrusted %s bot_id=%s", subtype, bot_id)
+        if tags_us and mode == "ask":
+            await self._offer_bot_card(event, bot_id, user_id)
+        return True
+
+    def _bot_card_wanted(self, bot_id: str, user_id: str) -> bool:
+        """Whether a tagging, unlisted bot should get a first-contact card.
+
+        Not when one is already open for it, when an approver already
+        answered, or when the operator blocked or silenced it.
+        """
+        if not bot_id or bot_id in self._bot_card_by_bot:
+            return False
+        if {bot_id, user_id} & self._blocked_senders:
+            return False
+        if self._is_silent(user_id or bot_id, bot_id):
+            return False
+        return self._bot_approvals.decision(bot_id) is None
+
+    async def _offer_bot_card(self, event: dict, bot_id: str, user_id: str) -> None:
+        """Ask an approver, once per bot, whether it may reach the agent.
+
+        The post itself stays dropped. A card nobody may answer would only
+        sit in the channel, so no approvers means no card.
+        """
+        if not self._bot_card_wanted(bot_id, user_id):
+            return
+        alert = str(settings.get("SLACK_ALERT_TARGET", "") or "").strip()
+        if not alert:
+            return
+        if not self._approver_ids():
+            logger.warning(
+                "slack: no approvers configured, so no card for bot %s", bot_id
+            )
+            return
+        profile = event.get("bot_profile")
+        profile = profile if isinstance(profile, dict) else {}
+        card = bot_approvals.BotCard(
+            bot_id=bot_id,
+            app_id=_masked_text(str(profile.get("app_id") or ""))[:40],
+            name=_masked_text(str(profile.get("name") or event.get("username") or ""))[
+                :80
+            ],
+            channel=str(event.get("channel") or ""),
+            event=dict(event),
+        )
+        nonce = uuid4().hex[:12]
+        # Recorded before the post, so a click that lands the moment the card
+        # appears is already known; the card's ts is filled in after.
+        self._bot_card_by_bot[bot_id] = nonce
+        self._bot_cards[nonce] = card
+        try:
+            posted = await self._post_bot_card(alert, card, nonce)
+        except Exception as exc:
+            self._bot_card_by_bot.pop(bot_id, None)
+            self._bot_cards.pop(nonce, None)
+            logger.warning("slack: could not post the card for bot %s: %s", bot_id, exc)
+            return
+        card.card_channel = str(posted.get("channel") or alert)
+        card.card_ts = str(posted.get("ts") or "")
+        logger.info(
+            "slack: posted a first-contact card for bot %s to %s",
+            bot_id,
+            card.card_channel,
+        )
+
+    async def _post_bot_card(
+        self, alert: str, card: bot_approvals.BotCard, nonce: str
+    ) -> AsyncSlackResponse:
+        permalink = ""
+        try:
+            result = await self._app.client.chat_getPermalink(
+                channel=card.channel, message_ts=str(card.event.get("ts") or "")
+            )
+            permalink = str(result.get("permalink") or "")
+        except SlackApiError as exc:
+            logger.info("slack: no permalink for bot %s's post: %s", card.bot_id, exc)
+        text = _masked_text(str(card.event.get("text") or ""))
+        excerpt = text[: bot_approvals.EXCERPT_CHARS]
+        if len(text) > len(excerpt):
+            excerpt += " [...]"
+        return await self._app.client.chat_postMessage(
+            channel=alert,
+            text=bot_approvals.card_headline(card),
+            blocks=bot_approvals.card_blocks(card, excerpt, permalink, nonce),
+            unfurl_links=False,
+            unfurl_media=False,
+        )
+
+    def _bot_card_click(self, body: dict) -> tuple[str, str, str] | None:
+        """(nonce, decision, approver) for a click that may decide, else None.
+
+        The same gates as a permission card: our team, an approver who is not
+        silenced, and the click must come from the very card that asked.
+        """
+        actions = body.get("actions") or []
+        if not actions or not self._team_ok(body, require=True):
+            return None
+        approver = str((body.get("user") or {}).get("id", ""))
+        if not self._is_approver(approver):
+            logger.warning(
+                "slack: ignoring bot card click from %s (not an approver)", approver
+            )
+            return None
+        if self._is_silent(approver):
+            logger.info("slack: dropping bot card click from silent %s", approver)
+            return None
+        nonce = str(actions[0].get("value", ""))
+        card = self._bot_cards.get(nonce)
+        if card is None:
+            logger.info("slack: bot card click for unknown or settled nonce %s", nonce)
+            return None
+        got_channel = str((body.get("channel") or {}).get("id", ""))
+        got_ts = str((body.get("message") or {}).get("ts", ""))
+        if got_channel != card.card_channel or got_ts != card.card_ts:
+            logger.warning(
+                "slack: ignoring bot card click from %s/%s for a card posted to %s/%s",
+                got_channel,
+                got_ts,
+                card.card_channel,
+                card.card_ts,
+            )
+            return None
+        allow = actions[0].get("action_id") == bot_approvals.ALLOW_ACTION_ID
+        return nonce, bot_approvals.ALLOW if allow else bot_approvals.IGNORE, approver
+
+    async def _on_bot_card_action(self, body: dict) -> None:
+        """Record an approver's answer about a bot, then act on it once."""
+        click = self._bot_card_click(body)
+        if click is None:
+            return
+        nonce, decision, approver = click
+        card = self._bot_cards.pop(nonce)
+        self._bot_card_by_bot.pop(card.bot_id, None)
+        self._bot_approvals.record(card, decision, approver)
+        logger.info(
+            "slack: bot %s %s by %s from its first-contact card",
+            card.bot_id,
+            "allowed" if decision == bot_approvals.ALLOW else "ignored",
+            approver,
+        )
+        decided = bot_approvals.decided_text(card, decision, approver)
+        try:
+            await self._app.client.chat_update(
+                channel=card.card_channel,
+                ts=card.card_ts,
+                text=decided,
+                blocks=[
+                    {
+                        "type": "context",
+                        "elements": [{"type": "mrkdwn", "text": decided}],
+                    }
+                ],
+            )
+        except SlackApiError as exc:
+            logger.warning("slack: could not retire the bot card: %s", exc)
+        if decision == bot_approvals.ALLOW:
+            await self._replay_bot_trigger(card)
+
+    async def _replay_bot_trigger(self, card: bot_approvals.BotCard) -> None:
+        """Answer the post that raised the card, once, while it is fresh."""
+        channel = card.channel
+        ts = str(card.event.get("ts") or "")
+        if not bot_approvals.replay_is_fresh(card.event):
+            logger.info("slack: bot %s's post is too old to answer now", card.bot_id)
+            return
+        if self._is_processed(channel, ts):
+            return
+        await self._ingest_event(dict(card.event), replayed=True)
 
     async def _on_suggestion_action(self, body: dict) -> None:
         """Send a suggestion label from a button tap as the next message.
@@ -4321,12 +4573,9 @@ class SlackFrontend(Frontend):
                 self._skip(False, "bot subtype=%s bot_id=%s", subtype, bot_id)
                 return
             if not is_trusted_bot:
-                # A bot that tags us addressed us on purpose: its drop goes to
-                # INFO so someone can trace "it never answered". The rest of
-                # bot traffic is routine and stays at DEBUG.
-                tags_us = f"<@{self._user_id}>" in str(event.get("text") or "")
-                self._skip(tags_us, "untrusted %s bot_id=%s", subtype, bot_id)
-                return
+                if await self._refuse_unlisted_bot(event, subtype, bot_id, user_id):
+                    return
+                is_trusted_bot = True
         elif subtype and subtype not in _ALLOWED_SUBTYPES:
             self._skip(False, "subtype=%s", subtype)
             return
