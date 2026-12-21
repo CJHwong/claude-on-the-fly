@@ -75,6 +75,25 @@ class TestCheckSlackIdentityFields:
         with pytest.raises(SystemExit, match="no team_id"):
             await check_slack("xapp-valid", "xoxp-valid")
 
+    @pytest.mark.asyncio
+    @patch("claude_on_the_fly.preflight.httpx.AsyncClient")
+    async def test_an_org_wide_install_is_named_in_the_refusal(
+        self, mock_client_cls, monkeypatch
+    ):
+        """An Enterprise Grid org-wide install answers with an enterprise_id
+        and no team_id. The operator needs that cause, not only the switch."""
+        monkeypatch.setenv("COTF_STRICT_CONFIG", "enforce")
+        payload = {
+            "ok": True,
+            "user_id": "U1",
+            "user": "u",
+            "enterprise_id": "E0ORG",
+            "is_enterprise_install": True,
+        }
+        mock_client_cls.return_value = _make_slack_client(payload)
+        with pytest.raises(SystemExit, match=r"org-wide install.*E0ORG"):
+            await check_slack("xapp-valid", "xoxp-valid")
+
     @pytest.mark.parametrize("team_id", [None, 123], ids=["missing", "non-string"])
     @pytest.mark.asyncio
     @patch("claude_on_the_fly.preflight.httpx.AsyncClient")

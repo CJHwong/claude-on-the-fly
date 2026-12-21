@@ -487,12 +487,19 @@ async def check_slack(app_token: str, token: str) -> SlackIdentity:
             # strict_config enforce (the default), like a missing user_id;
             # `warn` keeps the old run-unbound behaviour for a migration
             # window, loudly.
+            enterprise = data.get("enterprise_id") or ""
+            cause = (
+                f" The token is from an org-wide install (enterprise "
+                f"{enterprise}); install the app into one workspace instead."
+                if isinstance(enterprise, str) and enterprise
+                else ""
+            )
             if settings.strict_config() == "enforce":
                 raise _exit(
                     "Slack auth.test returned no team_id; refusing to start "
-                    "without a team binding. Fix the Slack app/token, or set "
-                    "security.strict_config: warn to run unbound during a "
-                    "migration window."
+                    f"without a team binding.{cause} Fix the Slack app/token, "
+                    "or set security.strict_config: warn to run unbound during "
+                    "a migration window."
                 )
             logger.warning(
                 "Slack auth.test returned no team_id; the frontend will "
