@@ -393,6 +393,11 @@ _REGEX_AFTER = {
     "else",
     "throw",
 }
+# Keywords in one context and plain names in another (`let of = 4`). Either
+# reading of a `/` after one can hide a call -- as division, `for (x of /'/)`
+# opens a fake string; as a regex, `of / 2; call(); r / 3` swallows the call
+# -- so a `/` after one ends what the lexer can read exactly.
+_CONTEXTUAL = {"of", "yield", "await"}
 # Keywords after which a `{` is a statement block, not an object literal;
 # the distinction decides regex-versus-division after the matching `}`.
 _BLOCK_AFTER = {"else", "do", "try", "finally", "class"}
@@ -573,6 +578,7 @@ class _Lexer:
         """Lex into `out` until EOF, or the `}` closing an interpolation.
         Returns whether that closing brace was found."""
         prev: _Token | None = None
+        before_prev: _Token | None = None  # for `obj.in / 2`: a property
         braces: list[str] = []  # "object" or "block", for regex-vs-division
         parens: list[str] = []  # "control" or "expression", likewise
         closed: str | None = None  # kind of the bracket `prev` just closed
@@ -585,7 +591,12 @@ class _Lexer:
             if stop_at_brace and char == "}" and not braces:
                 self.pos += 1
                 return True
-            token, inner = self._token(prev, closed, in_template)
+            after_dot = (
+                before_prev is not None
+                and before_prev.kind == "punct"
+                and before_prev.text in (".", "?.")
+            )
+            token, inner = self._token(prev, closed, in_template, after_dot)
             if token is None:
                 break
             out.append(token)
@@ -612,7 +623,7 @@ class _Lexer:
                 parens.append("control" if control else "expression")
             elif token.kind == "punct" and token.text == ")":
                 closed = parens.pop() if parens else None
-            prev = token
+            before_prev, prev = prev, token
         if stop_at_brace and not self.failed:
             self.failed = True  # EOF inside a ${...}
         return False
@@ -643,14 +654,18 @@ class _Lexer:
         return True
 
     def _token(
-        self, prev: _Token | None, closed: str | None, in_template: bool
+        self,
+        prev: _Token | None,
+        closed: str | None,
+        in_template: bool,
+        after_dot: bool = False,
     ) -> tuple[_Token | None, list[_Token]]:
         text, char = self.text, self.text[self.pos]
         if char in "'\"":
             return self._string(char, in_template), []
         if char == "`":
             return self._template(in_template)
-        if char == "/" and self._regex_allowed(prev, closed):
+        if char == "/" and self._regex_allowed(prev, closed, after_dot):
             return self._regex(in_template), []
         if _ident_start(char) or text.startswith("\\u", self.pos):
             return self._ident(in_template), []
@@ -672,7 +687,9 @@ class _Lexer:
         self.failed = True
         return None, []
 
-    def _regex_allowed(self, prev: _Token | None, closed: str | None) -> bool:
+    def _regex_allowed(
+        self, prev: _Token | None, closed: str | None, after_dot: bool = False
+    ) -> bool:
         """Whether a `/` here opens a regex literal. After a value it is
         division; after an operator, opener or keyword it is a regex. A
         closing bracket is decided by what it closed -- a block or a
@@ -682,6 +699,11 @@ class _Lexer:
         if prev is None:
             return True
         if prev.kind in ("string", "template", "number", "regex"):
+            return False
+        if prev.kind == "ident" and after_dot:
+            return False  # `obj.in`: a keyword-named property is a value
+        if prev.kind == "ident" and prev.text in _CONTEXTUAL:
+            self.failed = True
             return False
         if prev.kind == "ident":
             return prev.text in _REGEX_AFTER
@@ -714,8 +736,10 @@ class _Lexer:
                     decoded=value is not None,
                     in_template=in_template,
                 )
-            if char in "\n\r\u2028\u2029":
-                break  # an unescaped newline ends no string; it breaks it
+            if char in "\n\r":
+                # An unescaped newline breaks a string. U+2028/U+2029 do not
+                # (ES2019): stopping there undercounted every call after one.
+                break
             index += 1
         self.failed = True
         return None

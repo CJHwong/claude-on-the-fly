@@ -208,6 +208,14 @@ def test_an_unclosed_cell_or_string_is_not_replayed(script):
         (r"tools.exec_command({cmd: 'a\0b'})", ["a\x00b"]),
         ("{ tools.exec_command({cmd: 'ls'}); }", ["ls"]),
         ("const y = a[0] / 2; tools.exec_command({cmd: 'ls'})", ["ls"]),
+        # A keyword-named property is a value, so `/` after it divides. Read
+        # as a regex, the span to the next `/` hid a real call.
+        ("const r = obj.in / 2; tools.exec_command({cmd: 'ls'}); r / 3", ["ls"]),
+        ("x.return / 2; tools.exec_command({cmd: 'ls'}); y / 3", ["ls"]),
+        ("x?.of / 2; tools.exec_command({cmd: 'ls'}); y / 3", ["ls"]),
+        ("x.typeof / 2; tools.exec_command({cmd: 'ls'}); y / 3", ["ls"]),
+        # A raw U+2028/U+2029 is legal inside a string (ES2019).
+        ("const s = 'a\u2028b\u2029c'; tools.exec_command({cmd: 'ls'})", ["ls"]),
     ],
 )
 def test_the_lexer_reads_code_position_only(script, expected):
@@ -314,6 +322,16 @@ def test_a_nested_call_refuses_both_calls(script):
         ("const r = /unterminated", [None]),
         ("const s = `unterminated ${x}", [None]),
         (r"const s = '\u12'; tools.exec_command({cmd: 'ls'})", ["ls"]),
+        # `of`, `yield` and `await` are keywords or plain names by context.
+        # Either reading of the `/` after one can hide a call, so the rest of
+        # the cell is unreadable rather than guessed.
+        (
+            "let of = 4; const r = of / 2; tools.exec_command({cmd: 'ls'}); r / 3",
+            [None],
+        ),
+        ("for (x of /'/) tools.exec_command({cmd: 'ls'})", [None]),
+        ("const r = yield / 2; tools.exec_command({cmd: 'ls'}); r / 3", [None]),
+        ("const r = await / 2; tools.exec_command({cmd: 'ls'}); r / 3", [None]),
     ],
 )
 def test_an_unreadable_tail_is_counted_once(script, expected):
