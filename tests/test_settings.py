@@ -630,6 +630,10 @@ def test_reordering_a_section_is_not_a_change(operator_settings):
 # --- live weakening since startup ---
 
 _WEAKENING_ENV = (
+    "SLACK_UNLISTED_BOTS",
+    "SLACK_APPROVERS",
+    "TELEGRAM_APPROVERS",
+    "SLACK_BLOCKED_SENDER_IDS",
     "COTF_SANDBOX",
     "COTF_SANDBOX_EGRESS",
     "COTF_SANDBOX_FS",
@@ -701,6 +705,32 @@ def _clear_weakening_env(monkeypatch):
             "sandbox:\n  egress: open\n",
             ("sandbox.egress: off -> open",),
         ),
+        # Who may drive the agent, and who may widen what it can do.
+        (
+            "slack:\n  unlisted_bots: ask\n",
+            "slack:\n  unlisted_bots: allow\n",
+            ("slack.unlisted_bots: ask -> allow",),
+        ),
+        (
+            "slack:\n  unlisted_bots: drop\n",
+            "slack:\n  alert_target: C1\n",
+            ("slack.unlisted_bots: drop -> ask",),
+        ),
+        (
+            "slack:\n  approvers: [U1]\n",
+            "slack:\n  approvers: [U1, U2]\n",
+            ("slack.approvers: +U2",),
+        ),
+        (
+            "telegram:\n  approvers: [1]\n",
+            "telegram:\n  approvers: [1, 2]\n",
+            ("telegram.approvers: +2",),
+        ),
+        (
+            "slack:\n  blocked_senders: [B1, U9]\n",
+            "slack:\n  blocked_senders: [U9]\n",
+            ("slack.blocked_senders: -B1",),
+        ),
     ],
 )
 def test_check_weakening_names_the_move(
@@ -714,6 +744,22 @@ def test_check_weakening_names_the_move(
     # Parallel to check_reload, never merged into it: a live weakening is
     # not a restart-required change.
     assert settings.check_reload() == ()
+
+
+def test_strengthening_the_slack_trust_settings_is_quiet(
+    operator_settings, monkeypatch
+):
+    _clear_weakening_env(monkeypatch)
+    operator_settings.write_text(
+        "slack:\n  unlisted_bots: allow\n  approvers: [U1, U2]\n"
+        "  blocked_senders: [B1]\n"
+    )
+    settings.check_operator_settings()
+    operator_settings.write_text(
+        "slack:\n  unlisted_bots: drop\n  approvers: [U1]\n"
+        "  blocked_senders: [B1, B2]\n"
+    )
+    assert settings.check_weakening() == ()
 
 
 @pytest.mark.parametrize(

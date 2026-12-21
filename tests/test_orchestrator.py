@@ -3569,7 +3569,47 @@ class TestConfigRestartNotice:
         operator_settings.write_text(document)
         settings.check_operator_settings()
 
+    @staticmethod
+    def _alerted(sink: MagicMock) -> list[str]:
+        """The weakening notices the alert target received, oldest first."""
+        return [call.args[1].text for call in sink.alert.await_args_list]
+
+    def _watched(self, frontend: StubFrontend) -> tuple[Orchestrator, MagicMock]:
+        sink = _alert_sink()
+        return orchestrator_mod.Orchestrator(frontend, "test", alert_sink=sink), sink
+
     async def test_a_weakening_is_reported_once_as_already_in_effect(
+        self, frontend: StubFrontend, operator_settings, monkeypatch, caplog
+    ) -> None:
+        self._baseline(operator_settings, monkeypatch, "sandbox:\n  mode: jail\n")
+        operator_settings.write_text('sandbox:\n  mode: "off"\n')
+
+        orch, sink = self._watched(frontend)
+        with caplog.at_level("WARNING", logger="claude_on_the_fly.orchestrator"):
+            for _ in range(3):
+                await orch._report_config_restarts(7)
+
+        (body,) = self._alerted(sink)
+        assert "sandbox.mode: jail -> off" in body
+        assert "already in effect" in body
+        assert "weakened since startup" in caplog.text
+
+    async def test_the_weakening_never_goes_to_the_chat_that_triggered_it(
+        self, frontend: StubFrontend, operator_settings, monkeypatch
+    ) -> None:
+        """Any allowed sender can start the next turn. With allowed_senders "*"
+        that is anyone in the workspace, and the notice names the security
+        posture: it goes to the operator's alert target, never into that chat."""
+        self._baseline(operator_settings, monkeypatch, "sandbox:\n  mode: jail\n")
+        operator_settings.write_text('sandbox:\n  mode: "off"\n')
+
+        orch, sink = self._watched(frontend)
+        await orch._report_config_restarts(7)
+
+        assert frontend.sent == []
+        assert len(self._alerted(sink)) == 1
+
+    async def test_without_an_alert_target_the_weakening_is_only_logged(
         self, frontend: StubFrontend, operator_settings, monkeypatch, caplog
     ) -> None:
         self._baseline(operator_settings, monkeypatch, "sandbox:\n  mode: jail\n")
@@ -3577,35 +3617,31 @@ class TestConfigRestartNotice:
 
         orch = self._orchestrator(frontend)
         with caplog.at_level("WARNING", logger="claude_on_the_fly.orchestrator"):
-            for _ in range(3):
-                await orch._report_config_restarts(7)
+            await orch._report_config_restarts(7)
 
-        assert len(frontend.sent) == 1
-        body = frontend.sent[0][1].body
-        assert "sandbox.mode: jail -> off" in body
-        assert "already in effect" in body
-        assert "weakened since startup" in caplog.text
+        assert frontend.sent == []
+        assert "sandbox.mode: jail -> off" in caplog.text
 
     async def test_weakening_further_is_reported_again(
         self, frontend: StubFrontend, operator_settings, monkeypatch
     ) -> None:
         self._baseline(operator_settings, monkeypatch, "sandbox:\n  mode: jail\n")
-        orch = self._orchestrator(frontend)
+        orch, sink = self._watched(frontend)
 
         operator_settings.write_text("sandbox:\n  mode: env\n")
         await orch._report_config_restarts(7)
         operator_settings.write_text('sandbox:\n  mode: "off"\n')
         await orch._report_config_restarts(7)
 
-        assert len(frontend.sent) == 2
-        assert "sandbox.mode: jail -> env" in frontend.sent[0][1].body
-        assert "sandbox.mode: jail -> off" in frontend.sent[1][1].body
+        first, second = self._alerted(sink)
+        assert "sandbox.mode: jail -> env" in first
+        assert "sandbox.mode: jail -> off" in second
 
     async def test_reverting_then_weakening_again_is_reported_again(
         self, frontend: StubFrontend, operator_settings, monkeypatch
     ) -> None:
         self._baseline(operator_settings, monkeypatch, "sandbox:\n  mode: jail\n")
-        orch = self._orchestrator(frontend)
+        orch, sink = self._watched(frontend)
 
         operator_settings.write_text('sandbox:\n  mode: "off"\n')
         await orch._report_config_restarts(7)
@@ -3614,20 +3650,20 @@ class TestConfigRestartNotice:
         operator_settings.write_text('sandbox:\n  mode: "off"\n')
         await orch._report_config_restarts(7)
 
-        assert len(frontend.sent) == 2
+        assert len(self._alerted(sink)) == 2
 
     async def test_a_background_turn_does_not_report_or_swallow_it(
         self,
-        orch: Orchestrator,
         frontend: StubFrontend,
         operator_settings,
         monkeypatch,
         tmp_path: Path,
     ) -> None:
-        """The notice belongs in a conversation somebody is in; a background
-        compaction must neither send it nor mark it reported."""
+        """A background compaction must neither send the notice nor mark it
+        reported."""
         self._baseline(operator_settings, monkeypatch, "permissions:\n  mode: ask\n")
         operator_settings.write_text('permissions:\n  mode: "off"\n')
+        orch, sink = self._watched(frontend)
         orch._background.add(1)
         compact = AsyncMock(
             return_value=Compaction(ok=True, pre_tokens=1, conversation_tokens_after=1)
@@ -3640,17 +3676,18 @@ class TestConfigRestartNotice:
             mock_agent.ATTACHMENT_PLATFORMS = ()
             await orch._process(1, Turn("", compact=True, background=True))
 
-        assert frontend.sent == []
+        assert self._alerted(sink) == []
         assert orch._weakening_reported == ()
         await orch._report_config_restarts(7)
-        assert len(frontend.sent) == 1
-        assert "permissions.mode: ask -> off" in frontend.sent[0][1].body
+        (body,) = self._alerted(sink)
+        assert "permissions.mode: ask -> off" in body
 
     async def test_restart_and_weakening_notices_coexist(
         self, frontend: StubFrontend, operator_settings, monkeypatch
     ) -> None:
-        """One edit can do both; the opposite-tense notices de-duplicate
-        independently and neither swallows the other."""
+        """One edit can do both; they de-duplicate independently. The restart
+        notice stays in the conversation, the weakening goes to the alert
+        target."""
         self._baseline(
             operator_settings,
             monkeypatch,
@@ -3660,19 +3697,15 @@ class TestConfigRestartNotice:
             'broker:\n  privsep: legacy\nsandbox:\n  mode: "off"\n'
         )
 
-        orch = self._orchestrator(frontend)
+        orch, sink = self._watched(frontend)
         await orch._report_config_restarts(7)
         await orch._report_config_restarts(7)
 
-        assert len(frontend.sent) == 2
-        bodies = [sent[1].body for sent in frontend.sent]
-        assert any(
-            "broker.privsep" in body and "needs a restart" in body for body in bodies
-        )
-        assert any(
-            "sandbox.mode: jail -> off" in body and "already in effect" in body
-            for body in bodies
-        )
+        (restart,) = [sent[1].body for sent in frontend.sent]
+        assert "broker.privsep" in restart and "needs a restart" in restart
+        (weakening,) = self._alerted(sink)
+        assert "sandbox.mode: jail -> off" in weakening
+        assert "already in effect" in weakening
 
 
 def test_settings_summary_includes_the_frontends_own_fields(monkeypatch, caplog):

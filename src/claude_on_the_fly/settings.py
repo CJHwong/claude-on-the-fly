@@ -1378,6 +1378,8 @@ _WEAKENING_RANKED: dict[str, tuple[dict[str, int], str]] = {
     "security.output_sanitize": ({"off": 0, "on": 1}, "on"),
     "policy.mode": ({"off": 0, "observe": 1, "enforce": 2}, "observe"),
     "broker.scope_enforce": ({"off": -1, "warn": 0, "enforce": 1}, "enforce"),
+    # An unlisted bot that tags the agent: allow admits it at once.
+    "slack.unlisted_bots": ({"allow": 0, "ask": 1, "drop": 2}, "ask"),
 }
 
 # Booleans that guard a boundary, all defaulting on (in the reader or the
@@ -1397,12 +1399,21 @@ _WEAKENING_SETS: dict[str, str | None] = {
     "sandbox.extra_paths": ":",
     "sandbox.write_paths": ":",
     "slack.allowed_senders": ",",
+    # An approver can widen permissions at runtime from a card.
+    "slack.approvers": ",",
+    "telegram.approvers": ",",
+}
+
+# Sets that widen by shrinking: removing an id lets a blocked sender back in.
+_WEAKENING_SHRINKING_SETS: dict[str, str | None] = {
+    "slack.blocked_senders": ",",
 }
 
 _WEAKENING_PATHS = (
     *_WEAKENING_RANKED,
     *_WEAKENING_BOOLEANS,
     *_WEAKENING_SETS,
+    *_WEAKENING_SHRINKING_SETS,
     "commands.tools",
 )
 
@@ -1467,7 +1478,7 @@ def _weakening_set(path: str, raw: object) -> set[str]:
     but not canonicalised further -- `evil.example.` beside a baseline
     `evil.example` reports as an addition, failing toward a notice.
     """
-    sep = _WEAKENING_SETS[path]
+    sep = {**_WEAKENING_SETS, **_WEAKENING_SHRINKING_SETS}[path]
     if isinstance(raw, list):
         items = [str(item).strip() for item in raw]
     elif isinstance(raw, str) and sep:
@@ -1655,6 +1666,13 @@ def check_weakening() -> tuple[str, ...]:
                 path, _STARTUP_VALUES[path]
             )
             weakened.extend(f"{path}: +{item}" for item in sorted(added))
+        for path in _WEAKENING_SHRINKING_SETS:
+            if path not in current:
+                continue
+            removed = _weakening_set(path, _STARTUP_VALUES[path]) - _weakening_set(
+                path, current[path]
+            )
+            weakened.extend(f"{path}: -{item}" for item in sorted(removed))
         if "commands.tools" in current:
             before_tools = _weakening_tools(_STARTUP_VALUES["commands.tools"])
             after_tools = _weakening_tools(current["commands.tools"])
