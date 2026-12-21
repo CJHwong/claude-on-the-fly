@@ -1835,6 +1835,7 @@ class CronDaemon:
         self._stop = asyncio.Event()
         self._command_tasks: set[asyncio.Task] = set()
         self._shell_brokers: JobBrokers | None = None
+        self._weakening_reported: tuple[str, ...] = ()
 
     @contextlib.asynccontextmanager
     async def shell_services(self) -> AsyncIterator[None]:
@@ -2005,6 +2006,7 @@ class CronDaemon:
             if self._stop.is_set():
                 break
             self._maybe_reload()
+            await self._report_weakening()
             await self._drain_triggers()
             now = datetime.now()
             for state in list(self._state.values()):
@@ -2239,6 +2241,43 @@ class CronDaemon:
             )
         except Exception:
             logger.exception("cron: could not alert the missed fires")
+
+    async def _report_weakening(self) -> None:
+        """Alert a live weakening of config.yaml, once per distinct set.
+
+        Checked every tick, so the operator hears within a minute whether or
+        not anyone chats. The weakened value is already in effect: every
+        reader re-reads the file, and saving it was enough. This is the only
+        checker; all daemons read one config.yaml, so one report covers them.
+        Reverting the edit clears the report, so a later weakening alerts
+        again. With no alert target it is a log line only.
+        """
+        weakened = settings.check_weakening()
+        if weakened == self._weakening_reported:
+            return
+        self._weakening_reported = weakened
+        if not weakened:
+            return
+        logger.warning(
+            "settings: weakened since startup in %s: %s",
+            settings.operator_settings(),
+            "; ".join(weakened),
+        )
+        if self._alert_sink is None:
+            return
+        text = (
+            f"Config change weakened live settings: {'; '.join(weakened)}. "
+            "Unlike a restart-required change, this is already in effect: "
+            "chat turns and scheduled work run the weaker value now, no restart "
+            f"needed. Edit {settings.FILENAME} back to restore the startup posture."
+        )
+        try:
+            await self._alert_sink.alert(
+                {"kind": "daemon", "entry": "claude-cron config weakened"},
+                Result(ok=False, text=text),
+            )
+        except Exception:
+            logger.exception("cron: could not alert the config weakening")
 
     # --- firing ---
 
