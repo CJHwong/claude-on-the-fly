@@ -149,7 +149,8 @@ in the entry's log as they always did. Both settings need a restart of
 ## Catching up after a stop
 
 When `claude-cron` starts, it logs and alerts every fire it missed while it was
-stopped. To also run an entry once after a stop, give it a window:
+stopped. A fire missed by less than a minute, as in a quick restart, runs late instead
+and sends no alert. To also run an entry once after a stop, give it a window:
 
 ```yaml
   - name: release-notes

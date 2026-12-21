@@ -109,7 +109,9 @@ another process, and two writers of one file lose updates.
 
 `_catch_up_missed` runs once in `run`, after the first `reload`, not on later
 reloads. For each entry it counts the occurrences between the record and now, logs
-one line per entry, and sends one alert for the whole start. An entry with `catch_up`
+one line per entry, and sends one alert for the whole start. An entry whose only miss
+is under `LATE_FIRE_GRACE` (60 s) old fires late instead, with no line and no alert:
+a restart that crosses a due minute must not page anyone. An entry with `catch_up`
 fires once for its latest miss when that miss is inside the window. A missing record,
 an unreadable one, or one written for a different expression records now and replays
 nothing. The count stops at `MAX_MISSED_COUNT`; the latest occurrence stays exact.
