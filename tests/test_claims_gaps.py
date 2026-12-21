@@ -139,9 +139,20 @@ def test_root_swapped_for_a_symlink_after_construction_is_refused(
     assert not (real / "c3.md").exists()
 
 
+@pytest.fixture
+def permissive_umask():
+    """The tightening cases are about a loose directory. A fresh one is
+    loose only under a permissive umask: under 077, which
+    scripts/verify-macos.sh sets, the store's mkdir is already 700 and
+    there is nothing to tighten or log."""
+    previous = os.umask(0o022)
+    yield
+    os.umask(previous)
+
+
 @pytest.mark.parametrize("existing", [True, False])
 def test_permission_tightening_failure_is_logged_not_raised(
-    tmp_path, monkeypatch, caplog, existing
+    tmp_path, monkeypatch, caplog, existing, permissive_umask
 ) -> None:
     root = tmp_path / "claims"
     if existing:
