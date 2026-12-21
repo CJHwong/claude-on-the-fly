@@ -103,6 +103,11 @@ _RUNNING_ITEM = "@running"
 # Most missed occurrences counted for one entry. An every-minute entry stopped for
 # a week has ten thousand; past this the count shows as "10000+".
 MAX_MISSED_COUNT = 10_000
+# A start this soon after an entry's only missed fire runs that fire late, with
+# no alert. A restart takes seconds, and one that crosses a due minute is a late
+# wake-up, which the schedule loop already fires late. On maoao, 2026-12-21,
+# every such restart posted a "failed" alert for an every-minute entry.
+LATE_FIRE_GRACE = timedelta(seconds=60)
 # What a run receives as the time its fire was scheduled for: the Liquid variable
 # in a prompt, this environment variable for a command or a producer.
 SCHEDULED_AT_ENV = "COTF_SCHEDULED_AT"
@@ -2259,6 +2264,11 @@ class CronDaemon:
         count, latest = missed_fires(entry.cron, last, now)
         if latest is None:
             return None, False
+        if count == 1 and now - latest < LATE_FIRE_GRACE:
+            logger.info("cron: firing %s late for %s", entry.name, _stamp(latest))
+            self._record_schedule(entry, latest)
+            await self._fire(entry, latest)
+            return None, True
         shown = f"{count}" if count < MAX_MISSED_COUNT else f"{count}+"
         logger.warning(
             "cron: missed %s x%s (last %s)", entry.name, shown, _stamp(latest)
@@ -2328,10 +2338,15 @@ class CronDaemon:
         """One alert for every entry this start found missed. Guarded like the rest."""
         if self._alert_sink is None:
             return
-        text = "missed scheduled fires while stopped:\n" + "\n".join(lines)
+        text = "\n".join(lines)
         try:
             await self._alert_sink.alert(
-                {"kind": "daemon", "entry": "claude-cron"}, Result(ok=False, text=text)
+                {
+                    "kind": "daemon",
+                    "entry": "cotf-cron missed fires",
+                    "headline": "cotf-cron: missed fires while stopped",
+                },
+                Result(ok=False, text=text),
             )
         except Exception:
             logger.exception("cron: could not alert the missed fires")

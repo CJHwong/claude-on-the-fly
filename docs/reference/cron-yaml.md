@@ -82,11 +82,16 @@ ignore queue fields they do not recognize.
 ## Missed fires
 
 The daemon records each scheduled fire of a `cron` entry. On start it counts the fires
-that came due while it was stopped:
+that came due while it was stopped.
+
+If an entry's only missed fire is less than 60 seconds old, the entry fires once, late,
+for that time, and nothing is logged as missed or alerted. A restart takes seconds, and
+one that crosses a due minute is a late fire, not an outage. Otherwise:
 
 1. Each entry that missed fires logs `cron: missed <name> xN (last <time>)`.
-2. The start sends one alert to the configured alert channel. The alert lists every
-   entry that missed fires.
+2. The start sends one alert to the configured alert channel, headed
+   `cotf-cron: missed fires while stopped`. The alert lists every entry that missed
+   fires.
 3. If the entry has `catch_up` and its latest miss is inside that window, the entry
    fires once, for the latest missed time only. An entry that missed several fires
    still runs once.

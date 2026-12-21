@@ -2861,7 +2861,11 @@ class TestMissedFires:
         )
         assert len(sink.calls) == 1
         origin, result = sink.calls[0]
-        assert origin == {"kind": "daemon", "entry": "claude-cron"}
+        assert origin == {
+            "kind": "daemon",
+            "entry": "cotf-cron missed fires",
+            "headline": "cotf-cron: missed fires while stopped",
+        }
         assert "a x5 (last 2026-01-01T14:00:00), caught up once" in result.text
 
     async def test_a_miss_older_than_the_window_logs_and_alerts_but_does_not_fire(
@@ -2907,18 +2911,61 @@ class TestMissedFires:
 
         assert sink.calls == []
 
-    async def test_a_fire_due_exactly_at_the_start_counts_once(
+    async def test_a_fire_due_exactly_at_the_start_runs_once_late(
         self, tmp_path: Path
     ) -> None:
         # The schedule starts strictly after the start time, so a fire due at
-        # exactly that time belongs to the catch-up, counted once.
+        # exactly that time belongs to the catch-up, which runs it once.
         sink = _RecordingAlertSink()
-        cron, _queue = _missed_daemon(tmp_path, _hourly(), sink)
+        cron, queue = _missed_daemon(tmp_path, _hourly(), sink)
         cron._record_schedule(cron._state["a"].entry, datetime(2026, 1, 1, 9, 0))
 
         await cron._catch_up_missed(datetime(2026, 1, 1, 10, 0))
 
+        assert len(queue.jobs) == 1
+        assert sink.calls == []
+
+    async def test_a_restart_across_a_due_minute_runs_it_late_without_an_alert(
+        self, tmp_path: Path
+    ) -> None:
+        """maoao, 2026-12-21: a 5 s restart at 21:25:5x crossed the 21:26 fire of
+        two entries, and every such restart posted ":x: claude-cron failed"."""
+        sink = _RecordingAlertSink()
+        cron, queue = _missed_daemon(tmp_path, _hourly(), sink)
+        cron._record_schedule(cron._state["a"].entry, datetime(2026, 1, 1, 9, 0))
+
+        await cron._catch_up_missed(datetime(2026, 1, 1, 10, 0, 6))
+
+        missed = datetime(2026, 1, 1, 10, 0).astimezone().isoformat()
+        assert [job.prompt for job in queue.jobs] == [f"run for {missed}"]
+        assert sink.calls == []
+        assert cron._last_scheduled(cron._state["a"].entry) == datetime(
+            2026, 1, 1, 10, 0
+        )
+
+    async def test_a_miss_older_than_a_minute_still_alerts(
+        self, tmp_path: Path
+    ) -> None:
+        sink = _RecordingAlertSink()
+        cron, queue = _missed_daemon(tmp_path, _hourly(), sink)
+        cron._record_schedule(cron._state["a"].entry, datetime(2026, 1, 1, 9, 0))
+
+        await cron._catch_up_missed(datetime(2026, 1, 1, 10, 1, 1))
+
+        assert queue.jobs == []
         assert "a x1 (last 2026-01-01T10:00:00)" in sink.calls[0][1].text
+
+    async def test_two_recent_misses_still_alert(self, tmp_path: Path) -> None:
+        """Two misses mean the daemon was down for at least a whole interval."""
+        sink = _RecordingAlertSink()
+        entry = {**_hourly(), "cron": "* * * * *"}
+        cron, queue = _missed_daemon(tmp_path, entry, sink)
+        cron._record_schedule(cron._state["a"].entry, datetime(2026, 1, 1, 9, 0))
+
+        await cron._catch_up_missed(datetime(2026, 1, 1, 9, 2, 5))
+
+        assert queue.jobs == []
+        assert "a x2 (last 2026-01-01T09:02:00)" in sink.calls[0][1].text
 
     def test_every_fire_is_missed_or_scheduled_never_both(self) -> None:
         after = datetime(2026, 1, 1, 9, 0)
