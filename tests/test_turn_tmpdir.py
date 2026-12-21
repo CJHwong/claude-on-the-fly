@@ -466,3 +466,95 @@ def test_the_sweep_stops_before_removing_when_asked(sweep_root):
         14, apply=True, stopping=lambda: next(answers)
     ) == (0, 0)
     assert entry.exists()
+
+
+# --- a turn that starts while the sweep runs --------------------------------
+
+
+def _turn_starts_after_the_walk(monkeypatch, *, then=None):
+    """Wrap the tree walk: the first walk (the age check) returns the old
+    age, then a turn touches the marker, as `ensure_turn_tmpdir` does at the
+    start of a turn. `then` runs on the second walk, after the set-aside."""
+    real = sandbox._turn_tmp_tree
+    walks = []
+
+    def walk(path):
+        result = real(path)
+        walks.append(path)
+        if len(walks) == 1:
+            os.utime(path / sandbox._TURN_TMP_MARKER)
+        elif then is not None:
+            then()
+        return result if len(walks) == 1 else real(path)
+
+    monkeypatch.setattr(sandbox, "_turn_tmp_tree", walk)
+    return walks
+
+
+def test_a_turn_starting_during_the_sweep_keeps_its_directory(sweep_root, monkeypatch):
+    entry = _entry(sweep_root)
+    _turn_starts_after_the_walk(monkeypatch)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert (entry / "deep" / "file").read_bytes() == b"x" * 10
+    assert [p.name for p in sweep_root.iterdir()] == [entry.name]
+
+
+def test_a_turn_that_recreates_the_path_keeps_its_new_directory(
+    sweep_root, monkeypatch
+):
+    """The old directory is set aside first; a turn starting then makes a
+    fresh one at the same path, and only the old one is removed."""
+    entry = _entry(sweep_root)
+    real = sandbox._turn_tmp_tree
+    walks = []
+
+    def walk(path):
+        walks.append(path)
+        if len(walks) == 2:
+            entry.mkdir(mode=0o700)  # the new turn's ensure_turn_tmpdir
+        return real(path)
+
+    monkeypatch.setattr(sandbox, "_turn_tmp_tree", walk)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (1, 10)
+    assert entry.is_dir() and not any(entry.iterdir())
+    assert [p.name for p in sweep_root.iterdir()] == [entry.name]
+
+
+def test_a_fresh_directory_that_cannot_go_back_is_kept_aside(
+    sweep_root, monkeypatch, caplog
+):
+    entry = _entry(sweep_root)
+    _turn_starts_after_the_walk(monkeypatch, then=lambda: entry.mkdir(mode=0o700))
+    with caplog.at_level("WARNING", logger="claude_on_the_fly.sandbox"):
+        assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    aside = sweep_root / f".cotf-sweep-{entry.name}"
+    assert (aside / "deep" / "file").read_bytes() == b"x" * 10
+    assert "kept aside" in caplog.text
+
+
+def test_a_leftover_set_aside_directory_skips_the_entry(sweep_root, caplog):
+    entry = _entry(sweep_root)
+    leftover = sweep_root / f".cotf-sweep-{entry.name}"
+    (leftover / "old").mkdir(parents=True)
+    with caplog.at_level("WARNING", logger="claude_on_the_fly.sandbox"):
+        assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert entry.exists() and leftover.exists()
+    assert "skipping" in caplog.text
+
+
+def test_an_aside_directory_it_cannot_reread_goes_back(sweep_root, monkeypatch, caplog):
+    entry = _entry(sweep_root)
+    real = sandbox._turn_tmp_tree
+    walks = []
+
+    def walk(path):
+        walks.append(path)
+        if len(walks) == 2:
+            raise PermissionError("denied")
+        return real(path)
+
+    monkeypatch.setattr(sandbox, "_turn_tmp_tree", walk)
+    with caplog.at_level("WARNING", logger="claude_on_the_fly.sandbox"):
+        assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert (entry / "deep" / "file").exists()
+    assert "cannot re-read" in caplog.text

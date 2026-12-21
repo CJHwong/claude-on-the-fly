@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -929,6 +930,66 @@ def _turn_tmp_tree(entry: Path) -> tuple[float, int]:
     return newest, total
 
 
+def _remove_turn_tmpdir(path: Path, info: os.stat_result, cutoff: float) -> bool:
+    """Remove one turn temp directory judged unused. Whether it was removed.
+
+    The tree walk took time, and a turn may have started since. So the
+    directory is first renamed aside, atomically: a turn that starts after
+    that finds no directory and makes a fresh one. Then its age is read
+    again. A fresh marker means a turn started between the walk and the
+    rename; the directory goes back and stays. If it cannot go back (a new
+    turn already made the path), it is kept aside rather than removed:
+    nothing a turn has just touched is deleted.
+    """
+    try:
+        # The directory judged old must be the one removed, not a
+        # replacement planted meanwhile.
+        again = path.lstat()
+        if (
+            again.st_ino != info.st_ino
+            or again.st_dev != info.st_dev
+            or again.st_uid != info.st_uid
+            or stat.S_IMODE(again.st_mode) != stat.S_IMODE(info.st_mode)
+        ):
+            logger.warning(
+                "sandbox: turn tmpdir sweep skipping %s: "
+                "it changed identity while being judged",
+                path,
+            )
+            return False
+        aside = path.with_name(f".cotf-sweep-{path.name}")
+        os.rename(path, aside)
+    except OSError as exc:
+        logger.warning("sandbox: turn tmpdir sweep skipping %s: %s", path, exc)
+        return False
+    try:
+        newest, _bytes = _turn_tmp_tree(aside)
+    except OSError as exc:
+        newest = time.time()  # unreadable now: treat as fresh, keep it
+        logger.warning("sandbox: turn tmpdir sweep cannot re-read %s: %s", aside, exc)
+    if newest < cutoff:
+        try:
+            shutil.rmtree(aside)
+            return True
+        except OSError as exc:
+            logger.warning("sandbox: turn tmpdir sweep skipping %s: %s", path, exc)
+    try:
+        # rename() would silently replace an empty directory a new turn just
+        # made at the path, so an existing path keeps the old one aside.
+        if os.path.lexists(path):
+            raise FileExistsError(errno.EEXIST, "a new turn made the path", str(path))
+        os.rename(aside, path)
+    except OSError as exc:
+        logger.warning(
+            "sandbox: turn tmpdir %s was used during the sweep and is kept "
+            "aside at %s: %s",
+            path,
+            aside,
+            exc,
+        )
+    return False
+
+
 def sweep_turn_tmpdirs(
     days: int,
     *,
@@ -1003,25 +1064,7 @@ def sweep_turn_tmpdirs(
         if apply:
             if stopping and stopping():
                 break
-            try:
-                # The tree walk took time; the directory judged old must be
-                # the one removed, not a replacement planted meanwhile.
-                again = path.lstat()
-                if (
-                    again.st_ino != info.st_ino
-                    or again.st_dev != info.st_dev
-                    or again.st_uid != info.st_uid
-                    or stat.S_IMODE(again.st_mode) != stat.S_IMODE(info.st_mode)
-                ):
-                    logger.warning(
-                        "sandbox: turn tmpdir sweep skipping %s: "
-                        "it changed identity while being judged",
-                        path,
-                    )
-                    continue
-                shutil.rmtree(path)
-            except OSError as exc:
-                logger.warning("sandbox: turn tmpdir sweep skipping %s: %s", path, exc)
+            if not _remove_turn_tmpdir(path, info, cutoff):
                 continue
         removed += 1
         size += entry_bytes
