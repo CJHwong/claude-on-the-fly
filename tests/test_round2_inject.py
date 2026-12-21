@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -345,12 +348,45 @@ def test_g6_deep_json_skipped_not_crash(tmp_path):
     assert (tmp_path / "jobs" / "failed" / "050-poison.json").exists()
 
 
+@contextmanager
+def _gc_paused() -> Iterator[None]:
+    gc.collect()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
+
+
+def test_g6_no_collection_runs_at_the_bottom_of_a_deep_parse():
+    # The YAML parse recurses to the interpreter's limit. A collection that
+    # fires there runs earlier tests' finalizers with no stack left, and
+    # pytest's unraisable hook then fails this test with RecursionError
+    # (CI, 2026-12-20). So old garbage is drained first and none is
+    # collected while the parse is deep.
+    finalized: list[str] = []
+
+    class Cycle:
+        peer: object
+
+        def __del__(self):
+            finalized.append("collected")
+
+    first, second = Cycle(), Cycle()
+    first.peer, second.peer = second, first
+    del first, second
+    with _gc_paused():
+        assert finalized == ["collected", "collected"]
+        assert not gc.isenabled()
+    assert gc.isenabled()
+
+
 def test_g6_deep_yaml_is_value_error(tmp_path):
     path = tmp_path / "cron.yaml"
     path.write_text("entries: " + "[" * 3000 + "]" * 3000 + "\n")
-    with pytest.raises(ValueError):
+    with _gc_paused(), pytest.raises(ValueError):
         cron.load_config(path)
-    with pytest.raises(ValueError):
+    with _gc_paused(), pytest.raises(ValueError):
         settings.load_yaml_no_duplicates("a: " + "[" * 3000 + "]" * 3000)
 
 
