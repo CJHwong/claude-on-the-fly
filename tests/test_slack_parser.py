@@ -1269,6 +1269,30 @@ class TestIngestEventTrustedBot:
         fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
         lookup.assert_not_awaited()
 
+    async def test_an_untrusted_bot_that_mentions_us_is_dropped_at_info(self, caplog):
+        # A bot that tags the agent addressed it on purpose. Its drop stays
+        # a drop, but at INFO: a DEBUG-only drop is why Yujin's 12-20
+        # question left no trace in the deployed log.
+        fe = _make_frontend()
+        self._users_info(fe, is_bot=True, deleted=False)
+        with caplog.at_level("INFO", logger="claude_on_the_fly.slack"):
+            await fe._ingest_event(self._personal_app_post())
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+        assert "skipped: untrusted" in caplog.text
+        assert "bot_id=B_PERSONAL_APP" in caplog.text
+
+    async def test_an_untrusted_bot_that_does_not_mention_us_stays_at_debug(
+        self, caplog
+    ):
+        # Routine bot traffic (88 posts a day on one install) stays out of
+        # the INFO log.
+        fe = _make_frontend()
+        self._users_info(fe, is_bot=True, deleted=False)
+        with caplog.at_level("INFO", logger="claude_on_the_fly.slack"):
+            await fe._ingest_event(self._personal_app_post(text="deploy finished"))
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+        assert "skipped: untrusted" not in caplog.text
+
     async def test_bot_message_skipped_when_no_bots_allowlisted(self):
         fe = _make_frontend()  # default: no allowed_bot_ids
         await fe._ingest_event(_bot_event())

@@ -4321,7 +4321,11 @@ class SlackFrontend(Frontend):
                 self._skip(False, "bot subtype=%s bot_id=%s", subtype, bot_id)
                 return
             if not is_trusted_bot:
-                self._skip(False, "untrusted %s bot_id=%s", subtype, bot_id)
+                # A bot that tags us addressed us on purpose: its drop goes to
+                # INFO so someone can trace "it never answered". The rest of
+                # bot traffic is routine and stays at DEBUG.
+                tags_us = f"<@{self._user_id}>" in str(event.get("text") or "")
+                self._skip(tags_us, "untrusted %s bot_id=%s", subtype, bot_id)
                 return
         elif subtype and subtype not in _ALLOWED_SUBTYPES:
             self._skip(False, "subtype=%s", subtype)
