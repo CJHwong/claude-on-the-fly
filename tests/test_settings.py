@@ -627,6 +627,168 @@ def test_reordering_a_section_is_not_a_change(operator_settings):
     assert settings.check_reload() == ()
 
 
+# --- live weakening since startup ---
+
+_WEAKENING_ENV = (
+    "COTF_SANDBOX",
+    "COTF_SANDBOX_EGRESS",
+    "COTF_SANDBOX_FS",
+    "COTF_SANDBOX_EXTRA_PATHS",
+    "COTF_SANDBOX_WRITE_PATHS",
+    "COTF_SANDBOX_BROKER_ONLY_LOOPBACK",
+    "COTF_SANDBOX_SCOPE_SESSIONS",
+    "COTF_SANDBOX_STRICT_NAMESPACES",
+    "COTF_TAINT",
+    "COTF_STRICT_CONFIG",
+    "COTF_OUTPUT_SANITIZE",
+    "COTF_POLICY_MODE",
+    "COTF_BROKER_ROUTE_SCOPE",
+    "COTF_JOBS_REQUIRE_SIGNED",
+    "SLACK_ALLOWED_SENDER_IDS",
+)
+
+
+def _clear_weakening_env(monkeypatch):
+    for var in _WEAKENING_ENV:
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        (
+            "sandbox:\n  mode: jail\n",
+            'sandbox:\n  mode: "off"\n',
+            ("sandbox.mode: jail -> off",),
+        ),
+        (
+            "permissions:\n  mode: ask\n",
+            'permissions:\n  mode: "off"\n',
+            ("permissions.mode: ask -> off",),
+        ),
+        (
+            "security:\n  taint: enforce\n",
+            "security:\n  taint: warn\n",
+            ("security.taint: enforce -> warn",),
+        ),
+        (
+            "egress:\n  allow: [a.example]\n",
+            "egress:\n  allow: [a.example, evil.example]\n",
+            ("egress.allow: +evil.example",),
+        ),
+        (
+            "commands:\n  tools: []\n",
+            "commands:\n  tools:\n    - name: newtool\n      allow: [read]\n",
+            ("commands.tools: +newtool",),
+        ),
+        (
+            "commands:\n  tools:\n    - name: gh\n      allow: [pr list]\n",
+            "commands:\n  tools:\n    - name: gh\n      allow: [pr list, api]\n",
+            ("commands.tools: gh definition changed",),
+        ),
+        (
+            "jobs:\n  require_signed: true\n",
+            "jobs:\n  require_signed: false\n",
+            ("jobs.require_signed: true -> false",),
+        ),
+        (
+            "slack:\n  allowed_senders: [U1]\n",
+            'slack:\n  allowed_senders: [U1, "*"]\n',
+            ("slack.allowed_senders: +*",),
+        ),
+        (
+            'sandbox:\n  egress: "off"\n',
+            "sandbox:\n  egress: open\n",
+            ("sandbox.egress: off -> open",),
+        ),
+    ],
+)
+def test_check_weakening_names_the_move(
+    operator_settings, monkeypatch, before, after, expected
+):
+    _clear_weakening_env(monkeypatch)
+    operator_settings.write_text(before)
+    settings.check_operator_settings()
+    operator_settings.write_text(after)
+    assert settings.check_weakening() == expected
+    # Parallel to check_reload, never merged into it: a live weakening is
+    # not a restart-required change.
+    assert settings.check_reload() == ()
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ('sandbox:\n  mode: "off"\n', "sandbox:\n  mode: jail\n"),
+        ("security:\n  taint: warn\n", "security:\n  taint: enforce\n"),
+        ('permissions:\n  mode: "off"\n', "permissions:\n  mode: ask\n"),
+        (
+            "egress:\n  allow: [a.example, b.example]\n",
+            "egress:\n  allow: [a.example]\n",
+        ),
+        # Removing the operator allowlist entirely: the bundled hosts were
+        # always in the effective set, so they are not additions.
+        ("egress:\n  allow: [evil.example]\n", "# nothing\n"),
+        ("sandbox:\n  mode: jail\n", "sandbox:\n  mode: jail\n"),
+    ],
+)
+def test_check_weakening_is_quiet_when_nothing_weakened(
+    operator_settings, monkeypatch, before, after
+):
+    _clear_weakening_env(monkeypatch)
+    operator_settings.write_text(before)
+    settings.check_operator_settings()
+    operator_settings.write_text(after)
+    assert settings.check_weakening() == ()
+
+
+def test_check_weakening_is_quiet_before_a_baseline_exists(
+    operator_settings, monkeypatch
+):
+    _clear_weakening_env(monkeypatch)
+    operator_settings.write_text('sandbox:\n  mode: "off"\n')
+    assert settings.check_weakening() == ()
+
+
+def test_check_weakening_clears_when_the_edit_is_reverted(
+    operator_settings, monkeypatch
+):
+    _clear_weakening_env(monkeypatch)
+    operator_settings.write_text("sandbox:\n  mode: jail\n")
+    settings.check_operator_settings()
+    operator_settings.write_text('sandbox:\n  mode: "off"\n')
+    assert settings.check_weakening() == ("sandbox.mode: jail -> off",)
+    operator_settings.write_text("sandbox:\n  mode: jail\n")
+    assert settings.check_weakening() == ()
+
+
+def test_check_weakening_ignores_an_edit_an_env_override_masks(
+    operator_settings, monkeypatch
+):
+    """The legacy variable wins over the file, so the file edit is not in
+    effect and must not be reported as a weakening."""
+    _clear_weakening_env(monkeypatch)
+    monkeypatch.setenv("COTF_SANDBOX", "jail")
+    operator_settings.write_text("sandbox:\n  mode: jail\n")
+    settings.check_operator_settings()
+    operator_settings.write_text('sandbox:\n  mode: "off"\n')
+    assert settings.check_weakening() == ()
+
+
+def test_check_weakening_survives_an_unreadable_config(
+    operator_settings, monkeypatch, caplog
+):
+    """A broken file must not raise into the turn that asked; under enforce
+    the turn's own readers refuse it, and this report claims nothing."""
+    _clear_weakening_env(monkeypatch)
+    operator_settings.write_text("sandbox:\n  mode: jail\n")
+    settings.check_operator_settings()
+    operator_settings.write_text("sandbox: [unclosed\n")
+    with caplog.at_level("WARNING", logger="claude_on_the_fly.settings"):
+        assert settings.check_weakening() == ()
+    assert "could not check for weakened settings" in caplog.text
+
+
 # --- where it lives ---
 
 

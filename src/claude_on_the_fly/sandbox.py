@@ -32,8 +32,10 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Iterable, Iterator
-from contextvars import ContextVar, Token
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, Token, copy_context
+from functools import partial
 from pathlib import Path
 from typing import TypedDict
 
@@ -830,6 +832,11 @@ def validated_tmpdir() -> Path:
 # mounts a private tmpfs on /tmp for every turn.
 _TURN_TMP_ROOT = Path("/private/tmp")
 _TURN_TMPDIR_RE = re.compile(r"/private/tmp/cotf-[0-9a-f]{12}/?")
+_TURN_TMP_NAME_RE = re.compile(r"cotf-[0-9a-f]{12}")
+# Written by `ensure_turn_tmpdir` and touched on every turn, like the scratch
+# marker: it is how the retention sweep knows when a chat last used its temp
+# directory even when the turn wrote nothing else there.
+_TURN_TMP_MARKER = ".cotf-turn-tmp"
 
 
 def turn_tmpdir(workspace: Path) -> Path:
@@ -868,7 +875,157 @@ def ensure_turn_tmpdir(workspace: Path) -> Path:
         )
     if stat.S_IMODE(info.st_mode) != 0o700:
         os.chmod(path, 0o700)
+    # Mark this turn's use for the retention sweep. O_NOFOLLOW: a marker
+    # planted as a link (the directory is agent-writable inside the jail)
+    # would have the daemon touch wherever it points, and a directory or
+    # another user's file there is not ours to claim. Refuse, like the
+    # directory itself.
+    marker = path / _TURN_TMP_MARKER
+    try:
+        fd = os.open(
+            marker,
+            os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            0o600,
+        )
+    except OSError as exc:
+        raise SandboxBoundaryError(
+            f"sandbox: {marker} is not a marker this daemon can open ({exc}); "
+            f"refusing to use {path} as this chat's TMPDIR. "
+            "Remove it and retry."
+        ) from exc
+    try:
+        marker_info = os.fstat(fd)
+        if not stat.S_ISREG(marker_info.st_mode) or marker_info.st_uid != os.getuid():
+            raise SandboxBoundaryError(
+                f"sandbox: {marker} is not a regular file owned by this "
+                f"daemon; refusing to use {path} as this chat's TMPDIR. "
+                "Remove it and retry."
+            )
+        os.utime(fd)
+    finally:
+        os.close(fd)
     return path
+
+
+def _turn_tmp_tree(entry: Path) -> tuple[float, int]:
+    """The latest mtime anywhere in `entry`, links not followed, and its bytes.
+
+    Raises on a directory it cannot list: a tree it cannot see whole is not
+    one the sweep may judge old, and `rmtree` would fail partway through it.
+    """
+    newest = entry.lstat().st_mtime
+    total = 0
+    stack = [entry]
+    while stack:
+        here = stack.pop()
+        with os.scandir(here) as listing:
+            for child in listing:
+                info = child.stat(follow_symlinks=False)
+                newest = max(newest, info.st_mtime)
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+                elif stat.S_ISDIR(info.st_mode):
+                    stack.append(Path(child.path))
+    return newest, total
+
+
+def sweep_turn_tmpdirs(
+    days: int,
+    *,
+    apply: bool = False,
+    stopping: Callable[[], bool] | None = None,
+) -> tuple[int, int]:
+    """Count (or remove) turn temp directories unused for `days`.
+
+    The macOS half of the scratch retention sweep, which cron runs it
+    beside: `/private/tmp/cotf-<hash>` is per chat and kept between turns,
+    so without a sweep every chat that ever ran leaves one behind. Mirrors
+    `scratch.sweep`'s shape -- (directories, bytes in them), dry-run by
+    default, `stopping` honoured between entries.
+
+    Only a directory this daemon could have made is a candidate: the exact
+    name shape, a real directory (never a link), owned by this uid, mode
+    exactly 0700 (`ensure_turn_tmpdir` tightens anything looser, so a loose
+    one is not ours), on the root's own device. Its age is the newest mtime
+    in the tree, marker included; a directory from before the marker
+    existed is judged by the same tree age, so it is swept once it is
+    genuinely old rather than kept forever for lacking a marker. Anything
+    else under the root -- other users' directories, other tools' names --
+    is left alone. Several installs under one uid share the root, so the
+    shortest retention any of them configures is the one that applies.
+    """
+    if days < 1:
+        raise ValueError("Retention days must be positive")
+    if _platform() != "darwin":
+        return 0, 0
+    root = _TURN_TMP_ROOT
+    try:
+        root_info = root.lstat()
+    except FileNotFoundError:
+        return 0, 0
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        raise ValueError(
+            f"{root} is not a real directory; refusing to sweep through it"
+        )
+    if apply and not shutil.rmtree.avoids_symlink_attacks:
+        raise RuntimeError(
+            "shutil.rmtree on this platform follows symlinks; refusing to sweep"
+        )
+    cutoff = time.time() - days * 86400
+    try:
+        with os.scandir(root) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+    except OSError as exc:
+        logger.warning("sandbox: turn tmpdir sweep cannot list %s: %s", root, exc)
+        return 0, 0
+    removed = size = 0
+    for entry in entries:
+        if stopping and stopping():
+            break
+        if not _TURN_TMP_NAME_RE.fullmatch(entry.name):
+            continue
+        path = Path(entry.path)
+        try:
+            info = entry.stat(follow_symlinks=False)
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700
+                or info.st_dev != root_info.st_dev
+            ):
+                continue
+            newest, entry_bytes = _turn_tmp_tree(path)
+        except OSError as exc:
+            logger.warning("sandbox: turn tmpdir sweep skipping %s: %s", path, exc)
+            continue
+        if newest >= cutoff:
+            continue
+        if apply:
+            if stopping and stopping():
+                break
+            try:
+                # The tree walk took time; the directory judged old must be
+                # the one removed, not a replacement planted meanwhile.
+                again = path.lstat()
+                if (
+                    again.st_ino != info.st_ino
+                    or again.st_dev != info.st_dev
+                    or again.st_uid != info.st_uid
+                    or stat.S_IMODE(again.st_mode) != stat.S_IMODE(info.st_mode)
+                ):
+                    logger.warning(
+                        "sandbox: turn tmpdir sweep skipping %s: "
+                        "it changed identity while being judged",
+                        path,
+                    )
+                    continue
+                shutil.rmtree(path)
+            except OSError as exc:
+                logger.warning("sandbox: turn tmpdir sweep skipping %s: %s", path, exc)
+                continue
+        removed += 1
+        size += entry_bytes
+    return removed, size
 
 
 # The sandbox settings a chat turn or a job started with: (mode, egress). A turn
@@ -2724,6 +2881,88 @@ def _data_dir_link_targets() -> list[Path]:
     return targets
 
 
+def _settings_files(claude_dir: Path) -> list[Path]:
+    """The `settings*.json` files in a `.claude` directory, any capitalisation.
+
+    APFS is case-insensitive by default, so `SETTINGS.JSON` *is*
+    `settings.json` to the CLI that reads it, while a case-sensitive glob
+    walked straight past it. Listed and casefolded instead; links are
+    excluded, as the glob version excluded them -- a deny mounted over a
+    link refuses the spawn, and the target is governed by its own grant.
+    """
+    try:
+        with os.scandir(claude_dir) as listing:
+            names = [
+                entry.name
+                for entry in listing
+                if entry.name.casefold().startswith("settings")
+                and entry.name.casefold().endswith(".json")
+                and not entry.is_symlink()
+            ]
+    except OSError:
+        return []
+    return [claude_dir / name for name in sorted(names)]
+
+
+def _protected_matches(
+    here: Path,
+    entries: dict[str, list[os.DirEntry[str]]],
+    name: str,
+    cache: dict[Path, dict[str, list[str]]] | None = None,
+    *,
+    include_links: bool = False,
+) -> list[Path]:
+    """Existing paths under `here` matching protected `name`, any capitalisation.
+
+    `entries` is `_scan_tree`'s listing keyed by casefolded name, so `.GIT`
+    and `.git` sit in one list and both are returned, spelled as they are on
+    disk: on a case-sensitive filesystem they are two directories and both
+    need the deny, on APFS they are one directory and the actual spelling
+    is the one a mount or seatbelt rule must name. A two-part name
+    (`.claude/settings.json`) casefolds its second part against a listing
+    of the actual first directory, so `.Claude/SETTINGS.JSON` matches too.
+    A linked first part is followed, as before -- the candidate through a
+    linked `.claude` was denied by the code this replaces, and narrowing
+    that would open it. `cache` memoises first-directory listings within
+    one `here`, where several protected names share a first part; it is
+    only shared between calls with the same `include_links`.
+
+    `include_links` preserves the two callers' different histories: the
+    workspace scan never denied a protected name that is itself a link
+    (the mount would refuse, and the target is governed by its own
+    grant), while the write-grant scan named every existing candidate,
+    link or not, and let the existence filter judge it. Dropping the
+    grant's linked candidates would silently unprotect them.
+    """
+    first, _, rest = name.partition("/")
+    matches: list[Path] = []
+    for entry in sorted(entries.get(first.casefold(), []), key=lambda e: e.name):
+        if not rest:
+            if include_links or not entry.is_symlink():
+                matches.append(here / entry.name)
+            continue
+        actual = here / entry.name
+        if cache is not None and actual in cache:
+            seconds = cache[actual]
+        else:
+            seconds = {}
+            try:
+                with os.scandir(actual) as listing:
+                    for child in listing:
+                        if include_links or not child.is_symlink():
+                            seconds.setdefault(child.name.casefold(), []).append(
+                                child.name
+                            )
+            except OSError:
+                seconds = {}
+            if cache is not None:
+                cache[actual] = seconds
+        matches += [
+            actual / second for second in sorted(seconds.get(rest.casefold(), []))
+        ]
+    return matches
+
+
 def _write_grant_protected(granted: list[str]) -> list[Path]:
     """The existing protected paths inside `granted`, minus any the operator named.
 
@@ -2733,6 +2972,10 @@ def _write_grant_protected(granted: list[str]) -> list[Path]:
     workspace gets placeholders for absent denies, and an operator's own
     tree must not. Naming a protected path itself in
     `sandbox.write_paths` is the consent that leaves it writable.
+    Protected names match case-insensitively and are returned under their
+    actual spelling (see `_protected_matches`): a grant over a tree holding
+    `sub/.GIT/hooks` protects that hooks directory, not a `.git` that is
+    not there.
     """
     roots = [Path(path) for path in granted]
     candidates = _data_dir_link_targets()
@@ -2741,19 +2984,14 @@ def _write_grant_protected(granted: list[str]) -> list[Path]:
             candidates += [root / name for name in _GRANT_PROTECTED_NAMES]
             continue
         for here, entries in _scan_tree(root):
-            # Only names the listing holds can exist, so the per-name stat that
-            # follows is skipped for the rest. Order is unchanged.
-            candidates += [
-                here / name
-                for name in _GRANT_PROTECTED_NAMES
-                if name.split("/", 1)[0] in entries
-            ]
-            if _real_dir(entries.get(".claude")):
-                candidates += sorted(
-                    path
-                    for path in (here / ".claude").glob("settings*.json")
-                    if not path.is_symlink()
+            cache: dict[Path, dict[str, list[str]]] = {}
+            for name in _GRANT_PROTECTED_NAMES:
+                candidates += _protected_matches(
+                    here, entries, name, cache, include_links=True
                 )
+            for entry in sorted(entries.get(".claude", []), key=lambda e: e.name):
+                if _real_dir(entry):
+                    candidates += _settings_files(here / entry.name)
     protected: list[Path] = []
     for path in candidates:
         if path in roots or path in protected or not path.exists():
@@ -2797,6 +3035,10 @@ _NESTED_SCAN_SLOW_S = 5.0
 _NESTED_SCAN_PRUNED = frozenset(
     {"node_modules", ".venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
 )
+# Pruning casefolds too: on APFS `NODE_MODULES` is `node_modules`, and on a
+# case-sensitive filesystem a tree spelled that way is the same dependency
+# bulk the prune exists to skip.
+_NESTED_SCAN_PRUNED_FOLDED = frozenset(name.casefold() for name in _NESTED_SCAN_PRUNED)
 
 
 def _real_dir(entry: os.DirEntry[str] | None) -> bool:
@@ -2809,27 +3051,46 @@ def _real_dir(entry: os.DirEntry[str] | None) -> bool:
         return False
 
 
-def _scan_tree(root: Path) -> Iterator[tuple[Path, dict[str, os.DirEntry[str]]]]:
-    """Each folder under `root`, top-down, with its entries by name.
+def _scan_tree(
+    root: Path,
+) -> Iterator[tuple[Path, dict[str, list[os.DirEntry[str]]]]]:
+    """Each folder under `root`, top-down, with its entries by casefolded name.
 
     The order is `os.walk`'s: a folder, then each child folder's subtree in
-    listing order. It never follows a link, never enters `.git` or a pruned
-    name, and skips a folder it cannot list, as `os.walk` did.
+    listing order. It never follows a link and skips a folder it cannot
+    list, as `os.walk` did.
+
+    Entries are keyed by casefolded name with every spelling kept, because
+    APFS folds case and a protected name planted as `.GIT` or `.MCP.JSON`
+    is the same file to the tool that later reads it, while on a
+    case-sensitive filesystem `.git` and `.GIT` are two directories that
+    both need protecting -- a dict keyed by folded name alone would keep
+    only one. Descent prunes the folded pruned names, and never enters an
+    exact `.git`: its hooks and config are denied from the parent, and
+    walking it would spend the scan inside repository internals. A folded
+    variant (`.GIT`) *is* entered, for the opposite reason: it is denied
+    from the parent too, but only entering it finds a real repository
+    nested in its `modules/`, whose hooks the parent's deny does not name.
     """
     stack = [root]
     while stack:
         here = stack.pop()
         try:
             with os.scandir(here) as listing:
-                entries = {entry.name: entry for entry in listing}
+                listed = list(listing)
         except OSError:
             continue
+        entries: dict[str, list[os.DirEntry[str]]] = {}
+        children: list[Path] = []
+        for entry in listed:
+            entries.setdefault(entry.name.casefold(), []).append(entry)
+            if (
+                entry.name.casefold() not in _NESTED_SCAN_PRUNED_FOLDED
+                and entry.name != ".git"
+                and _real_dir(entry)
+            ):
+                children.append(here / entry.name)
         yield here, entries
-        children = [
-            here / name
-            for name, entry in entries.items()
-            if name not in _NESTED_SCAN_PRUNED and name != ".git" and _real_dir(entry)
-        ]
         stack.extend(reversed(children))
 
 
@@ -2838,28 +3099,43 @@ def _entry_exists(entry: os.DirEntry[str]) -> bool:
     return not entry.is_symlink() or os.path.exists(entry.path)
 
 
-def _listed_and_real(
-    here: Path, entries: dict[str, os.DirEntry[str]], name: str
-) -> bool:
-    """Whether `here / name` exists and is not itself a link.
+def _git_child_denies(git_dir: Path) -> tuple[list[Path], list[Path]]:
+    """(write_denied, write_denied_dirs) for a repository directory.
 
-    A one-part name is answered from the listing. A longer one (`.claude/
-    settings.json`) is checked on disk only when its first part is listed.
+    The canonical `hooks` and `config` are always named, present or not, so
+    the Linux jail materialises placeholders and a hooks directory created
+    later is already denied. A capitalised variant that exists (`HOOKS`,
+    `CONFIG`) is named under its actual spelling as well: on APFS it is
+    the same directory, on a case-sensitive filesystem it is a second one
+    git does not read but a case-folding tool might -- and naming only the
+    canonical path would leave the existing variant writable either way
+    the placeholder lands.
     """
-    first, _, rest = name.partition("/")
-    entry = entries.get(first)
-    if entry is None:
-        return False
-    if not rest:
-        return not entry.is_symlink()
-    candidate = here / name
-    return candidate.exists() and not candidate.is_symlink()
+    denied = [git_dir / "hooks", git_dir / "config"]
+    denied_dirs = [git_dir / "hooks"]
+    try:
+        with os.scandir(git_dir) as listing:
+            variants = sorted(
+                (entry for entry in listing if entry.name not in ("hooks", "config")),
+                key=lambda entry: entry.name,
+            )
+    except OSError:
+        return denied, denied_dirs
+    for entry in variants:
+        if entry.name.casefold() not in ("hooks", "config"):
+            continue
+        if entry.is_symlink():
+            continue
+        denied.append(git_dir / entry.name)
+        if entry.name.casefold() == "hooks" and _real_dir(entry):
+            denied_dirs.append(git_dir / entry.name)
+    return denied, denied_dirs
 
 
 def _nested_project_denies(
     project: Path,
 ) -> tuple[list[Path], list[Path], list[Path]]:
-    """(write_denied, write_denied_dirs, rename pins) below the project root.
+    """(write_denied, write_denied_dirs, rename pins) for a workspace tree.
 
     The root denies are named in `_PROJECT_WRITE_DENIES`; a nested
     repository (`sub/.git/hooks`) was writable, and the operator's next
@@ -2874,53 +3150,75 @@ def _nested_project_denies(
     regex covers the absent case there, and on Linux a nested config
     the agent creates from nothing remains a known residual, bounded by
     the root deny and the nested `.git` protection.
+
+    Names match case-insensitively and are denied under their actual
+    spelling (see `_protected_matches`): APFS folds case, so `sub/.GIT`
+    is the repository git opens there, and the seatbelt regexes and the
+    canonical Linux placeholders both spell it `.git`. At the root the
+    canonical names are already denied by `_project_write_denies` (and
+    the root `.git` pinned by the caller), so only a root variant --
+    `.GIT`, `.MCP.JSON`, `.Claude/SETTINGS.JSON` -- is added here, and
+    only when it exists: naming an absent variant would materialise a
+    placeholder directory spelled `.GIT` in every Linux workspace, and
+    naming the canonical root paths again would duplicate the deny.
+    Root settings variants beyond the two canonical names are caught by
+    the same settings listing that runs at depth.
     """
     denied: list[Path] = []
     denied_dirs: list[Path] = []
     pins: list[Path] = []
-    # Root-level settings variants beyond the two canonical names.
-    claude_dir = project / ".claude"
-    if claude_dir.is_dir() and not claude_dir.is_symlink():
-        denied += sorted(
-            path
-            for path in claude_dir.glob("settings*.json")
-            if path.name not in ("settings.json", "settings.local.json")
-            and not path.is_symlink()
-        )
     started = time.monotonic()
     visited = 0
     repos = 0
     for here, entries in _scan_tree(project):
         visited += 1
-        if here == project:
-            continue
-        dot_git = entries.get(".git")
-        if _real_dir(dot_git):
-            repos += 1
-            if repos > _NESTED_SCAN_MAX_REPOS:
-                raise SandboxBoundaryError(
-                    f"sandbox: workspace {project} holds more than "
-                    f"{_NESTED_SCAN_MAX_REPOS} nested repositories; "
-                    "refusing to protect a prefix of them."
-                )
-            denied += [here / ".git/hooks", here / ".git/config"]
-            denied_dirs.append(here / ".git/hooks")
-            pins.append(here / ".git")
-        elif dot_git is not None and _entry_exists(dot_git):
-            denied.append(here / ".git")
+        root = here == project
+        cache: dict[Path, dict[str, list[str]]] = {}
+        for entry in sorted(entries.get(".git", []), key=lambda e: e.name):
+            if root and entry.name == ".git":
+                # The canonical root repository: `_project_write_denies`
+                # names its hooks/config and the caller pins the node.
+                continue
+            actual = here / entry.name
+            if _real_dir(entry):
+                repos += 1
+                if repos > _NESTED_SCAN_MAX_REPOS:
+                    raise SandboxBoundaryError(
+                        f"sandbox: workspace {project} holds more than "
+                        f"{_NESTED_SCAN_MAX_REPOS} nested repositories; "
+                        "refusing to protect a prefix of them."
+                    )
+                git_denied, git_dirs = _git_child_denies(actual)
+                denied += git_denied
+                denied_dirs += git_dirs
+                pins.append(actual)
+            elif _entry_exists(entry):
+                # A worktree/submodule pointer file, or a link to a gitdir:
+                # rewriting or replacing the node repoints git, so the node
+                # itself is the deny.
+                denied.append(actual)
         for name in _PROJECT_WRITE_DENIES:
             if name.startswith(".git/"):
                 continue
-            if _listed_and_real(here, entries, name):
-                denied.append(here / name)
+            for path in _protected_matches(here, entries, name, cache):
+                if root and path == here / name:
+                    continue
+                denied.append(path)
                 if name in _PROJECT_WRITE_DENY_DIRS:
-                    denied_dirs.append(here / name)
-        if _real_dir(entries.get(".claude")):
-            denied += sorted(
-                path
-                for path in (here / ".claude").glob("settings*.json")
-                if not path.is_symlink() and path not in denied
-            )
+                    denied_dirs.append(path)
+        for entry in sorted(entries.get(".claude", []), key=lambda e: e.name):
+            if not _real_dir(entry):
+                continue
+            for path in _settings_files(here / entry.name):
+                if (
+                    root
+                    and entry.name == ".claude"
+                    and path.name in ("settings.json", "settings.local.json")
+                ):
+                    # Canonical root settings: already in the root denies.
+                    continue
+                if path not in denied:
+                    denied.append(path)
     elapsed = time.monotonic() - started
     if elapsed > _NESTED_SCAN_SLOW_S:
         logger.warning(
@@ -3337,7 +3635,14 @@ def _linux_grants(
     granted_writes = _extra_write_paths(cap=None)
     protected = _write_grant_protected(granted_writes)
     nested_denied, nested_denied_dirs, nested_pins = _nested_project_denies(project)
-    own_scratch = scratch.directory_for(workspace, data_dir)
+    # Checked, not merely named: a symlink planted at the scratch leaf (or
+    # any component above it) would otherwise be bound read-write wherever
+    # it points. `check` is read-only and absence reads as no grant, which
+    # the guidance and audit callers of this function need -- both describe
+    # grants before `wrap` has ensured anything. A plant raises even there:
+    # describing the grant as the chat's own directory is how it gets used.
+    # In the jail path `wrap` ensures first, so the directory is present.
+    own_scratch = scratch.check(workspace, data_dir)
     scoped = scoped_sessions()
     selected = accounts.current()
     account_codex = selected is not None and selected.backend == "codex"
@@ -4057,6 +4362,11 @@ def _linux_wrap(
             f"was being built: {sorted(changed)}; refusing to spawn "
             "on swapped grants. Retry the turn."
         )
+    # The scratch grant is a bind of a path, so its identity is in the
+    # snapshot above; this re-checks the components above the leaf, which
+    # the snapshot does not name. `wrap` ensured it before the grants were
+    # computed, so absence here is tampering, not a chat without scratch.
+    scratch.check(workspace, DATA_DIR, require=True)
     logger.info(
         "sandbox: jailed %s under bubblewrap (project=%s, brokered ports=%s)",
         Path(argv[0]).name if argv else "?",
@@ -4251,6 +4561,10 @@ def wrap(argv: list[str], workspace: Path, *, sender: str | None = None) -> list
     account_codex = selected is not None and selected.backend == "codex"
     codex_write = codex_home if scoped_sessions() or account_codex else codex_sessions
     resolved = sandbox_macos.realpaths(workspace, DATA_DIR)
+    # Checked, not merely named, and required: `ensure` ran above, so a
+    # chat's scratch that is missing or planted now is tampering, and the
+    # seatbelt subpath grant must not name wherever a link points.
+    scratch_dir = scratch.check(workspace, DATA_DIR, require=True)
     granted_writes = _extra_write_paths() if base == _DENY_MOST_PROFILE else []
     protect, unprotect = _macos_write_protection(granted_writes)
     wrapped = sandbox_macos.jail_argv(
@@ -4263,7 +4577,7 @@ def wrap(argv: list[str], workspace: Path, *, sender: str | None = None) -> list
         codex_home=codex_write,
         codex_operator_home=_codex_operator_home(),
         codex_auth_file=_codex_auth_denied(),
-        scratch=scratch.directory_for(workspace, DATA_DIR),
+        scratch=scratch_dir,
         turn_tmpdir=ensure_turn_tmpdir(workspace),
         pane_socket=_pane_socket(),
         base=base,
@@ -4325,7 +4639,54 @@ def wrap(argv: list[str], workspace: Path, *, sender: str | None = None) -> list
             "sandbox: seatbelt argv carries no -f profile; appended deny "
             "rules were not applied"
         )
+    # Building the rules walked the workspace; re-verify the scratch grant
+    # still names the directory `ensure` made, not a replacement.
+    scratch.check(workspace, DATA_DIR, require=True)
     return wrapped
+
+
+# `wrap` walks the whole workspace (the nested-repository scan) and the
+# granted trees before every jailed spawn: seconds on a large workspace,
+# spent on the event loop, where it stalls every other chat's streaming,
+# approvals and timers. It runs on this pool instead. Dedicated, not the
+# loop's default executor, so a burst of wraps cannot starve the
+# `asyncio.to_thread` work (retention sweeps, file reads) sharing that
+# pool, and four wide because wraps are filesystem-bound and a daemon
+# rarely spawns more turns than that at once; the rest queue here rather
+# than on the loop.
+_WRAP_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cotf-wrap")
+
+
+async def wrap_async(
+    argv: list[str], workspace: Path, *, sender: str | None = None
+) -> list[str]:
+    """`wrap` off the event loop, with this turn's context carried across.
+
+    The context copy is the point: `wrap` reads the session sender, the
+    relay sockets, the staged prompts and the sandbox route from
+    ContextVars the orchestrator set for this turn, and a bare thread
+    would see none of them. It only reads them -- staging a prompt, which
+    sets `_STAGED_PROMPTS`, stays on the loop thread in the backend -- so
+    running the copy concurrently with the turn is safe, and concurrent
+    wraps for different chats share nothing but the filesystem work they
+    already raced on (ensuring directories, materialising placeholders),
+    which is idempotent and re-verified before spawn.
+
+    Cancelling the await does not stop the thread. It also does not spawn
+    the agent: `wrap` only builds argv and ensures the directories the
+    jail binds, so a cancelled wrap leaves at most those directories
+    behind, which the next turn's wrap re-checks.
+    """
+    loop = asyncio.get_running_loop()
+    context = copy_context()
+    # `sender` is passed only when named, so a wrap double with the old
+    # two-argument shape still stands in for `wrap` in tests.
+    call = (
+        partial(wrap, argv, workspace)
+        if sender is None
+        else partial(wrap, argv, workspace, sender=sender)
+    )
+    return await loop.run_in_executor(_WRAP_POOL, context.run, call)
 
 
 # Credential stores the profile is expected to deny. Probed at startup so the

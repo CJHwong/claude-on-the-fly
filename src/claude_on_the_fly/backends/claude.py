@@ -466,20 +466,31 @@ class ClaudeBackend:
             workspace,
         )
 
-        def session_prompt_args() -> tuple[list[str], Path | None]:
+        async def session_prompt_args() -> tuple[list[str], Path | None]:
             """The flags carrying the system prompt, for a session-establishing turn.
 
             Built here rather than before the branch: a healthy `--resume`
             discards it, and building it calls `sandbox.agent_guidance`, which
-            enumerates the jail's read and write grants. That is filesystem work
-            on the daemon's serial path, paid every turn for nothing.
+            enumerates the jail's read and write grants -- a walk of the
+            workspace and the granted trees. That walk runs in a thread so
+            it cannot stall the event loop for every other chat; only
+            `build_system_prompt` moves. `_system_prompt_args` stays on the
+            loop thread because staging the prompt sets the
+            `_STAGED_PROMPTS` ContextVar the jail grants from, and a set in
+            the thread's context copy would be lost when it returns.
+            `to_thread` carries this turn's context in, so the guidance
+            still reads the session sender and sandbox route it must.
             """
-            return self._system_prompt_args(
+            text = await asyncio.to_thread(
+                build_system_prompt,
+                platform,
+                user_name,
+                channel_context,
                 workspace,
-                build_system_prompt(
-                    platform, user_name, channel_context, workspace, session_uuid, facts
-                ),
+                session_uuid,
+                facts,
             )
+            return self._system_prompt_args(workspace, text)
 
         if self.pty:
             base = self._pty_base_argv()
@@ -539,7 +550,7 @@ class ClaudeBackend:
                 "prompt on resume",
                 session_uuid,
             )
-            sysprompt_args, sysprompt_file = session_prompt_args()
+            sysprompt_args, sysprompt_file = await session_prompt_args()
             argv = [*base, *sysprompt_args, "--resume", session_uuid]
         else:
             logger.info("No existing session %s, creating new", session_uuid)
@@ -547,7 +558,7 @@ class ClaudeBackend:
                 prompt = transcript.prepend_latest_handoff(
                     workspace, prompt, session_uuid=session_uuid, platform=platform
                 )
-            sysprompt_args, sysprompt_file = session_prompt_args()
+            sysprompt_args, sysprompt_file = await session_prompt_args()
             argv = [*base, *sysprompt_args, "--session-id", session_uuid]
         # Where the turn's prompt travels. Native and ollama: stdin, because one
         # argv element is capped at MAX_ARG_STRLEN. Measured on the deployment
@@ -1084,7 +1095,7 @@ async def _exec_pty(
     # untrusted directory therefore does not fail here, it stops on the dialog
     # and spends the entire turn timeout waiting for a keystroke nobody sends.
     pty_install.ensure_workspace_trusted(workspace)
-    cmd = sandbox.wrap(cmd, workspace)
+    cmd = await sandbox.wrap_async(cmd, workspace)
     logger.debug(
         "exec_pty: cwd=%s cmd=%s timeout=%s",
         workspace,

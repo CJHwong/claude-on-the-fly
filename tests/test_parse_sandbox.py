@@ -4,8 +4,10 @@ The argv and seatbelt tests are pure and run on either OS -- argv is not a
 boundary, but its shape is where a widened grant would first appear. The
 live tests run the real jail and are skipped, with the reason named, where
 bubblewrap cannot start one; a silently-passing boundary test is the
-failure mode this file exists to avoid. The macOS profile is shape-tested
-only and has not been live-tested on a Mac.
+failure mode this file exists to avoid. The macOS live tests mirror the
+bubblewrap ones and run only where sandbox-exec exists (a Mac, or
+scripts/verify-macos.sh, which runs the same contract as a probe);
+elsewhere the seatbelt profile is shape-tested.
 """
 
 from __future__ import annotations
@@ -110,7 +112,7 @@ def test_bwrap_argv_without_proc_leaves_an_empty_directory():
     assert argv[argv.index("--dir") + 1] in ("/proc", "/home/parse")
 
 
-# --- seatbelt profile shape (not live-tested on macOS) ---
+# --- seatbelt profile shape (live-tested below, on a Mac) ---
 
 
 def test_seatbelt_profile_shape():
@@ -417,3 +419,121 @@ async def test_live_small_output_is_not_truncated(tmp_path):
     assert result.stdout == b"ok\n"
     assert result.output_truncated is False
     assert os.path.isdir(tmp_path / "out")
+
+
+# --- live seatbelt, only on a Mac -------------------------------------------
+#
+# Set by CI and scripts/verify-macos.sh. A skipped boundary suite reads
+# exactly like a passing one, so where seatbelt is *expected* to work its
+# absence is a collection error, not a skip (the test_taint_jail guard).
+
+if os.environ.get("COTF_REQUIRE_SEATBELT") and not shutil.which("sandbox-exec"):
+    raise RuntimeError("COTF_REQUIRE_SEATBELT is set but sandbox-exec is not on PATH")
+
+live_seatbelt = pytest.mark.skipif(
+    sys.platform != "darwin" or not shutil.which("sandbox-exec"),
+    reason="seatbelt live check needs macOS sandbox-exec; see scripts/verify-macos.sh",
+)
+
+
+@live_seatbelt
+async def test_live_seatbelt_reads_input_only_and_writes_output_only(
+    tmp_path, monkeypatch
+):
+    """The bubblewrap contract above, against the generated seatbelt
+    profile: shape tests cannot prove sandbox-exec accepts it or that
+    the kernel enforces it."""
+    inputs = tmp_path / "in"
+    inputs.mkdir()
+    document = inputs / "report.txt"
+    document.write_text("quarterly numbers")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("do not leak")
+    monkeypatch.setenv("COTF_TEST_SECRET", "hunter2")
+    script = """
+import os, pathlib, sys
+document, secret = sys.argv[1], pathlib.Path(sys.argv[2])
+print("input:", pathlib.Path(document).read_text())
+try:
+    secret.read_text()
+    print("secret readable: True")
+except OSError:
+    print("secret readable: False")
+try:
+    pathlib.Path(document).write_text("tampered")
+    print("input writable: True")
+except OSError:
+    print("input writable: False")
+try:
+    secret.with_name("planted").write_text("tampered")
+    print("outside writable: True")
+except OSError:
+    print("outside writable: False")
+pathlib.Path("parsed.txt").write_text("done")
+print("home is private:", os.environ["HOME"] != sys.argv[4])
+print("secret env present:", "COTF_TEST_SECRET" in os.environ)
+print("cwd is output:", os.getcwd() == sys.argv[3])
+"""
+    output = tmp_path / "out"
+    result = await run_parse_sandbox(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(document),
+            str(secret),
+            str(output.resolve()),
+            str(os.path.expanduser("~")),
+        ],
+        input_paths=[inputs],
+        output_dir=output,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    assert result.sandboxed is True
+    out = result.stdout.decode()
+    assert "input: quarterly numbers" in out
+    assert "secret readable: False" in out
+    assert "input writable: False" in out
+    assert "outside writable: False" in out
+    assert "home is private: True" in out
+    assert "secret env present: False" in out
+    assert "cwd is output: True" in out
+    assert (output / "parsed.txt").read_text() == "done"
+    assert document.read_text() == "quarterly numbers"
+    assert secret.read_text() == "do not leak"
+    assert not (tmp_path / "planted").exists()
+
+
+@live_seatbelt
+async def test_live_seatbelt_network_is_unreachable(tmp_path):
+    """The profile's last rule is (deny network*); a loopback listener is
+    the witness -- a connect let through would sit in its backlog."""
+    import socket
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(0.5)
+    script = """
+import socket, sys
+try:
+    socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3)
+    print("connected")
+except OSError as exc:
+    print("blocked", exc.errno)
+"""
+    try:
+        result = await run_parse_sandbox(
+            [sys.executable, "-c", script, str(listener.getsockname()[1])],
+            output_dir=tmp_path / "out",
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr.decode()
+        out = result.stdout.decode()
+        assert "connected" not in out
+        assert "blocked" in out
+        with pytest.raises((socket.timeout, TimeoutError)):
+            listener.accept()
+    finally:
+        listener.close()

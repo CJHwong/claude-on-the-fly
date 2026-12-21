@@ -106,9 +106,12 @@ def test_every_call_in_a_cell_is_read_and_a_key_inside_a_string_is_ignored():
     ]
 
 
-def test_a_dynamic_workdir_falls_back_to_the_session_directory():
+def test_a_dynamic_workdir_is_not_replayed():
+    """A workdir built at run time moves where the command's relative paths
+    land, so judging the literal cmd from the session directory would
+    judge a different command. The whole call is not replayed."""
     (call,) = audit.exec_commands("tools.exec_command({cmd: 'ls', workdir: dir})")
-    assert call.command == "ls"
+    assert call.command is None
     assert call.workdir is None
 
 
@@ -118,6 +121,209 @@ def test_a_dynamic_workdir_falls_back_to_the_session_directory():
 )
 def test_an_unclosed_cell_or_string_is_not_replayed(script):
     assert [c.command for c in audit.exec_commands(script)] == [None]
+
+
+# The lexer reads code position only, and marks rather than guesses: every
+# shape below either spells a call the audit cannot read exactly (counted
+# once as not replayed) or spells no call at all (inside a string,
+# template, comment or regex literal).
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        # Escapes decode exactly, in values and in keys alike.
+        (r"tools.exec_command({cmd: '\x67h pr list'})", ["gh pr list"]),
+        (r"tools.exec_command({cmd: '\u{67}h pr list'})", ["gh pr list"]),
+        (r"tools.exec_command({cmd: 'echo \ud83d\ude00'})", ["echo \U0001f600"]),
+        (r"tools.exec_command({'cm\u0064': 'ls'})", ["ls"]),
+        (r"tools.exec_command({cm\u0064: 'ls'})", ["ls"]),
+        ("tools.exec_command({cmd: 'gh \\\npr list'})", ["gh pr list"]),
+        ("tools.exec_command({cmd: 'gh \\\r\npr list'})", ["gh pr list"]),
+        ("tools.exec_command({cmd: `gh\r\npr list`})", ["gh\npr list"]),
+        (r"tools.exec_command({cmd: `echo \${HOME}`})", ["echo ${HOME}"]),
+        # A nested cmd is not this call's, wherever it sits.
+        ("tools.exec_command({opts: {cmd: 'rm'}, cmd: 'ls'})", ["ls"]),
+        ("tools.exec_command({cmd: 'ls', opts: {cmd: 'rm'}})", ["ls"]),
+        ("tools.exec_command({opts: {cmd: 'ls'}})", [None]),
+        # Other fields may be methods/accessors; only cmd/workdir may not.
+        ("tools.exec_command({get x() { return 1; }, cmd: 'ls'})", ["ls"]),
+        ("tools.exec_command({async x() {}, cmd: 'ls'})", ["ls"]),
+        ("tools.exec_command({1: 'x', cmd: 'ls'})", ["ls"]),
+        ("tools.exec_command({x: 1, x: 2, cmd: 'ls'})", ["ls"]),
+        # Division is not a regex, and a regex is not a call.
+        ("const q = x / 2 / y; tools.exec_command({cmd: 'ls'})", ["ls"]),
+        ("if (/exec_command/.test(s)) tools.exec_command({cmd: 'ls'})", ["ls"]),
+        ("const r = /tools\\.exec_command\\(\\{cmd:'ls'\\}\\)/;", []),
+        # Fake calls in data positions spell no call.
+        ("const s = \"tools.exec_command({cmd: 'ls'})\";", []),
+        ("const s = `tools.exec_command({cmd: 'ls'})`;", []),
+        (
+            "// tools.exec_command({cmd: 'ls'})\ntools.exec_command({cmd: 'pwd'})",
+            ["pwd"],
+        ),
+        (
+            "/* tools.exec_command({cmd: 'ls'}) */ tools.exec_command({cmd: 'pwd'})",
+            ["pwd"],
+        ),
+        ("await tools.write_stdin({session_id: 1, chars: 'q'});", []),
+        # Real rollout shapes keep reading: extra literal fields, a
+        # trailing comma, parallel calls, an interpolated note field.
+        (
+            'const r = await tools.exec_command({cmd: "git status",'
+            ' workdir: "/repo", yield_time_ms: 30000,'
+            " max_output_tokens: 4000}); text(r.output);",
+            ["git status"],
+        ),
+        ("tools.exec_command({cmd: 'ls',});", ["ls"]),
+        (
+            "await Promise.all([tools.exec_command({cmd: 'a'}),"
+            " tools.exec_command({cmd: 'b'})]);",
+            ["a", "b"],
+        ),
+        ("tools.exec_command({cmd: 'ls', note: `hi ${name}`})", ["ls"]),
+        ("const re = /}/g; tools.exec_command({cmd: 'ls'});", ["ls"]),
+        (
+            "const o = {a: 1}; const y = o.a / 2; tools.exec_command({cmd: 'ls'});",
+            ["ls"],
+        ),
+        # Lexer edges: hashbang, trailing comment/space, regex in statement
+        # position (start, after a keyword, a block, a control paren), a
+        # character class, an exponent, a class body, other-field shapes.
+        ("#!/usr/bin/env node\ntools.exec_command({cmd: 'ls'})", ["ls"]),
+        ("tools.exec_command({cmd: 'ls'}) // tail", ["ls"]),
+        ("tools.exec_command({cmd: 'ls'}) ", ["ls"]),
+        ("/exec_command/.test(s); tools.exec_command({cmd: 'ls'})", ["ls"]),
+        (
+            "function f() { return /exec_command/; } tools.exec_command({cmd: 'ls'})",
+            ["ls"],
+        ),
+        ("if (x) {} /exec_command/.test(s); tools.exec_command({cmd: 'ls'})", ["ls"]),
+        ("if (x) /exec_command/.test(s); tools.exec_command({cmd: 'ls'})", ["ls"]),
+        ("const re = /[/]/; tools.exec_command({cmd: 'ls'})", ["ls"]),
+        ("tools.exec_command({cmd: 'ls', timeout: 1e+3})", ["ls"]),
+        ("class A { m() { tools.exec_command({cmd: 'ls'}); } }", ["ls"]),
+        ("tools.exec_command({async *x() {}, cmd: 'ls'})", ["ls"]),
+        ("tools.exec_command({x, cmd: 'ls'})", ["ls"]),
+        (r"tools.exec_command({cmd: 'a\0b'})", ["a\x00b"]),
+        ("{ tools.exec_command({cmd: 'ls'}); }", ["ls"]),
+        ("const y = a[0] / 2; tools.exec_command({cmd: 'ls'})", ["ls"]),
+    ],
+)
+def test_the_lexer_reads_code_position_only(script, expected):
+    assert [c.command for c in audit.exec_commands(script)] == expected
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # Duplicate cmd/workdir, in either order, quoted or escaped: the
+        # later value wins at run time, so neither reading is the call.
+        "tools.exec_command({cmd: 'ls', cmd: 'pwd'})",
+        "tools.exec_command({workdir: '/a', cmd: 'ls', workdir: '/b'})",
+        "tools.exec_command({'cmd': 'ls', cmd: 'pwd'})",
+        r"tools.exec_command({'cm\u0064': 'ls', cmd: 'pwd'})",
+        # A spread or computed key can carry or override cmd/workdir.
+        "tools.exec_command({...options, cmd: 'ls'})",
+        "tools.exec_command({cmd: 'ls', ...options})",
+        "tools.exec_command({['cmd']: 'ls'})",
+        "tools.exec_command({[key]: 'ls', cmd: 'pwd'})",
+        # Accessor/method/shorthand in place of a literal value.
+        "tools.exec_command({get cmd() { return 'ls'; }})",
+        "tools.exec_command({set cmd(v) {}, workdir: '/a'})",
+        "tools.exec_command({cmd() { return 'ls'; }})",
+        "tools.exec_command({async cmd() { return 'ls'; }})",
+        "tools.exec_command({*cmd() { yield 'ls'; }})",
+        "tools.exec_command({cmd: 'ls', workdir})",
+        # Escapes that cannot be read exactly.
+        r"tools.exec_command({cmd: '\x6gh'})",
+        r"tools.exec_command({cmd: '\u12'})",
+        r"tools.exec_command({cmd: '\u{110000}'})",
+        r"tools.exec_command({cmd: '\ud83d'})",
+        r"tools.exec_command({cmd: '\ude00'})",
+        r"tools.exec_command({cmd: '\147h'})",
+        # A dynamic or duplicated workdir refuses the whole call.
+        "tools.exec_command({cmd: 'ls', workdir: `/${dir}`})",
+        "tools.exec_command({cmd: 'ls', workdir: '/a', workdir: '/a'})",
+        # Other namings of the tool.
+        "mytools.exec_command({cmd: 'ls'})",
+        "x.tools.exec_command({cmd: 'ls'})",
+        "tools?.exec_command({cmd: 'ls'})",
+        "tools['exec_command']({cmd: 'ls'})",
+        "tools[`exec_command`]({cmd: 'ls'})",
+        "exec_command({cmd: 'ls'})",
+        "const run = tools.exec_command;",
+        "const {exec_command: run} = tools; run({cmd: 'ls'})",
+        # A call inside a template interpolation is not evaluated.
+        "`${tools.exec_command({cmd: 'ls'})}`",
+        # Argument shapes that are not one plain object.
+        "tools.exec_command()",
+        "tools.exec_command({cmd: 'ls'}, extra)",
+        "tools.exec_command('ls')",
+        # Malformed cells and field grammar the lexer/parser refuse.
+        r"tools.exec_command({cmd: '\u{}'})",
+        r"tools.exec_command({cmd: '\ud83d\u12'})",
+        r"tools.exec_command({cmd: '\ud83d\u0041'})",
+        "`${x",
+        "const x = \\;",
+        "} /re/.test(s)",
+        "`${'unterminated}`",
+        "const r = /abc\ndef/;",
+        r"tools.exec\u12command({cmd: 'ls'})",
+        'x["exec_command"]({cmd: "ls"})',
+        "tools.exec_command({cmd: 'ls'], workdir: '/a'})",
+        "tools.exec_command({x() { return 1; })",
+        "tools.exec_command({x()})",
+        "tools.exec_command({cmd: ['ls', workdir: '/a'})",
+        "tools.exec_command({x() 1, cmd: 'ls'})",
+        "tools.exec_command({*})",
+        "tools.exec_command({, cmd: 'ls'})",
+        "tools.exec_command({`cmd`: 'ls'})",
+        r"tools.exec_command({'\u12': 'x', cmd: 'ls'})",
+        "tools.exec_command({*x: 1, cmd: 'ls'})",
+        "tools.exec_command({cmd: ('ls', workdir: '/a'})",
+        "tools.exec_command({cmd = 'ls'})",
+        "tools.exec_command({x() {} cmd: 'ls'})",
+    ],
+)
+def test_a_shape_that_cannot_be_read_exactly_is_not_replayed(script):
+    assert [c.command for c in audit.exec_commands(script)] == [None]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # A call nested in another call's argument refuses both: the inner
+        # is not read in place, and the outer argument is not plain.
+        "tools.exec_command({cmd: 'ls', other: tools.exec_command({cmd: 'pwd'})})",
+        "tools.exec_command({cmd: tools.exec_command({cmd: 'ls'})})",
+        "tools.exec_command({cmd: `x${tools.exec_command({cmd: 'ls'})}`})",
+    ],
+)
+def test_a_nested_call_refuses_both_calls(script):
+    assert [c.command for c in audit.exec_commands(script)] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        # An unreadable tail counts once; calls before it still read.
+        ("tools.exec_command({cmd: 'ls'}); const s = 'unterminated", ["ls", None]),
+        ("const s = 'a\nb'; tools.exec_command({cmd: 'ls'})", [None]),
+        ("/* unterminated", [None]),
+        ("const r = /unterminated", [None]),
+        ("const s = `unterminated ${x}", [None]),
+        (r"const s = '\u12'; tools.exec_command({cmd: 'ls'})", ["ls"]),
+    ],
+)
+def test_an_unreadable_tail_is_counted_once(script, expected):
+    assert [c.command for c in audit.exec_commands(script)] == expected
+
+
+def test_unescape_refuses_a_trailing_backslash():
+    # The lexer never hands over such a body (the backslash would escape
+    # the closing quote), but the decoder refuses rather than guesses.
+    assert audit._unescape_js("abc\\", "'") is None
 
 
 # --- replaying a rollout ---

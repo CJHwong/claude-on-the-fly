@@ -965,6 +965,11 @@ class Orchestrator:
         # Restart-required config fields already reported. Compared as a set rather
         # than a flag so a second edit is reported too, and reverting one clears it.
         self._restarts_reported: tuple[str, ...] = ()
+        # Live settings already reported as weakened since startup, de-duplicated
+        # the same way and independently: the two notices have opposite tense
+        # (not yet in effect vs already in effect) and must not swallow each
+        # other when both fire on one edit.
+        self._weakening_reported: tuple[str, ...] = ()
         # Whether the interruption notices already went out. Shutdown happens in
         # two steps from two places (see notify_interrupted), and a person told
         # twice that their turn died would go looking for two lost turns.
@@ -1466,41 +1471,69 @@ class Orchestrator:
             await asyncio.sleep(4)
 
     async def _report_config_restarts(self, chat_id: int) -> None:
-        """Name any config edit that this turn will not honour.
+        """Name config edits this turn will not honour, and weakenings it will.
 
         Checked per turn, and reported into the conversation the operator is
-        already in, because that is where they will be right after saving the file:
-        most of `config.yaml` takes effect on the next read, so the only edits
-        worth interrupting for are the ones where saving is *not* enough.
+        already in, because that is where they will be right after saving the
+        file. Two notices, opposite tense: a restart-required edit is *not*
+        in effect (`settings.check_reload`), while a weakened live setting
+        already is (`settings.check_weakening`) -- saving the file was
+        enough, which is exactly why it needs naming. Each is reported once
+        per distinct set and de-duplicated independently, so one edit that
+        does both sends both, and reverting either clears only its own.
 
-        Reported once per distinct set. `settings.check_reload` compares against
-        the startup baseline and so keeps returning the same answer until a
-        restart, which sending every turn would turn into noise nobody reads.
+        Chat turns only: the caller skips background turns, and the cron /
+        jobs processes never run this check, so a weakening that only ever
+        serves those is not announced there -- the warning below lands in
+        this daemon's log when a chat turn next runs, and nowhere else.
+        Wiring the worker side is deliberately not done here.
 
         Frontend failures are swallowed on purpose. A missed notice is a worse log
         line; an exception here would kill the drain task with turns still queued.
         """
         changed = settings.check_reload()
-        if changed == self._restarts_reported:
-            return
-        self._restarts_reported = changed
-        if not changed:
-            return
-        logger.warning(
-            "settings: %s changed in %s and needs a daemon restart to take effect",
-            ", ".join(changed),
-            settings.operator_settings(),
-        )
-        body = (
-            f"Config change to {', '.join(changed)} needs a restart. The rest of "
-            f"{settings.FILENAME} is picked up on its own, but this part is read "
-            "once at startup, so this turn and the ones after it still run the old "
-            "value."
-        )
-        try:
-            await self._frontend.send(chat_id, Response(body=body))
-        except Exception:
-            logger.exception("settings: could not report the restart-required change")
+        if changed != self._restarts_reported:
+            self._restarts_reported = changed
+            if changed:
+                logger.warning(
+                    "settings: %s changed in %s and needs a daemon restart "
+                    "to take effect",
+                    ", ".join(changed),
+                    settings.operator_settings(),
+                )
+                body = (
+                    f"Config change to {', '.join(changed)} needs a restart. "
+                    f"The rest of {settings.FILENAME} is picked up on its own, "
+                    "but this part is read once at startup, so this turn and "
+                    "the ones after it still run the old value."
+                )
+                try:
+                    await self._frontend.send(chat_id, Response(body=body))
+                except Exception:
+                    logger.exception(
+                        "settings: could not report the restart-required change"
+                    )
+        weakened = settings.check_weakening()
+        if weakened != self._weakening_reported:
+            self._weakening_reported = weakened
+            if weakened:
+                logger.warning(
+                    "settings: weakened since startup in %s: %s",
+                    settings.operator_settings(),
+                    "; ".join(weakened),
+                )
+                body = (
+                    f"Config change weakened live settings: "
+                    f"{'; '.join(weakened)}. Unlike a restart-required "
+                    "change, this is already in effect -- this turn and the "
+                    "ones after it run the weaker value, no restart needed. "
+                    f"Edit {settings.FILENAME} back to restore the startup "
+                    "posture."
+                )
+                try:
+                    await self._frontend.send(chat_id, Response(body=body))
+                except Exception:
+                    logger.exception("settings: could not report the weakening")
 
     async def _process(self, chat_id: int, turn: Turn) -> None:
         # The status spans account setup too. A setup failure that skipped the

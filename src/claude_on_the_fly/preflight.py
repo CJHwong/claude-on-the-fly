@@ -459,7 +459,9 @@ async def check_slack(app_token: str, token: str) -> SlackIdentity:
     that cannot be performed (auth.test reports no bot_id, the app token
     does not parse) is logged, not silently skipped; a check that is
     performed and fails is fatal. The socket hello frame repeats the app
-    check at connect time in the frontend.
+    check at connect time in the frontend. A missing team_id is fatal too
+    under `security.strict_config: enforce`: without it there is no
+    workspace binding to check payloads against.
     """
     kind = "bot" if token.startswith("xoxb-") else "user"
     if not app_token.startswith("xapp-"):
@@ -479,6 +481,19 @@ async def check_slack(app_token: str, token: str) -> SlackIdentity:
         if not isinstance(team_id, str):
             team_id = ""
         if not team_id:
+            # No team_id means no workspace binding: every payload shape
+            # that asserts a team would go unchecked, which is the foreign-
+            # workspace hole the binding exists to close. Refuse under
+            # strict_config enforce (the default), like a missing user_id;
+            # `warn` keeps the old run-unbound behaviour for a migration
+            # window, loudly.
+            if settings.strict_config() == "enforce":
+                raise _exit(
+                    "Slack auth.test returned no team_id; refusing to start "
+                    "without a team binding. Fix the Slack app/token, or set "
+                    "security.strict_config: warn to run unbound during a "
+                    "migration window."
+                )
             logger.warning(
                 "Slack auth.test returned no team_id; the frontend will "
                 "run without a team binding"

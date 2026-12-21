@@ -1192,7 +1192,7 @@ async def _run_codex_exec(
     # never open a session, and a codex turn there would otherwise write its
     # rollout into the shared tree that the jail no longer grants.
     codex_home = codex_state.ensure_home(workspace)
-    wrapped = sandbox.wrap(cmd, workspace)
+    wrapped = await sandbox.wrap_async(cmd, workspace)
     # Again, after the wrap. The Linux wrap writes a deny placeholder for each
     # absent operator entry (config.toml, AGENTS.md, hooks.json), so bwrap has
     # something to mount over. The first ensure skipped those names because
@@ -1260,7 +1260,7 @@ async def _run_codex_exec(
             try:
                 returncode, stderr_text = await _run_codex_in_pane(
                     pane,
-                    sandbox.wrap(interactive, workspace),
+                    await sandbox.wrap_async(interactive, workspace),
                     workspace,
                     env,
                     follower,
@@ -1612,8 +1612,19 @@ class CodexBackend:
                 user_payload = transcript.prepend_latest_handoff(
                     workspace, prompt, session_uuid=session_uuid, platform=platform
                 )
-            system_prompt = build_system_prompt(
-                platform, user_name, channel_context, workspace, session_uuid, facts
+            # In a thread: building the prompt calls `sandbox.agent_guidance`,
+            # which walks the workspace and the granted trees to enumerate
+            # the jail's grants, and that must not stall the event loop.
+            # `to_thread` carries this turn's context in for the sender and
+            # sandbox route the guidance reads.
+            system_prompt = await asyncio.to_thread(
+                build_system_prompt,
+                platform,
+                user_name,
+                channel_context,
+                workspace,
+                session_uuid,
+                facts,
             )
             composed_prompt = f"{system_prompt}\n\n---\n\n{user_payload}"
 

@@ -290,6 +290,38 @@ def test_a_turn_writes_its_own_scratch_and_not_another_chats(world, monkeypatch,
     assert (other / "clone.txt").read_text() == "theirs\n"
 
 
+@pytest.mark.parametrize("mode", ["deny-most", "allow-reads"])
+def test_a_turn_cannot_hardlink_a_denied_file_into_the_workspace(
+    world, monkeypatch, mode
+):
+    """Every filesystem rule in both jails is a path policy, and a hardlink
+    gives a denied file a second name no rule was written against. Linux
+    blocks link/linkat with seccomp, seatbelt with (deny file-link); the
+    contract is that neither spelling works, inside the workspace either,
+    while copying -- the fallback tools already have -- still does."""
+    monkeypatch.setenv("COTF_SANDBOX_FS", mode)
+    home, project = world["home"], world["project"]
+    # Control: this filesystem supports hardlinks, so a refusal below is
+    # the jail's doing and not the fixture's.
+    os.link(project / "note.txt", project / "control")
+    (project / "control").unlink()
+    assert (
+        _run(["/bin/ln", str(home / ".ssh" / "id_rsa"), str(project / "link")], project)
+        != 0
+    )
+    assert not (project / "link").exists()
+    assert (
+        _run(["/bin/ln", str(project / "note.txt"), str(project / "link2")], project)
+        != 0
+    )
+    assert not (project / "link2").exists()
+    assert (
+        _run(["/bin/cp", str(project / "note.txt"), str(project / "copy")], project)
+        == 0
+    )
+    assert (project / "copy").read_text() == "work\n"
+
+
 @pytest.mark.skipif(
     sys.platform != "darwin", reason="Linux gives each turn a private /tmp"
 )

@@ -179,3 +179,290 @@ def test_both_bases_hide_other_chats_and_grant_this_one(profile):
     assert shared < deny < own
     # SBPL regex takes `{n}` without complaint and then matches nothing.
     assert "{" not in text[deny : text.index("\n", deny)]
+
+
+# --- the marker ---
+
+
+def test_ensure_marks_the_turns_use(tmp_path, tmp_root):
+    path = sandbox.ensure_turn_tmpdir(tmp_path)
+    marker = path / sandbox._TURN_TMP_MARKER
+    assert marker.is_file()
+    assert stat.S_IMODE(marker.lstat().st_mode) == 0o600
+    old = marker.stat().st_mtime - 30 * 86400
+    os.utime(marker, (old, old))
+    sandbox.ensure_turn_tmpdir(tmp_path)
+    assert marker.stat().st_mtime > old
+
+
+def test_a_planted_marker_link_refuses_the_turn(tmp_path, tmp_root):
+    path = sandbox.ensure_turn_tmpdir(tmp_path)
+    marker = path / sandbox._TURN_TMP_MARKER
+    marker.unlink()
+    victim = tmp_path / "victim"
+    victim.write_text("x")
+    old = victim.stat().st_mtime - 30 * 86400
+    os.utime(victim, (old, old))
+    marker.symlink_to(victim)
+    with pytest.raises(sandbox.SandboxBoundaryError, match="marker"):
+        sandbox.ensure_turn_tmpdir(tmp_path)
+    assert victim.stat().st_mtime == old
+
+
+def test_a_marker_directory_refuses_the_turn(tmp_path, tmp_root):
+    path = sandbox.ensure_turn_tmpdir(tmp_path)
+    marker = path / sandbox._TURN_TMP_MARKER
+    marker.unlink()
+    marker.mkdir()
+    with pytest.raises(sandbox.SandboxBoundaryError, match="marker"):
+        sandbox.ensure_turn_tmpdir(tmp_path)
+
+
+def test_another_users_marker_refuses_the_turn(tmp_path, tmp_root, monkeypatch):
+    sandbox.ensure_turn_tmpdir(tmp_path)
+    real_fstat = os.fstat
+
+    class Foreign:
+        def __init__(self, info):
+            self.st_mode = info.st_mode
+            self.st_uid = info.st_uid + 1
+
+    monkeypatch.setattr(sandbox.os, "fstat", lambda fd: Foreign(real_fstat(fd)))
+    with pytest.raises(sandbox.SandboxBoundaryError, match="regular file"):
+        sandbox.ensure_turn_tmpdir(tmp_path)
+
+
+# --- the retention sweep ---
+
+
+@pytest.fixture
+def sweep_root(tmp_path, monkeypatch):
+    root = tmp_path / "private-tmp"
+    root.mkdir()
+    monkeypatch.setattr(sandbox, "_TURN_TMP_ROOT", root)
+    monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
+    return root
+
+
+def _age(path: Path, days: float = 30) -> None:
+    when = path.lstat().st_mtime - days * 86400
+    os.utime(path, (when, when), follow_symlinks=False)
+
+
+def _entry(
+    root: Path,
+    name: str = "cotf-aaaaaaaaaaaa",
+    *,
+    marker: bool = True,
+    body: bytes = b"x" * 10,
+) -> Path:
+    """A turn temp directory nothing inside of has changed for 30 days."""
+    entry = root / name
+    (entry / "deep").mkdir(parents=True)
+    (entry / "deep" / "file").write_bytes(body)
+    if marker:
+        (entry / sandbox._TURN_TMP_MARKER).write_text("")
+    entry.chmod(0o700)
+    for path in sorted(entry.rglob("*"), reverse=True):
+        _age(path)
+    _age(entry)
+    return entry
+
+
+def test_the_sweep_removes_an_unused_turn_tmpdir(sweep_root):
+    entry = _entry(sweep_root)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (1, 10)
+    assert not entry.exists()
+
+
+def test_a_pre_marker_directory_is_swept_by_its_tree_age(sweep_root):
+    """Directories from before the marker existed are judged by the same
+    newest-mtime rule, not kept forever for lacking one."""
+    entry = _entry(sweep_root, marker=False)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (1, 10)
+    assert not entry.exists()
+
+
+def test_a_fresh_marker_keeps_the_directory(sweep_root):
+    entry = _entry(sweep_root)
+    os.utime(entry / sandbox._TURN_TMP_MARKER)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert entry.exists()
+
+
+def test_one_recent_file_deep_inside_keeps_the_directory(sweep_root):
+    entry = _entry(sweep_root)
+    os.utime(entry / "deep" / "file")
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert entry.exists()
+
+
+def test_a_symlink_entry_is_never_followed(sweep_root, tmp_path):
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("x")
+    _age(victim / "keep.txt")
+    _age(victim)
+    link = sweep_root / "cotf-bbbbbbbbbbbb"
+    link.symlink_to(victim)
+    _age(link)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert link.is_symlink()
+    assert (victim / "keep.txt").exists()
+
+
+def test_another_users_directory_is_kept(sweep_root, monkeypatch):
+    entry = _entry(sweep_root)
+    real_uid = os.getuid()
+    monkeypatch.setattr(sandbox.os, "getuid", lambda: real_uid + 1)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert entry.exists()
+
+
+def test_a_loose_directory_is_kept(sweep_root):
+    """ensure tightens its own directories to 0700, so a loose one is not
+    cotf's to remove."""
+    entry = _entry(sweep_root)
+    entry.chmod(0o755)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert entry.exists()
+
+
+def test_names_that_are_not_turn_tmpdirs_are_kept(sweep_root):
+    kept = [
+        _entry(sweep_root, "cotf-AAAAAAAAAAAA"),
+        _entry(sweep_root, "cotf-aaaaaaaaaaaaa"),
+        _entry(sweep_root, "someone-elses"),
+    ]
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert all(path.exists() for path in kept)
+
+
+def test_a_dry_run_counts_and_removes_nothing(sweep_root):
+    entry = _entry(sweep_root)
+    assert sandbox.sweep_turn_tmpdirs(14) == (1, 10)
+    assert entry.exists()
+
+
+def test_the_sweep_stops_when_asked(sweep_root):
+    first = _entry(sweep_root, "cotf-aaaaaaaaaaaa")
+    second = _entry(sweep_root, "cotf-bbbbbbbbbbbb")
+    answers = iter([False, False, True])
+    assert sandbox.sweep_turn_tmpdirs(
+        14, apply=True, stopping=lambda: next(answers)
+    ) == (1, 10)
+    assert not first.exists()
+    assert second.exists()
+
+
+def test_the_sweep_refuses_a_root_that_is_a_symlink(tmp_path, monkeypatch, sweep_root):
+    link = tmp_path / "root-link"
+    link.symlink_to(sweep_root)
+    monkeypatch.setattr(sandbox, "_TURN_TMP_ROOT", link)
+    with pytest.raises(ValueError, match="refusing to sweep"):
+        sandbox.sweep_turn_tmpdirs(14, apply=True)
+
+
+def test_the_sweep_is_a_no_op_off_macos(sweep_root, monkeypatch):
+    entry = _entry(sweep_root)
+    monkeypatch.setattr(sandbox, "_platform", lambda: "linux")
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert entry.exists()
+
+
+def test_the_sweep_needs_a_positive_age(sweep_root):
+    with pytest.raises(ValueError):
+        sandbox.sweep_turn_tmpdirs(0, apply=True)
+
+
+async def test_the_scratch_retention_job_sweeps_turn_tmpdirs_too(
+    tmp_path, monkeypatch, sweep_root
+):
+    """The cron scratch sweep carries the temp directories at the same age;
+    disabling scratch retention disables both."""
+    import asyncio
+
+    from claude_on_the_fly import agent
+    from tests.test_cron import WHEN, daemon
+
+    config = tmp_path / "cron.yaml"
+    config.write_text("workspace_retention_days: 0\nscratch_retention_days: 2\n")
+    monkeypatch.setattr(agent, "DATA_DIR", tmp_path)
+    entry = _entry(sweep_root)
+    engine = daemon(tmp_path, config)
+    engine.reload()
+    job = engine._state["scratch-retention"].entry
+    await engine._fire(job, WHEN)
+    await asyncio.gather(*engine._command_tasks)
+    assert not entry.exists()
+
+
+def test_the_sweep_with_no_root_yet_is_nothing_to_do(sweep_root, monkeypatch):
+    monkeypatch.setattr(sandbox, "_TURN_TMP_ROOT", sweep_root / "absent")
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+
+
+def test_the_sweep_refuses_where_rmtree_would_follow_symlinks(sweep_root, monkeypatch):
+    _entry(sweep_root)
+    monkeypatch.setattr(sandbox.shutil.rmtree, "avoids_symlink_attacks", False)
+    with pytest.raises(RuntimeError, match="symlink"):
+        sandbox.sweep_turn_tmpdirs(14, apply=True)
+
+
+def test_the_sweep_reports_a_root_it_cannot_list(sweep_root, monkeypatch):
+    _entry(sweep_root)
+    real_scandir = os.scandir
+
+    def guarded(path):
+        if str(path) == str(sweep_root):
+            raise PermissionError("denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(sandbox.os, "scandir", guarded)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+
+
+def test_the_sweep_skips_an_entry_it_cannot_judge(sweep_root, monkeypatch):
+    entry = _entry(sweep_root)
+
+    def unreadable(_path):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(sandbox, "_turn_tmp_tree", unreadable)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert entry.exists()
+
+
+def test_the_sweep_skips_an_entry_replaced_while_judged(sweep_root, monkeypatch):
+    entry = _entry(sweep_root)
+
+    def replaced(path):
+        path.rename(sweep_root / "moved-aside")
+        path.mkdir(mode=0o700)
+        return 0.0, 10
+
+    monkeypatch.setattr(sandbox, "_turn_tmp_tree", replaced)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert entry.exists()
+    assert (sweep_root / "moved-aside").exists()
+
+
+def test_the_sweep_skips_an_entry_it_cannot_remove(sweep_root, monkeypatch):
+    entry = _entry(sweep_root)
+
+    def boom(_path):
+        raise PermissionError("denied")
+
+    boom.avoids_symlink_attacks = True
+    monkeypatch.setattr(sandbox.shutil, "rmtree", boom)
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
+    assert entry.exists()
+
+
+def test_the_sweep_stops_before_removing_when_asked(sweep_root):
+    entry = _entry(sweep_root)
+    answers = iter([False, True])
+    assert sandbox.sweep_turn_tmpdirs(
+        14, apply=True, stopping=lambda: next(answers)
+    ) == (0, 0)
+    assert entry.exists()

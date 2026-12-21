@@ -1491,9 +1491,15 @@ def gate(kind: str, *subject: Any) -> Decision | None:
 def visible_names(names: Sequence[str], kind: str = "tool") -> list[str]:
     """P2-3 visibility-as-policy: names the policy denies are not shown.
 
-    Used to narrow shim generation and skill listings so an unlisted tool is
-    absent from the agent's PATH/prompt, not merely refused when called.
-    Observe mode does not hide anything yet (it logs via `gate`)."""
+    Used to narrow shim generation only, so a denied tool is absent from the
+    agent's PATH, not merely refused when called. Skill listings are
+    deliberately not filtered here: the policy manifest has no skill kind
+    (KINDS is command/host/credential/tool), the only skill list this daemon
+    renders is the operator-facing Slack picker, and the backend CLI
+    enumerates its own skills inside the turn -- hiding a name from the
+    picker would not remove the skill from the agent, it would only stop
+    the operator from picking it. Observe mode does not hide anything yet
+    (it logs via `gate`)."""
     if policy_mode() != "enforce":
         return list(names)
     from claude_on_the_fly import settings

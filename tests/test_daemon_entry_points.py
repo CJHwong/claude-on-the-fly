@@ -233,8 +233,10 @@ class TestSlackMain:
             "app_token": "xapp-tok",
             "token": "xoxb-tok",
             "user_id": "U_SELF",
-            # Team/bot binding from auth.test; empty when preflight
-            # could not name them (the frontend then binds on connect).
+            # Team/bot binding from auth.test. Empty team_id only reaches
+            # here under security.strict_config: warn -- enforce refuses
+            # to start unbound in preflight -- and the frontend then runs
+            # without a team binding (it does not bind on connect).
             "bot_id": "",
             "team_id": "",
         }

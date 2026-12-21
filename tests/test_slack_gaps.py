@@ -128,11 +128,32 @@ def test_payload_team_ids_collects_every_claim_across_shapes(payload, expected):
 
 
 def test_a_bound_install_accepts_a_payload_that_asserts_no_team_unless_required(
-    frontend,
+    frontend, caplog
 ):
     frontend._team_id = "T1"
-    assert frontend._team_ok({"user": {"id": "U1"}}) is True
+    payload = {"type": "message", "channel": "C1", "user": {"id": "U1"}}
+    with caplog.at_level(logging.WARNING, logger=slack_mod.logger.name):
+        assert frontend._team_ok(payload) is True
+        assert frontend._team_ok(payload) is True
+    # Accepted, but not silently -- and once per process, not per message.
+    warnings = [r for r in caplog.records if "no team_id accepted" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "bound team T1" in warnings[0].getMessage()
+    assert "channel=C1" in warnings[0].getMessage()
     assert frontend._team_ok({"user": {"id": "U1"}}, require=True) is False
+
+
+def test_an_unbound_install_warns_once_that_payloads_are_not_team_checked(
+    frontend, caplog
+):
+    frontend._team_id = ""
+    payload = {"type": "message", "channel": "C1", "user": {"id": "U1"}}
+    with caplog.at_level(logging.WARNING, logger=slack_mod.logger.name):
+        assert frontend._team_ok(payload) is True
+        assert frontend._team_ok(payload, require=True) is True
+    warnings = [r for r in caplog.records if "no team binding" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "channel=C1" in warnings[0].getMessage()
 
 
 def test_a_foreign_team_drop_names_the_event_and_never_its_text(frontend, caplog):

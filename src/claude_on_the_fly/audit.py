@@ -360,8 +360,77 @@ _NOT_REPLAYED = "<not replayed>"
 _NOT_LITERAL = "codex cmd is not a string literal"
 _UNREADABLE = "codex call arguments are not readable"
 _JAIL_REFUSES = "the jail refuses this directory"
-_EXEC_CALL = re.compile(r"tools\.exec_command\s*\(")
-_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+# --- reading a code-mode cell ---
+#
+# A cell is JavaScript the audit must not run, so it is lexed, never
+# regex-scanned: text inside a string, template, comment or regex literal
+# is data, and a `tools.exec_command(` spelled there is not a call. The
+# rule throughout is mark-not-replayed rather than guess -- any shape the
+# lexer cannot read exactly (an alias, a computed member, a spread, a
+# duplicate key, a cmd built at run time) is counted, not judged.
+#
+# What this does not prove is reachability: a call in a branch that never
+# ran, or after a `return`, is still read and judged, and a call reached
+# through a name bound elsewhere (`const t = tools; t.exec_command(...)`)
+# is only counted not-replayed. The counts bound the history; they do not
+# reconstruct it.
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
+_HEX = set("0123456789abcdefABCDEF")
+# After these keywords a `/` opens a regex literal, not a division.
+_REGEX_AFTER = {
+    "return",
+    "typeof",
+    "case",
+    "delete",
+    "void",
+    "in",
+    "of",
+    "instanceof",
+    "new",
+    "yield",
+    "await",
+    "do",
+    "else",
+    "throw",
+}
+# Keywords after which a `{` is a statement block, not an object literal;
+# the distinction decides regex-versus-division after the matching `}`.
+_BLOCK_AFTER = {"else", "do", "try", "finally", "class"}
+_PUNCTUATORS = (
+    ">>>=",
+    "...",
+    "===",
+    "!==",
+    ">>>",
+    "<<=",
+    ">>=",
+    "**=",
+    "&&=",
+    "||=",
+    "??=",
+    "=>",
+    "==",
+    "!=",
+    "<=",
+    ">=",
+    "&&",
+    "||",
+    "??",
+    "?.",
+    "++",
+    "--",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "%=",
+    "&=",
+    "|=",
+    "^=",
+    "<<",
+    ">>",
+    "**",
+)
 
 
 @dataclass
@@ -372,112 +441,729 @@ class ExecCall:
     workdir: str | None = None
 
 
-def _string_end(text: str, start: int) -> int:
-    """Index just past the JS string literal opening at `start`, or -1."""
-    quote = text[start]
-    index = start + 1
-    while index < len(text):
-        if text[index] == "\\":
-            index += 2
-            continue
-        if text[index] == quote:
-            return index + 1
-        index += 1
-    return -1
+@dataclass(frozen=True)
+class _Token:
+    kind: str  # ident, string, template, number, regex, punct, error
+    # Raw source for ident/punct/number/regex; the decoded value for a
+    # string/template whose escapes read exactly.
+    text: str
+    decoded: bool = True
+    interpolated: bool = False  # a template with ${...}
+    # Lexed from inside a template interpolation. Such tokens are emitted
+    # after their template token so a call spelled there is counted, but
+    # the argument parser skips them: they are inside the template value.
+    in_template: bool = False
 
 
-def _object_at(text: str, start: int) -> tuple[str, list[tuple[int, int]]] | None:
-    """The `{...}` source opening at `start`, and where its strings sit in it."""
-    depth = 0
-    strings: list[tuple[int, int]] = []
-    index = start
-    while index < len(text):
-        char = text[index]
-        if char in "'\"`":
-            end = _string_end(text, index)
-            if end < 0:
-                return None
-            strings.append((index - start, end - start))
-            index = end
-            continue
-        depth += {"{": 1, "}": -1}.get(char, 0)
-        if depth == 0:
-            return text[start : index + 1], strings
-        index += 1
-    return None
-
-
-def _unescape(body: str) -> str:
+def _unescape_js(body: str, quote: str) -> str | None:
+    """The exact value of a JS string/template body, or None if any escape
+    cannot be read exactly: a malformed `\\x`/`\\u`, an octal escape, or a
+    lone surrogate. Guessing here would judge a command that never ran."""
+    if quote == "`":
+        # Template literals normalise CRLF and CR to LF in the raw text.
+        body = body.replace("\r\n", "\n").replace("\r", "\n")
     out: list[str] = []
     index = 0
     while index < len(body):
         char = body[index]
-        if char != "\\" or index + 1 == len(body):
+        if char != "\\":
             out.append(char)
             index += 1
             continue
+        if index + 1 == len(body):
+            return None
         code = body[index + 1]
-        if code == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", body[index + 2 : index + 6]):
-            out.append(chr(int(body[index + 2 : index + 6], 16)))
-            index += 6
+        if code in "\n\r\u2028\u2029":  # a line continuation contributes nothing
+            index += 2
+            if code == "\r" and body[index : index + 1] == "\n":
+                index += 1
             continue
+        if code == "x":
+            digits = body[index + 2 : index + 4]
+            if len(digits) != 2 or not set(digits) <= _HEX:
+                return None
+            out.append(chr(int(digits, 16)))
+            index += 4
+            continue
+        if code == "u":
+            read = _unicode_escape(body, index)
+            if read is None:
+                return None
+            out.append(read[0])
+            index = read[1]
+            continue
+        if code.isdigit():
+            # `\0` alone is NUL; any other digit escape is octal (or a
+            # legacy extension), whose value depends on strictness.
+            if code != "0" or body[index + 2 : index + 3].isdigit():
+                return None
+            out.append("\0")
+            index += 2
+            continue
+        # \n and friends, plus identity escapes: \\, \', \", \`, \${, \$.
         out.append(_ESCAPES.get(code, code))
         index += 2
     return "".join(out)
 
 
-def _literal_field(source: str, strings: list[tuple[int, int]], key: str) -> object:
-    """A key's value if it is a lone string literal, None if absent, else ...
+def _unicode_escape(body: str, index: int) -> tuple[str, int] | None:
+    """(character, next index) for the `\\u...` escape at `index`, or None."""
+    if body[index + 2 : index + 3] == "{":
+        end = body.find("}", index + 3)
+        digits = body[index + 3 : end] if end >= 0 else ""
+        if not digits or not set(digits) <= _HEX:
+            return None
+        value = int(digits, 16)
+        if value > 0x10FFFF or 0xD800 <= value <= 0xDFFF:
+            return None
+        return chr(value), end + 1
+    digits = body[index + 2 : index + 6]
+    if len(digits) != 4 or not set(digits) <= _HEX:
+        return None
+    value = int(digits, 16)
+    index += 6
+    if 0xD800 <= value <= 0xDBFF:
+        # A high surrogate is only readable as half of a pair.
+        if body[index : index + 2] != "\\u":
+            return None
+        low_digits = body[index + 2 : index + 6]
+        if len(low_digits) != 4 or not set(low_digits) <= _HEX:
+            return None
+        low = int(low_digits, 16)
+        if not 0xDC00 <= low <= 0xDFFF:
+            return None
+        return chr(0x10000 + (value - 0xD800) * 0x400 + low - 0xDC00), index + 6
+    if 0xDC00 <= value <= 0xDFFF:
+        return None
+    return chr(value), index
 
-    `...` (Ellipsis) marks a value built at run time: a variable, a template with
-    `${}`, a concatenation or a method call.
-    """
-    pattern = re.compile(rf"(?<![\w$])[\"']?{key}[\"']?(?=\s*[:,}}])")
-    for match in pattern.finditer(source):
-        # A quoted key is a string of its own; any other match inside one is text.
-        key_string = (match.start(), match.end())
-        if any(
-            start <= match.start() < end and (start, end) != key_string
-            for start, end in strings
+
+def _ident_start(char: str) -> bool:
+    return char.isalpha() or char in "_$" or ord(char) > 127
+
+
+def _ident_part(char: str) -> bool:
+    return char.isalnum() or char in "_$\u200c\u200d" or ord(char) > 127
+
+
+class _Lexer:
+    """One pass over a cell. Lexing stops at the first construct that
+    cannot be read exactly (an unterminated string, template, comment or
+    regex, a `/` that is neither clearly regex nor division); the caller
+    counts that tail as not replayed instead of scanning it for calls."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.pos = 0
+        self.failed = False
+
+    def lex(self) -> list[_Token]:
+        if self.text.startswith("#!"):
+            end = self.text.find("\n")
+            self.pos = len(self.text) if end < 0 else end
+        tokens: list[_Token] = []
+        self._run(tokens, stop_at_brace=False, in_template=False)
+        if self.failed:
+            tokens.append(_Token("error", ""))
+        return tokens
+
+    def _run(
+        self, out: list[_Token], *, stop_at_brace: bool, in_template: bool
+    ) -> bool:
+        """Lex into `out` until EOF, or the `}` closing an interpolation.
+        Returns whether that closing brace was found."""
+        prev: _Token | None = None
+        braces: list[str] = []  # "object" or "block", for regex-vs-division
+        parens: list[str] = []  # "control" or "expression", likewise
+        closed: str | None = None  # kind of the bracket `prev` just closed
+        while self.pos < len(self.text) and not self.failed:
+            if not self._skip_space_and_comments():
+                break
+            if self.pos >= len(self.text):
+                break
+            char = self.text[self.pos]
+            if stop_at_brace and char == "}" and not braces:
+                self.pos += 1
+                return True
+            token, inner = self._token(prev, closed, in_template)
+            if token is None:
+                break
+            out.append(token)
+            out.extend(inner)
+            closed = None
+            if token.kind == "punct" and token.text == "{":
+                braces.append(_brace_kind(prev))
+            elif token.kind == "punct" and token.text == "}":
+                closed = braces.pop() if braces else None
+            elif token.kind == "punct" and token.text == "(":
+                control = (
+                    prev is not None
+                    and prev.kind == "ident"
+                    and prev.text
+                    in (
+                        "if",
+                        "for",
+                        "while",
+                        "with",
+                        "switch",
+                        "catch",
+                    )
+                )
+                parens.append("control" if control else "expression")
+            elif token.kind == "punct" and token.text == ")":
+                closed = parens.pop() if parens else None
+            prev = token
+        if stop_at_brace and not self.failed:
+            self.failed = True  # EOF inside a ${...}
+        return False
+
+    def _skip_space_and_comments(self) -> bool:
+        text = self.text
+        while self.pos < len(text):
+            char = text[self.pos]
+            if char.isspace() or char in "\ufeff\u2028\u2029":
+                self.pos += 1
+            elif text.startswith("//", self.pos):
+                ends = [
+                    found
+                    for found in (
+                        text.find(mark, self.pos) for mark in "\n\r\u2028\u2029"
+                    )
+                    if found >= 0
+                ]
+                self.pos = min(ends) if ends else len(text)
+            elif text.startswith("/*", self.pos):
+                end = text.find("*/", self.pos + 2)
+                if end < 0:
+                    self.failed = True
+                    return False
+                self.pos = end + 2
+            else:
+                return True
+        return True
+
+    def _token(
+        self, prev: _Token | None, closed: str | None, in_template: bool
+    ) -> tuple[_Token | None, list[_Token]]:
+        text, char = self.text, self.text[self.pos]
+        if char in "'\"":
+            return self._string(char, in_template), []
+        if char == "`":
+            return self._template(in_template)
+        if char == "/" and self._regex_allowed(prev, closed):
+            return self._regex(in_template), []
+        if _ident_start(char) or text.startswith("\\u", self.pos):
+            return self._ident(in_template), []
+        if char.isdigit() or (
+            char == "." and text[self.pos + 1 : self.pos + 2].isdigit()
         ):
+            return self._number(in_template), []
+        for punct in _PUNCTUATORS:
+            if text.startswith(punct, self.pos) and not (
+                punct == "?." and text[self.pos + 2 : self.pos + 3].isdigit()
+            ):
+                self.pos += len(punct)
+                return _Token("punct", punct, in_template=in_template), []
+        if char in "(){}[],:;.?~!<>+-*%&|^=#@/":
+            self.pos += 1
+            return _Token("punct", char, in_template=in_template), []
+        # A stray backslash or anything else unlexable: stop rather than
+        # guess where the next token boundary is.
+        self.failed = True
+        return None, []
+
+    def _regex_allowed(self, prev: _Token | None, closed: str | None) -> bool:
+        """Whether a `/` here opens a regex literal. After a value it is
+        division; after an operator, opener or keyword it is a regex. A
+        closing bracket is decided by what it closed -- a block or a
+        control paren leaves a statement position, an object or an
+        expression paren leaves a value. With no matching opener in this
+        stretch the cell cannot be read exactly, so lexing fails."""
+        if prev is None:
+            return True
+        if prev.kind in ("string", "template", "number", "regex"):
+            return False
+        if prev.kind == "ident":
+            return prev.text in _REGEX_AFTER
+        if prev.text in ("]", "++", "--"):
+            return False
+        if prev.text in (")", "}"):
+            if closed is None:
+                self.failed = True
+                return False
+            return closed in ("block", "control")
+        return True
+
+    def _string(self, quote: str, in_template: bool) -> _Token | None:
+        text = self.text
+        index = self.pos + 1
+        while index < len(text):
+            char = text[index]
+            if char == "\\":
+                index += 2
+                if text[index - 1 : index] == "\r" and text[index : index + 1] == "\n":
+                    index += 1  # a CRLF line continuation is one escape
+                continue
+            if char == quote:
+                body = text[self.pos + 1 : index]
+                self.pos = index + 1
+                value = _unescape_js(body, quote)
+                return _Token(
+                    "string",
+                    value or "",
+                    decoded=value is not None,
+                    in_template=in_template,
+                )
+            if char in "\n\r\u2028\u2029":
+                break  # an unescaped newline ends no string; it breaks it
+            index += 1
+        self.failed = True
+        return None
+
+    def _template(self, in_template: bool) -> tuple[_Token | None, list[_Token]]:
+        text = self.text
+        index = self.pos + 1
+        segments: list[str] = []
+        inner: list[_Token] = []
+        interpolated = False
+        while index < len(text):
+            char = text[index]
+            if char == "\\":
+                index += 2
+                continue
+            if char == "`":
+                segments.append(text[self.pos + 1 : index] if not interpolated else "")
+                self.pos = index + 1
+                value = None if interpolated else _unescape_js(segments[0], "`")
+                token = _Token(
+                    "template",
+                    value or "",
+                    decoded=value is not None,
+                    interpolated=interpolated,
+                    in_template=in_template,
+                )
+                return token, inner
+            if text.startswith("${", index):
+                interpolated = True
+                self.pos = index + 2
+                # The interpolation is code, but code this audit does not
+                # evaluate: its tokens ride along marked in_template so a
+                # call spelled there is counted not-replayed, and the
+                # closing brace is found by lexing, not by counting --
+                # a `}` inside a nested string or regex closes nothing.
+                if not self._run(inner, stop_at_brace=True, in_template=True):
+                    return None, []
+                index = self.pos
+                continue
+            index += 1
+        self.failed = True
+        return None, []
+
+    def _regex(self, in_template: bool) -> _Token | None:
+        text = self.text
+        index = self.pos + 1
+        in_class = False
+        while index < len(text):
+            char = text[index]
+            if char == "\\":
+                index += 2
+                continue
+            if char in "\n\r\u2028\u2029":
+                break
+            if char == "[":
+                in_class = True
+            elif char == "]":
+                in_class = False
+            elif char == "/" and not in_class:
+                index += 1
+                while index < len(text) and _ident_part(text[index]):
+                    index += 1  # flags
+                token = _Token("regex", text[self.pos : index], in_template=in_template)
+                self.pos = index
+                return token
+            index += 1
+        self.failed = True
+        return None
+
+    def _ident(self, in_template: bool) -> _Token | None:
+        text = self.text
+        index = self.pos
+        value: list[str] = []
+        while index < len(text):
+            if text.startswith("\\u", index):
+                read = _unicode_escape(text, index)
+                if read is None:
+                    self.failed = True
+                    return None
+                value.append(read[0])
+                index = read[1]
+            elif _ident_part(text[index]) and (value or _ident_start(text[index])):
+                value.append(text[index])
+                index += 1
+            else:
+                break
+        self.pos = index
+        return _Token("ident", "".join(value), in_template=in_template)
+
+    def _number(self, in_template: bool) -> _Token:
+        text = self.text
+        index = self.pos
+        while index < len(text):
+            char = text[index]
+            if char.isalnum() or char in "._":
+                index += 1
+                if char in "eE" and text[index : index + 1] in ("+", "-"):
+                    index += 1
+            else:
+                break
+        token = _Token("number", text[self.pos : index], in_template=in_template)
+        self.pos = index
+        return token
+
+
+def _brace_kind(prev: _Token | None) -> str:
+    """Whether a `{` after `prev` opens an object literal or a block."""
+    if prev is None:
+        return "block"
+    if prev.kind == "ident":
+        if prev.text in _REGEX_AFTER or prev.text in ("const", "let", "var"):
+            return "object"
+        return "block"
+    if prev.kind == "punct" and prev.text not in (";", "{", "}", ")", "=>"):
+        return "object"
+    return "block"
+
+
+@dataclass
+class _Site:
+    """One place a cell names exec_command. Only the canonical
+    `tools.exec_command(` shape is read; every other shape is a site
+    counted not-replayed."""
+
+    start: int
+    canonical: bool
+    in_template: bool
+    arg_open: int | None = None  # token index of the call's `(`
+    arg_close: int | None = None  # matching `)`, or len(tokens) if unclosed
+
+
+def _matching(tokens: list[_Token], opening: int) -> int:
+    """Index of the `)` matching the `(` at `opening`, or len(tokens)."""
+    depth = 0
+    for index in range(opening, len(tokens)):
+        token = tokens[index]
+        if token.kind != "punct":
             continue
-        rest = source[match.end() :].lstrip()
-        if not rest.startswith(":"):
-            return ...  # shorthand `{cmd}`
-        value_at = len(source) - len(rest[1:].lstrip())
-        if source[value_at : value_at + 1] not in ("'", '"', "`"):
-            return ...
-        end = _string_end(source, value_at)
-        body = source[value_at + 1 : end - 1]
-        if source[value_at] == "`" and "${" in body:
-            return ...
-        if source[end:].lstrip()[:1] not in (",", "}"):
-            return ...
-        return _unescape(body)
+        if token.text == "(":
+            depth += 1
+        elif token.text == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(tokens)
+
+
+def _sites(tokens: list[_Token]) -> list[_Site]:
+    sites: list[_Site] = []
+    claimed: set[int] = set()  # exec_command tokens already part of a site
+
+    def at(index: int) -> _Token | None:
+        return tokens[index] if 0 <= index < len(tokens) else None
+
+    def is_punct(index: int, text: str) -> bool:
+        token = at(index)
+        return token is not None and token.kind == "punct" and token.text == text
+
+    def is_ident(index: int, text: str) -> bool:
+        token = at(index)
+        return token is not None and token.kind == "ident" and token.text == text
+
+    for index, token in enumerate(tokens):
+        if index in claimed:
+            continue
+        if is_ident(index, "tools") and not (
+            is_punct(index - 1, ".") or is_punct(index - 1, "?.")
+        ):
+            if (
+                is_punct(index + 1, ".")
+                and is_ident(index + 2, "exec_command")
+                and is_punct(index + 3, "(")
+            ):
+                sites.append(
+                    _Site(
+                        index,
+                        canonical=True,
+                        in_template=token.in_template,
+                        arg_open=index + 3,
+                        arg_close=_matching(tokens, index + 3),
+                    )
+                )
+                claimed.add(index + 2)
+                continue
+            if is_punct(index + 1, "["):
+                # tools[expr] can reach exec_command whatever expr spells;
+                # a literal key inside is the same site, not a second one.
+                key = at(index + 2)
+                if key is not None and key.kind in ("string", "template"):
+                    claimed.add(index + 2)
+                site = _Site(index, canonical=False, in_template=token.in_template)
+                if is_punct(index + 3, "]") and is_punct(index + 4, "("):
+                    site.arg_open = index + 4
+                    site.arg_close = _matching(tokens, index + 4)
+                sites.append(site)
+                continue
+        if is_ident(index, "exec_command"):
+            # An alias call, mytools.exec_command, tools?.exec_command, a
+            # destructuring, a bare reference: each names the tool in a
+            # shape whose argument this audit does not read.
+            site = _Site(index, canonical=False, in_template=token.in_template)
+            if is_punct(index + 1, "("):
+                site.arg_open = index + 1
+                site.arg_close = _matching(tokens, index + 1)
+            sites.append(site)
+            continue
+        if (
+            token.kind in ("string", "template")
+            and token.decoded
+            and token.text == "exec_command"
+            and is_punct(index - 1, "[")
+            and is_punct(index + 1, "]")
+        ):
+            site = _Site(index, canonical=False, in_template=token.in_template)
+            if is_punct(index + 2, "("):
+                site.arg_open = index + 2
+                site.arg_close = _matching(tokens, index + 2)
+            sites.append(site)
+    return sites
+
+
+def _literal_value(value: list[_Token]) -> str | None:
+    """A field value's exact string, when it is one string literal or one
+    uninterpolated template literal and nothing else."""
+    if len(value) != 1:
+        return None
+    token = value[0]
+    if (
+        token.kind in ("string", "template")
+        and token.decoded
+        and not token.interpolated
+    ):
+        return token.text
     return None
 
 
+def _argument_fields(tokens: list[_Token]) -> ExecCall | None:
+    """The call an argument token list spells, or None to not replay it.
+
+    Only the argument object's depth-1 fields are read; a nested value is
+    skipped balanced and a nested `cmd` is not this call's. Anything that
+    could change what cmd/workdir mean at run time -- a spread, a computed
+    key, a duplicate cmd/workdir, an accessor or method or shorthand in
+    their place, a non-literal value for either -- refuses the whole
+    call rather than reading the half that looks plain."""
+    # Interpolation tokens ride inside their template token's value; the
+    # field grammar never sees them.
+    tokens = [token for token in tokens if not token.in_template]
+    if (
+        len(tokens) < 2
+        or tokens[0].kind != "punct"
+        or tokens[0].text != "{"
+        or tokens[-1].kind != "punct"
+        or tokens[-1].text != "}"
+    ):
+        return None
+    fields: dict[str, list[_Token]] = {}
+    index = 1
+    last = len(tokens) - 1  # the closing brace
+
+    def skip_value(start: int) -> int | None:
+        """Index of the `,` or closing `}` ending the value at `start`."""
+        depth = 0
+        cursor = start
+        while cursor < last:
+            token = tokens[cursor]
+            if token.kind == "punct":
+                if token.text in ("(", "[", "{"):
+                    depth += 1
+                elif token.text in (")", "]", "}"):
+                    if depth == 0:
+                        return None
+                    depth -= 1
+                elif token.text == "," and depth == 0:
+                    return cursor
+            cursor += 1
+        return cursor if depth == 0 else None
+
+    def skip_balanced(start: int, opening: str, closing: str) -> int | None:
+        depth = 0
+        cursor = start
+        while cursor < last:
+            token = tokens[cursor]
+            if token.kind == "punct" and token.text == opening:
+                depth += 1
+            elif token.kind == "punct" and token.text == closing:
+                depth -= 1
+                if depth == 0:
+                    return cursor + 1
+            cursor += 1
+        return None
+
+    def skip_method(start: int) -> int | None:
+        """Past a method's `(params) {body}` starting at its `(`."""
+        after_params = skip_balanced(start, "(", ")")
+        if after_params is None or after_params >= last:
+            return None
+        if tokens[after_params].kind != "punct" or tokens[after_params].text != "{":
+            return None
+        return skip_balanced(after_params, "{", "}")
+
+    while index < last:
+        token = tokens[index]
+        if token.kind == "punct" and token.text == "...":
+            return None  # a spread can carry or override cmd/workdir
+        if token.kind == "punct" and token.text == "[":
+            return None  # a computed key can spell cmd/workdir
+        # Accessor / async / generator method: get|set|async [*] key (...
+        key_at = index
+        if token.kind == "ident" and token.text in ("get", "set", "async"):
+            probe = index + 1
+            if (
+                probe < last
+                and tokens[probe].kind == "punct"
+                and tokens[probe].text == "*"
+            ):
+                probe += 1
+            if probe < last and tokens[probe].kind in ("ident", "string", "number"):
+                after = probe + 1
+                if (
+                    after < last
+                    and tokens[after].kind == "punct"
+                    and tokens[after].text == "("
+                ):
+                    key_at = probe
+        elif token.kind == "punct" and token.text == "*":
+            key_at = index + 1
+            if key_at >= last or tokens[key_at].kind not in (
+                "ident",
+                "string",
+                "number",
+            ):
+                return None
+        key_token = tokens[key_at] if key_at < last else None
+        if key_token is None or key_token.kind not in ("ident", "string", "number"):
+            return None
+        if key_token.kind == "string" and not key_token.decoded:
+            return None  # an unreadable key could spell cmd/workdir
+        key = key_token.text
+        after_key = key_at + 1
+        following = tokens[after_key] if after_key < last else None
+        if key_at != index or (
+            following is not None
+            and following.kind == "punct"
+            and following.text == "("
+        ):
+            # A method/accessor in place of a value.
+            if key in ("cmd", "workdir"):
+                return None
+            if following is None or following.text != "(":
+                return None
+            end = skip_method(after_key)
+            if end is None:
+                return None
+            index = end
+        elif (
+            following is not None
+            and following.kind == "punct"
+            and following.text == ":"
+        ):
+            end = skip_value(after_key + 1)
+            if end is None:
+                return None
+            if key in ("cmd", "workdir"):
+                if key in fields:
+                    return None  # a duplicate: the later value wins at run time
+                fields[key] = tokens[after_key + 1 : end]
+            index = end
+        elif following is None or (following.kind == "punct" and following.text == ","):
+            # Shorthand {cmd}: the value is whatever the name holds.
+            if key in ("cmd", "workdir"):
+                return None
+            index = after_key
+        else:
+            return None
+        if index < last:
+            separator = tokens[index]
+            if separator.kind != "punct" or separator.text != ",":
+                return None
+            index += 1
+    if "cmd" not in fields:
+        return None
+    command = _literal_value(fields["cmd"])
+    if command is None:
+        return None
+    workdir = None
+    if "workdir" in fields:
+        workdir = _literal_value(fields["workdir"])
+        if workdir is None:
+            return None
+    return ExecCall(command, workdir)
+
+
 def exec_commands(script: str) -> list[ExecCall]:
-    """Every `tools.exec_command` call in a codex code-mode cell."""
+    """Every `tools.exec_command` call in a codex code-mode cell.
+
+    A call is replayed only in the canonical shape with a literal cmd (and
+    a literal workdir, when one is written). Every other naming of the
+    tool, a call nested inside another call's argument, a call inside a
+    template interpolation, and an unreadable tail of the cell each count
+    once as not replayed."""
+    tokens = _Lexer(script).lex()
+    sites = _sites(tokens)
     calls: list[ExecCall] = []
-    for match in _EXEC_CALL.finditer(script):
-        brace = (
-            match.end()
-            + len(script[match.end() :])
-            - len(script[match.end() :].lstrip())
+    for site in sites:
+        nested = any(
+            other is not site
+            and other.canonical
+            and other.arg_open is not None
+            and other.arg_close is not None
+            and other.arg_open < site.start < other.arg_close
+            for other in sites
         )
-        found = _object_at(script, brace) if script[brace : brace + 1] == "{" else None
-        if found is None:
+        poisoned = nested or site.in_template or not site.canonical
+        if not poisoned:
+            # Another naming of the tool inside this call's argument, or
+            # the unreadable tail inside it, refuses the outer call too:
+            # its argument is not the plain object it looks like.
+            poisoned = any(
+                other is not site
+                and site.arg_open is not None
+                and site.arg_close is not None
+                and site.arg_open < other.start < site.arg_close
+                for other in sites
+            ) or any(
+                token.kind == "error"
+                and site.arg_open is not None
+                and site.arg_close is not None
+                and site.arg_open < position < site.arg_close
+                for position, token in enumerate(tokens)
+            )
+        if poisoned or site.arg_open is None or site.arg_close is None:
             calls.append(ExecCall(None))
             continue
-        command = _literal_field(*found, "cmd")
-        workdir = _literal_field(*found, "workdir")
-        calls.append(
-            ExecCall(
-                command if isinstance(command, str) else None,
-                workdir if isinstance(workdir, str) else None,
-            )
-        )
+        call = _argument_fields(tokens[site.arg_open + 1 : site.arg_close])
+        calls.append(call if call is not None else ExecCall(None))
+    # The unreadable tail counts once, unless a site already counted the
+    # stretch it sits in.
+    for position, token in enumerate(tokens):
+        if token.kind != "error":
+            continue
+        if not any(
+            site.arg_open is not None
+            and site.arg_close is not None
+            and site.arg_open < position < site.arg_close
+            for site in sites
+        ):
+            calls.append(ExecCall(None))
     return calls
 
 

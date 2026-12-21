@@ -1736,6 +1736,11 @@ class SlackFrontend(Frontend):
         self._team_id = team_id
         self._own_bot_id = bot_id
         self._identity_mismatch = False
+        # One WARNING per process for teamless payloads `_team_ok` lets
+        # through (unbound, or bound but a plain message asserting no team):
+        # the acceptance is deliberate, but it must not be silent, and
+        # per-message would bury the log it is meant to surface in.
+        self._teamless_warned = False
         self._app_token = app_token
         self._user_id = user_id
         # Producer side of the background-jobs bridge. Trigger and queue resolve
@@ -1979,10 +1984,22 @@ class SlackFrontend(Frontend):
         with a team) asserting none is itself a mismatch. Plain message
         events do not reliably carry a team, so they are checked only on
         what they assert.
+
+        Both teamless acceptances -- unbound, and bound-but-unasserted --
+        warn once per process. They are the shapes a foreign workspace's
+        payload would take if it ever reached this socket, so the operator
+        gets one line naming the origin rather than silence; once, because
+        plain messages asserting no team are routine in a bound install.
         """
         if self._identity_mismatch:
             return False
         if not self._team_id:
+            if not self._teamless_warned:
+                self._teamless_warned = True
+                logger.warning(
+                    "slack: no team binding; payloads are not team-checked: %s",
+                    _payload_origin(payload),
+                )
             return True
         teams = _payload_team_ids(payload)
         if not teams:
@@ -1992,6 +2009,13 @@ class SlackFrontend(Frontend):
                     self._team_id,
                 )
                 return False
+            if not self._teamless_warned:
+                self._teamless_warned = True
+                logger.warning(
+                    "slack: payload with no team_id accepted (bound team %s): %s",
+                    self._team_id,
+                    _payload_origin(payload),
+                )
             return True
         if teams != {self._team_id}:
             logger.warning(
@@ -3678,6 +3702,10 @@ class SlackFrontend(Frontend):
 
         The backlog is popped, so a second tap is a no-op even when a replay was
         refused on the way through and so never reached the tag that clears it.
+
+        An event that names another channel is dropped, as in `_replay_gated`:
+        the press authorized this channel only. An event with no channel field
+        is this channel's own backlog and replays.
         """
         actions = body.get("actions") or []
         if not actions:
@@ -3704,6 +3732,12 @@ class SlackFrontend(Frontend):
         )
         mention = f"<@{self._user_id}>"
         for event in events:
+            # Before the budget reset: a foreign event must neither run nor
+            # refill this thread's reply budget on its way past.
+            saved_channel = str(event.get("channel") or "")
+            if saved_channel and saved_channel != channel:
+                logger.warning("replay: saved event channel changed, dropping")
+                continue
             # The reply budget is reset for every message, not once before the
             # loop. Each replay charges a turn on its way to the agent, so a
             # backlog longer than the limit would otherwise re-gate its own
@@ -5237,9 +5271,17 @@ class SlackFrontend(Frontend):
         was gated, or raised. A raise is already in the failed store, so
         stopping here would only strand the messages after it, and a skip that
         left the position behind was read again by every later scan.
+
+        A message that names another channel is dropped like the other
+        replays -- this scan was authorized for `channel` only -- but its
+        position still advances, or every later scan would re-read it. A
+        message with no channel field is this channel's own and is filled in.
         """
         cached_type = self._channel_types.get(channel, "")
         for msg in messages:
+            # Read before the fill-in below overwrites the distinction
+            # between "no channel asserted" and "this channel".
+            saved_channel = str(msg.get("channel") or "")
             if "channel" not in msg:
                 msg["channel"] = channel
             if "channel_type" not in msg:
@@ -5258,6 +5300,14 @@ class SlackFrontend(Frontend):
                     True,
                     "catch-up: message %s/%s is older than the replay window, dropping",
                     channel,
+                    ts,
+                )
+            elif saved_channel and saved_channel != channel:
+                # Not a `continue`: the position advance below must still
+                # run, or this message is re-read by every later scan.
+                logger.warning(
+                    "catch-up: saved event channel changed, dropping %s/%s",
+                    saved_channel,
                     ts,
                 )
             else:

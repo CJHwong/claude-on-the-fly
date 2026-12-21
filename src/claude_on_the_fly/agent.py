@@ -2096,7 +2096,7 @@ async def _exec(
     timeout: float | None = None,
     stdin_text: str | None = None,
 ) -> dict:
-    cmd = sandbox.wrap(cmd, workspace)
+    cmd = await sandbox.wrap_async(cmd, workspace)
     logger.debug(
         "exec: cwd=%s cmd=%s timeout=%s",
         workspace,

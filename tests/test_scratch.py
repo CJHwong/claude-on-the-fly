@@ -115,10 +115,18 @@ def test_a_turn_outside_the_workspaces_gets_no_variable(monkeypatch, tmp_path):
 
 
 def test_the_linux_jail_grants_this_chats_scratch_and_no_other(tmp_path):
-    workspace = agent.DATA_DIR / "workspaces" / "slack" / "dm" / "U7"
+    workspace = agent.DATA_DIR / "workspaces" / "slack" / "dm" / "U7-grant"
     workspace.mkdir(parents=True, exist_ok=True)
+    # `wrap` ensures before it computes grants; before that, the read-only
+    # grant computation (guidance, audit) reports no scratch rather than
+    # naming a directory that is not there.
+    assert not any(
+        path.is_relative_to(agent.DATA_DIR.resolve() / "scratch")
+        for path in sandbox._linux_grants(workspace)["read_write"]
+    )
+    scratch.ensure(workspace)
     grants = sandbox._linux_grants(workspace)
-    own = agent.DATA_DIR.resolve() / "scratch/slack/dm/U7"
+    own = agent.DATA_DIR.resolve() / "scratch/slack/dm/U7-grant"
     assert own in grants["read_write"]
     assert not any(
         path != own and path.is_relative_to(agent.DATA_DIR.resolve() / "scratch")
@@ -439,3 +447,194 @@ def test_the_sweep_never_crosses_onto_another_device(tmp_path):
     root = _chat(data)
     assert scratch._chat_directories(root.parent, root.stat().st_dev) == [root]
     assert scratch._chat_directories(root.parent, -1) == []
+
+
+# --- planted symlinks: ensure and the grant paths refuse ---
+
+
+def _victim(tmp_path: Path) -> Path:
+    """A directory a planted link points at, with state ensure must not touch."""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("x")
+    (victim / scratch.MARKER).write_text("")
+    victim.chmod(0o755)
+    _old(victim / scratch.MARKER)
+    return victim
+
+
+@pytest.mark.parametrize("planted", ["scratch", "slack", "dm", "U1"])
+def test_ensure_refuses_a_symlink_at_any_component(tmp_path, planted):
+    """mkdir/chmod/touch by path all follow the link: the victim would be
+    chmodded, marked, and then granted to the chat. Every component of
+    scratch/slack/dm/U1 is walked without following links instead."""
+    data = tmp_path / "data"
+    workspace = data / "workspaces" / "slack" / "dm" / "U1"
+    workspace.mkdir(parents=True)
+    victim = _victim(tmp_path)
+    marker_mtime = (victim / scratch.MARKER).stat().st_mtime
+    parts = ["scratch", "slack", "dm", "U1"]
+    parent = data
+    for part in parts[: parts.index(planted)]:
+        parent = parent / part
+        parent.mkdir()
+    (parent / planted).symlink_to(victim)
+    with pytest.raises(scratch.ScratchRefused, match="Remove it and retry"):
+        scratch.ensure(workspace, data)
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o755
+    assert (victim / scratch.MARKER).stat().st_mtime == marker_mtime
+    assert (victim / "keep.txt").exists()
+
+
+def test_ensure_refuses_a_file_where_the_leaf_belongs(tmp_path):
+    data = tmp_path / "data"
+    workspace = data / "workspaces" / "slack" / "dm" / "U1"
+    workspace.mkdir(parents=True)
+    leaf = data / "scratch" / "slack" / "dm" / "U1"
+    leaf.parent.mkdir(parents=True)
+    leaf.write_text("x")
+    with pytest.raises(scratch.ScratchRefused, match="Remove it and retry"):
+        scratch.ensure(workspace, data)
+    assert leaf.read_text() == "x"
+
+
+@pytest.mark.parametrize("shape", ["link", "directory", "fifo"])
+def test_ensure_refuses_a_marker_that_is_not_our_file(tmp_path, shape):
+    """The marker is touched every turn; a link would touch its target, a
+    fifo would block a plain open. Neither may pass or hang."""
+    data = tmp_path / "data"
+    root = _chat(data)
+    marker = root / scratch.MARKER
+    marker.unlink()
+    victim_file = tmp_path / "victim-file"
+    victim_file.write_text("x")
+    _old(victim_file)
+    if shape == "link":
+        marker.symlink_to(victim_file)
+    elif shape == "directory":
+        marker.mkdir()
+    else:
+        os.mkfifo(marker)
+    with pytest.raises(scratch.ScratchRefused, match="Remove it and retry"):
+        scratch.ensure(data / "workspaces" / "slack" / "dm" / "U1", data)
+    assert victim_file.stat().st_mtime < os.path.getmtime(root)
+
+
+def test_ensure_tightens_every_loose_component(tmp_path):
+    data = tmp_path / "data"
+    root = _chat(data)
+    for path in (root, root.parent, root.parent.parent, root.parent.parent.parent):
+        path.chmod(0o755)
+    scratch.ensure(data / "workspaces" / "slack" / "dm" / "U1", data)
+    for path in (root, root.parent, root.parent.parent, root.parent.parent.parent):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+
+
+def test_ensure_refuses_another_users_directory(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    _chat(data)
+    real_uid = os.getuid()
+    monkeypatch.setattr(scratch.os, "getuid", lambda: real_uid + 1)
+    with pytest.raises(scratch.ScratchRefused, match="owned by uid"):
+        scratch.ensure(data / "workspaces" / "slack" / "dm" / "U1", data)
+
+
+def test_check_reports_absence_without_creating_anything(tmp_path):
+    """Guidance and audit describe grants before ensure runs: absence is
+    None, not a refusal, and check creates nothing."""
+    data = tmp_path / "data"
+    workspace = data / "workspaces" / "slack" / "dm" / "U1"
+    workspace.mkdir(parents=True)
+    assert scratch.check(workspace, data) is None
+    assert not (data / "scratch").exists()
+    with pytest.raises(scratch.ScratchRefused, match="missing"):
+        scratch.check(workspace, data, require=True)
+    made = scratch.ensure(workspace, data)
+    assert scratch.check(workspace, data) == made
+    assert scratch.check(workspace, data, require=True) == made
+    assert scratch.check(tmp_path / "elsewhere", data) is None
+
+
+def test_check_refuses_a_planted_leaf_without_touching_it(tmp_path):
+    data = tmp_path / "data"
+    workspace = data / "workspaces" / "slack" / "dm" / "U1"
+    workspace.mkdir(parents=True)
+    victim = _victim(tmp_path)
+    leaf = data / "scratch" / "slack" / "dm" / "U1"
+    leaf.parent.mkdir(parents=True)
+    leaf.symlink_to(victim)
+    with pytest.raises(scratch.ScratchRefused, match="symlink"):
+        scratch.check(workspace, data)
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o755
+
+
+def test_the_linux_grants_refuse_a_planted_scratch_leaf(tmp_path):
+    """The grant end of the same plant: naming the leaf would bind the
+    victim read-write into the jail."""
+    import shutil
+
+    workspace = agent.DATA_DIR / "workspaces" / "slack" / "dm" / "U-plant-grant"
+    workspace.mkdir(parents=True, exist_ok=True)
+    made = scratch.ensure(workspace)
+    assert made is not None
+    victim = _victim(tmp_path)
+    shutil.rmtree(made)
+    made.symlink_to(victim)
+    try:
+        with pytest.raises(scratch.ScratchRefused, match="symlink"):
+            sandbox._linux_grants(workspace)
+    finally:
+        made.unlink()
+
+
+def test_check_refuses_a_file_and_a_foreign_directory(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    workspace = data / "workspaces" / "slack" / "dm" / "U1"
+    workspace.mkdir(parents=True)
+    leaf = data / "scratch" / "slack" / "dm" / "U1"
+    leaf.parent.mkdir(parents=True)
+    leaf.write_text("x")
+    with pytest.raises(scratch.ScratchRefused, match="not a directory"):
+        scratch.check(workspace, data)
+    leaf.unlink()
+    scratch.ensure(workspace, data)
+    real_uid = os.getuid()
+    monkeypatch.setattr(scratch.os, "getuid", lambda: real_uid + 1)
+    with pytest.raises(scratch.ScratchRefused, match="owned by uid"):
+        scratch.check(workspace, data)
+
+
+def test_check_refuses_a_component_it_cannot_inspect(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    workspace = data / "workspaces" / "slack" / "dm" / "U1"
+    workspace.mkdir(parents=True)
+    scratch.ensure(workspace, data)
+    real_lstat = Path.lstat
+
+    def guarded(self):
+        if self.name == "slack":
+            raise PermissionError("denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", guarded)
+    with pytest.raises(scratch.ScratchRefused, match="cannot be inspected"):
+        scratch.check(workspace, data)
+
+
+def test_ensure_refuses_another_users_marker(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    _chat(data)
+    real_fstat = os.fstat
+
+    class Foreign:
+        def __init__(self, info):
+            self.st_mode = info.st_mode
+            self.st_uid = info.st_uid + 1
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        return Foreign(info) if stat.S_ISREG(info.st_mode) else info
+
+    monkeypatch.setattr(scratch.os, "fstat", fstat)
+    with pytest.raises(scratch.ScratchRefused, match="regular file"):
+        scratch.ensure(data / "workspaces" / "slack" / "dm" / "U1", data)

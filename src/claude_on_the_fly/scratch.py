@@ -25,6 +25,7 @@ sweep, which keeps git trees and notes: scratch holds nothing meant to last.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import stat
@@ -39,6 +40,18 @@ MARKER = ".cotf-scratch"
 ROOT_NAME = "scratch"
 
 
+class ScratchRefused(ValueError):
+    """A scratch path is planted or foreign; the turn fails rather than use it.
+
+    The scratch tree sits under the data dir, which a jailed turn cannot write,
+    but an unjailed turn (or another local process) can plant a symlink at
+    `scratch/`, an intermediate component, the leaf, or the marker. Following
+    one would hand the chat a grant over wherever it points -- and `ensure`
+    would chmod and touch through it. Callers deliberately do not catch this:
+    the turn fails closed and the operator removes the plant.
+    """
+
+
 def directory_for(workspace: Path, data_dir: Path) -> Path | None:
     """The chat's scratch directory, or None for a directory that is no chat's."""
     workspaces = (data_dir / "workspaces").resolve()
@@ -48,8 +61,25 @@ def directory_for(workspace: Path, data_dir: Path) -> Path | None:
     return data_dir.resolve() / ROOT_NAME / resolved.relative_to(workspaces)
 
 
+def _refused(path: Path, why: str) -> ScratchRefused:
+    return ScratchRefused(
+        f"scratch: {path} {why}; refusing to use it as a chat's scratch "
+        "directory. Remove it and retry."
+    )
+
+
 def ensure(workspace: Path, data_dir: Path | None = None) -> Path | None:
-    """Create the chat's scratch directory and mark this turn's use of it."""
+    """Create the chat's scratch directory and mark this turn's use of it.
+
+    Walked component by component with `dir_fd` + `O_NOFOLLOW`, never by
+    path: `mkdir(parents=True)` / `chmod` / `touch` all follow a symlink
+    planted at any component, which would chmod the victim, write the marker
+    into it, and then grant the chat that tree. A planted link, a file where
+    a directory belongs, another user's directory, or a marker that is not a
+    regular file of ours raises `ScratchRefused` and fails the turn. The
+    data dir itself is resolved first and trusted: it is the operator's, and
+    `directory_for` already defines the mapping in resolved terms.
+    """
     if data_dir is None:
         # Deferred: agent imports sandbox, which imports this module.
         from claude_on_the_fly.agent import DATA_DIR
@@ -58,9 +88,103 @@ def ensure(workspace: Path, data_dir: Path | None = None) -> Path | None:
     target = directory_for(workspace, data_dir)
     if target is None:
         return None
-    target.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(target, 0o700)
-    (target / MARKER).touch()
+    root = data_dir.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        current = root
+        for part in target.relative_to(root).parts:
+            current = current / part
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o700, dir_fd=fd)
+            try:
+                child = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=fd,
+                )
+            except OSError as exc:
+                # ELOOP: a planted link. ENOTDIR: a file in the way. EACCES:
+                # somebody else's directory. All three are plants as far as
+                # this chat's grant is concerned.
+                raise _refused(
+                    current, f"is not a directory this daemon can open ({exc})"
+                ) from exc
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid():
+                raise _refused(current, f"is owned by uid {info.st_uid}")
+            # Tighten every layer, not just the leaf: a loose intermediate
+            # lets another local user swap the leaf for a link between turns.
+            os.fchmod(fd, 0o700)
+        try:
+            marker = os.open(
+                MARKER,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                0o600,
+                dir_fd=fd,
+            )
+        except OSError as exc:
+            raise _refused(
+                target / MARKER, f"is not a marker this daemon can open ({exc})"
+            ) from exc
+        try:
+            info = os.fstat(marker)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise _refused(
+                    target / MARKER, "is not a regular file owned by this daemon"
+                )
+            os.utime(marker)
+        finally:
+            os.close(marker)
+    finally:
+        os.close(fd)
+    return target
+
+
+def check(workspace: Path, data_dir: Path, *, require: bool = False) -> Path | None:
+    """The chat's scratch directory if it is really there, else None.
+
+    The read-only counterpart of `ensure`, for the grant paths: it creates
+    nothing and chmods nothing, it only refuses. Every component from
+    `scratch/` down must `lstat` as a real directory owned by this daemon; a
+    planted link, a file, or a foreign directory raises `ScratchRefused`
+    wherever it is found, including from the guidance and audit paths that
+    merely *describe* the grants -- describing a grant over a planted link
+    as if it were the chat's own directory is how the plant gets used.
+
+    Absence is different from a plant. Guidance is built before `ensure`
+    runs, so a chat whose scratch does not exist yet must read as "no
+    scratch to grant" (None), not as a refusal. `require=True` is for the
+    callers that run after `ensure` in the same wrap: there, a directory
+    that vanished is tampering, and it refuses too.
+    """
+    target = directory_for(workspace, data_dir)
+    if target is None:
+        return None
+    root = data_dir.resolve()
+    current = root
+    for part in target.relative_to(root).parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if require:
+                raise ScratchRefused(
+                    f"scratch: {target} was ensured for this turn but "
+                    f"{current} is missing; refusing to grant a vanished "
+                    "directory. Retry the turn."
+                ) from None
+            return None
+        except OSError as exc:
+            raise _refused(current, f"cannot be inspected ({exc})") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise _refused(current, "is a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            raise _refused(current, "is not a directory")
+        if info.st_uid != os.getuid():
+            raise _refused(current, f"is owned by uid {info.st_uid}")
     return target
 
 
