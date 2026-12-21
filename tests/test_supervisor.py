@@ -1573,7 +1573,8 @@ class TestPendingWork:
 
     def test_crons_running_commands_are_reported_as_recoverable(self, isolated_state):
         """A cancelled command re-fires on its own schedule, so this postpones
-        work rather than losing it."""
+        work rather than losing it. It does not resume: the stop cancels it,
+        and the text must say so, or an operator expects the run back now."""
         _write_extra(
             isolated_state / "state", "cron", {"running_commands": ["daily-digest"]}
         )
@@ -1582,7 +1583,14 @@ class TestPendingWork:
 
         assert pending is not None
         assert (pending.running, pending.at_risk) == (1, 0)
-        assert "resumes after the restart" in pending.describe()
+        assert pending.describe() == (
+            "cron: 1 running (cancelled, runs again at its next scheduled time)"
+        )
+
+    def test_an_idle_cron_reports_nothing(self, isolated_state):
+        _write_extra(isolated_state / "state", "cron", {"running_commands": []})
+
+        assert supervisor.pending_work("cron") is None
 
     def test_the_job_queues_depth_comes_from_the_maildir(
         self, isolated_state, monkeypatch
