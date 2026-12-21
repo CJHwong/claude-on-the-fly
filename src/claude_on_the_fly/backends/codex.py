@@ -1454,6 +1454,77 @@ def _expand_codex_prompt(prompt: str) -> str:
     return _substitute_placeholders(_strip_frontmatter(template), args_raw.strip())
 
 
+# What a lean turn (agent.lean_turn) asks codex to switch off. Measured on
+# 0.179.0 for a one-word reply: 17,550 input tokens with the defaults, 11,306
+# with these off. Switching off ten more features saved nothing.
+_LEAN_DISABLED_FEATURES = (
+    "multi_agent",
+    "browser_use",
+    "computer_use",
+    "image_generation",
+    "goals",
+    "plugins",
+)
+_FEATURES_PROBE_TIMEOUT_S = 15.0
+# Feature names per codex binary, from `codex features list`. Read once per
+# process: the installed binary changes only with an upgrade, which restarts us.
+_KNOWN_FEATURES: dict[tuple[str, ...], frozenset[str]] = {}
+
+
+async def _known_features(binary: list[str]) -> frozenset[str]:
+    """The feature names this codex knows. Empty when it cannot say.
+
+    `--disable <name>` with a name codex does not know stops it with "Unknown
+    feature flag", so a name an upgrade removed must be left out, not passed.
+    A failed probe is not cached, and it disables nothing.
+    """
+    key = tuple(binary)
+    if key in _KNOWN_FEATURES:
+        return _KNOWN_FEATURES[key]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *binary,
+            "features",
+            "list",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        logger.warning("codex: could not list its features: %s", exc)
+        return frozenset()
+    try:
+        out, _ = await asyncio.wait_for(
+            proc.communicate(), timeout=_FEATURES_PROBE_TIMEOUT_S
+        )
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        logger.warning("codex: could not list its features: timed out")
+        return frozenset()
+    if proc.returncode != 0:
+        logger.warning("codex: could not list its features: exit %s", proc.returncode)
+        return frozenset()
+    names = frozenset(
+        line.split()[0]
+        for line in out.decode(errors="replace").splitlines()
+        if line.strip()
+    )
+    _KNOWN_FEATURES[key] = names
+    return names
+
+
+async def _lean_feature_args() -> list[str]:
+    """`--disable <name>` for each lean feature the installed codex knows."""
+    known = await _known_features(["codex"])
+    return [
+        arg
+        for name in _LEAN_DISABLED_FEATURES
+        if name in known
+        for arg in ("--disable", name)
+    ]
+
+
 class CodexBackend:
     """Drives the `codex exec` CLI in non-interactive (`--json`) mode.
 
@@ -1636,6 +1707,8 @@ class CodexBackend:
         # "codex" after `--` would make it argv[1], which codex treats as the
         # subcommand. Skip the binary when the launcher is set.
         base = self._base_argv(workspace)
+        if agent.is_lean_turn() and not self.launcher:
+            base = [*base, *await _lean_feature_args()]
         if existing_thread:
             logger.debug(
                 "codex: resuming thread=%s session=%s", existing_thread, session_uuid
