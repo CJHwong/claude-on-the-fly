@@ -201,7 +201,7 @@ class TestCheckVersionRange:
 
     def test_bounded_range_is_named(self):
         verdict = check_version_range("codex", _version("codex", (0, 166, 0)))
-        assert "verified range 0.163.0..0.167.0" in verdict.message
+        assert "verified range 0.163.0..0.179.0" in verdict.message
 
     @pytest.mark.parametrize(
         ("name", "version", "prerelease"),
@@ -219,7 +219,7 @@ class TestCheckVersionRange:
 
     @pytest.mark.parametrize(
         ("name", "version"),
-        [("claude", (2, 1, 282)), ("claude", (3, 0, 0)), ("codex", (0, 168, 0))],
+        [("claude", (2, 1, 354)), ("claude", (3, 0, 0)), ("codex", (0, 180, 0))],
     )
     def test_newer_than_verified_warns(self, name, version):
         verdict = check_version_range(name, _version(name, version))
@@ -292,7 +292,7 @@ class TestFixtureMarkers:
         assert "unknown CLI 'gemini'" in problems[0]
 
     @pytest.mark.parametrize(
-        "marker", ["claude@2.1.99", "claude@9.9.9", "codex@0.162.0", "codex@0.168.0"]
+        "marker", ["claude@2.1.99", "claude@9.9.9", "codex@0.162.0", "codex@0.180.0"]
     )
     def test_out_of_range_marker_is_a_problem(self, marker):
         problems = check_fixture_text(f"# {_MARKER} {marker}\n", source="f.py")

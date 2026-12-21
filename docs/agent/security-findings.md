@@ -244,7 +244,10 @@ bases hide every other chat's `cotf-*` directory. Still shared: files a turn wri
 `/tmp` path by name, macOS `/usr/bin/mktemp` with no template (it ignores `TMPDIR` and
 uses `/var/folders`), and anything else under `/var/folders`. Narrowing those grants
 can break the agent binaries and tools that write there by name; not measured yet.
-The Linux jail gives each turn a private `/tmp`. Open for the residue.
+The Linux jail gives each turn a private `/tmp`. **Accepted for the residue** (operator
+decision, 2026-12-21): the one deployment that jails macOS turns (Avery) jails 1 chat
+and 7 cron jobs. That scope is not to grow yet, so the shared paths stay. Reopen this
+before the jail scope on any macOS host grows, and measure what narrowing breaks.
 
 ### Frontends and journal
 

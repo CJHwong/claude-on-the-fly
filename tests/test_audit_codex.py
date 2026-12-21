@@ -489,3 +489,32 @@ def test_main_does_not_warn_about_the_sandbox_mode_it_sets_itself(
     with caplog.at_level("WARNING"):
         assert audit.main(["--data-dir", str(data), str(sessions)]) == 0
     assert "COTF_SANDBOX is set in the environment" not in caplog.text
+
+
+def test_a_raw_line_separator_in_a_record_does_not_hide_its_call(tmp_path):
+    # JSON allows U+2028 unescaped. Split there, the record failed to parse
+    # and was skipped, so its call never reached the audit.
+    home = tmp_path / "home"
+    ws = home / "ws"
+    ws.mkdir(parents=True)
+    cell = json.dumps(
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "input": "// note\u2028\nawait tools.exec_command({cmd: 'gh pr create'})",
+            },
+        },
+        ensure_ascii=False,
+    )
+    rollout = _rollout(tmp_path / "sessions", _meta(ws), cell)
+    tally = audit.Tally()
+    audit.replay(
+        rollout,
+        {"gh": _tool(allow=["pr list"])},
+        lambda _cwd: _grants(home),
+        tally,
+        home=home,
+    )
+    assert tally.refused["gh"] == {"not allowlisted: pr create": 1}
