@@ -1201,6 +1201,78 @@ class TestCodexBackendRun:
             f"{agent.LEAN_SYSTEM_PROMPT}\n\n---\n\nPING"
         )
 
+    async def test_a_lean_turn_disables_the_features_this_codex_knows(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Measured on 0.179.0: 17,550 input tokens for PONG, 11,306 with these off.
+        An unknown name stops codex with "Unknown feature flag", so a name an
+        upgrade removed is left out rather than passed."""
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        known = frozenset({"multi_agent", "goals", "shell_tool"})
+
+        async def features(binary):
+            assert binary == ["codex"]
+            return known
+
+        monkeypatch.setattr(codex_mod, "_known_features", features)
+        with (
+            agent.lean_turn(),
+            patch(
+                "claude_on_the_fly.backends.codex._run_codex_exec",
+                new_callable=AsyncMock,
+                return_value=_success_result(),
+            ) as mock,
+        ):
+            await CodexBackend().run(workspace, "sess", "PING", "slack")
+
+        cmd = mock.call_args[0][1]
+        disabled = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--disable"]
+        assert disabled == ["multi_agent", "goals"]
+
+    async def test_a_normal_turn_disables_nothing(self, tmp_path: Path, monkeypatch):
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+
+        async def features(binary):
+            raise AssertionError("a normal turn does not probe features")
+
+        monkeypatch.setattr(codex_mod, "_known_features", features)
+        with patch(
+            "claude_on_the_fly.backends.codex._run_codex_exec",
+            new_callable=AsyncMock,
+            return_value=_success_result(),
+        ) as mock:
+            await CodexBackend().run(workspace, "sess", "hi", "slack")
+
+        assert "--disable" not in mock.call_args[0][1]
+
+    async def test_a_lean_turn_under_ollama_disables_nothing(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Local tokens cost nothing, and probing through `ollama launch` could
+        start a model."""
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+
+        async def features(binary):
+            raise AssertionError("no probe under a launcher")
+
+        monkeypatch.setattr(codex_mod, "_known_features", features)
+        with (
+            agent.lean_turn(),
+            patch(
+                "claude_on_the_fly.backends.codex._run_codex_exec",
+                new_callable=AsyncMock,
+                return_value=_success_result(),
+            ) as mock,
+        ):
+            await CodexBackend(launcher=OllamaLauncher(model="qwen")).run(
+                workspace, "sess", "PING", "slack"
+            )
+
+        assert "--disable" not in mock.call_args[0][1]
+
     async def test_system_prompt_prepended_to_user_prompt(self, tmp_path: Path):
         workspace = tmp_path / "ws"
         workspace.mkdir()
@@ -4212,3 +4284,48 @@ async def test_empty_reply_after_a_verified_call_cannot_trigger_a_new_delivery_t
             interactive=["codex"],
             records=(_task_complete(""),),
         )
+
+
+class TestKnownFeatures:
+    @pytest.fixture(autouse=True)
+    def _empty_cache(self, monkeypatch):
+        monkeypatch.setattr(codex_mod, "_KNOWN_FEATURES", {})
+
+    def _fake_codex(self, tmp_path: Path, body: str) -> list[str]:
+        script = tmp_path / "fake-codex"
+        script.write_text(f"#!/bin/sh\n{body}\n")
+        script.chmod(0o755)
+        return [str(script)]
+
+    async def test_it_reads_the_names_and_caches_them(self, tmp_path: Path):
+        marker = tmp_path / "calls"
+        binary = self._fake_codex(
+            tmp_path,
+            f'echo x >> {marker}\n[ "$1 $2" = "features list" ] || exit 3\n'
+            'printf "multi_agent   deprecated   true\\ngoals   stable   false\\n"',
+        )
+
+        first = await codex_mod._known_features(binary)
+        second = await codex_mod._known_features(binary)
+
+        assert first == second == frozenset({"multi_agent", "goals"})
+        assert marker.read_text() == "x\n"
+
+    async def test_a_failed_probe_knows_nothing_and_is_not_cached(
+        self, tmp_path: Path, caplog
+    ):
+        binary = self._fake_codex(tmp_path, "exit 2")
+
+        assert await codex_mod._known_features(binary) == frozenset()
+        assert codex_mod._KNOWN_FEATURES == {}
+        assert "could not list its features" in caplog.text
+
+    async def test_a_missing_binary_knows_nothing(self, tmp_path: Path):
+        missing = [str(tmp_path / "no-codex")]
+        assert await codex_mod._known_features(missing) == frozenset()
+
+    async def test_a_hung_probe_is_killed(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(codex_mod, "_FEATURES_PROBE_TIMEOUT_S", 0.2)
+        binary = self._fake_codex(tmp_path, "exec sleep 30")
+
+        assert await codex_mod._known_features(binary) == frozenset()
