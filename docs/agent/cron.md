@@ -114,6 +114,14 @@ fires once for its latest miss when that miss is inside the window. A missing re
 an unreadable one, or one written for a different expression records now and replays
 nothing. The count stops at `MAX_MISSED_COUNT`; the latest occurrence stays exact.
 
+A run that a stop cuts is a fire that never finished. For an entry with `catch_up`,
+`_marked_run` writes the run's scheduled time under `<entry>/@running` before the
+command or producer starts, and clears it when the run returns or raises. A
+cancellation leaves it, and so does a crash. On the next start `_take_cut_run` reads
+and clears the record, and the entry fires once for that time if it is inside the
+window and the missed-fire catch-up did not already fire it. Entries without
+`catch_up` write no record, so an every-minute poll costs no extra file writes.
+
 Every fire passes its scheduled time to the run: `scheduled_at` in the template, and
 `COTF_SCHEDULED_AT` in a command's or producer's environment. A prompt job carries no
 environment into the worker, so for a prompt the template is the only route.
