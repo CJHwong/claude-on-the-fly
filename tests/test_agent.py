@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import claude_on_the_fly.agent as agent_mod
+import claude_on_the_fly.sandbox as sandbox_mod
 from claude_on_the_fly.agent import (
     ATTACHMENT_PLATFORMS,
     FORMAT_HINTS,
@@ -3362,6 +3363,69 @@ class _StagedSystemPrompt:
         self.text = Path(self.path).read_text(encoding="utf-8")
         self.mode = os.stat(self.path).st_mode & 0o777
         return _cli_output()
+
+
+class TestLeanTurn:
+    """The startup canary asks for PONG. It must prove the CLI, its login and the
+    route to the model, and nothing it pays for beyond that. Measured on claude
+    2.1.353: the default tool set and the operator's CLAUDE.md files cost 39k
+    input tokens; without them the turn costs 641."""
+
+    async def test_a_lean_turn_drops_tools_skills_mcp_and_claude_md(
+        self, tmp_path, claude_projects_dir, codex_sessions_dir, monkeypatch
+    ):
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        staged = _StagedSystemPrompt()
+        seen_env: list[dict | None] = []
+
+        def capture(workspace, cmd, timeout=None, stdin_text=None):
+            seen_env.append(sandbox_mod._SESSION_ENV.get())
+            return staged(workspace, cmd, timeout, stdin_text)
+
+        def no_handoff(*args, **kwargs):
+            raise AssertionError("a lean turn carries no earlier conversation")
+
+        monkeypatch.setattr(
+            "claude_on_the_fly.transcript.prepend_latest_handoff", no_handoff
+        )
+        token = sandbox_mod.session_env({"OLLAMA_HOST": "127.0.0.1:1"})
+        try:
+            with (
+                agent_mod.lean_turn(),
+                patch(
+                    "claude_on_the_fly.agent._exec",
+                    new_callable=AsyncMock,
+                    side_effect=capture,
+                ) as mock,
+            ):
+                await ClaudeBackend().run(workspace, "sess-lean", "PING", "slack")
+        finally:
+            sandbox_mod.reset_session_env(token)
+        cmd = mock.call_args_list[0][0][1]
+        assert cmd[cmd.index("--tools") + 1] == ""
+        assert "--strict-mcp-config" in cmd
+        assert "--disable-slash-commands" in cmd
+        assert staged.text == agent_mod.LEAN_SYSTEM_PROMPT
+        assert seen_env == [
+            {"OLLAMA_HOST": "127.0.0.1:1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
+        ]
+        assert sandbox_mod._SESSION_ENV.get() is None
+
+    async def test_a_normal_turn_keeps_its_tools(
+        self, tmp_path, claude_projects_dir, codex_sessions_dir
+    ):
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        with patch(
+            "claude_on_the_fly.agent._exec",
+            new_callable=AsyncMock,
+            side_effect=_StagedSystemPrompt(),
+        ) as mock:
+            await ClaudeBackend().run(workspace, "sess-full", "hi", "slack")
+        cmd = mock.call_args_list[0][0][1]
+        assert "--tools" not in cmd
+        assert "--strict-mcp-config" not in cmd
 
 
 class TestResumeSystemPrompt:

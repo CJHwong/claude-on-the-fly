@@ -9,7 +9,9 @@ import os
 import shutil
 import tempfile
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 from claude_on_the_fly import (
     agent,
@@ -399,6 +401,31 @@ def _skill_descriptions(plugins: list[dict]) -> dict[str, str]:
     return out
 
 
+# What a lean turn (agent.lean_turn) asks claude to leave out. Measured on
+# 2.1.353 for a one-word reply: 39,212 input tokens with the defaults, 641 with
+# these. `--tools ""` drops the built-in tools, `--strict-mcp-config` every MCP
+# server but the approval shim cotf passes itself, `--disable-slash-commands`
+# the skills, and the variable the operator's CLAUDE.md files. Not `--bare`: it
+# skips the keychain login, the one thing a real turn and the canary share.
+_LEAN_ARGV = ("--tools", "", "--strict-mcp-config", "--disable-slash-commands")
+_LEAN_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
+
+
+def _lean_executor(
+    executor: Callable[..., Awaitable[dict]],
+) -> Callable[..., Awaitable[dict]]:
+    """`executor`, with the lean environment layered on for each call."""
+
+    async def run_lean(*args: Any, **kwargs: Any) -> dict:
+        token = sandbox.add_session_env(_LEAN_ENV)
+        try:
+            return await executor(*args, **kwargs)
+        finally:
+            sandbox.reset_session_env(token)
+
+    return run_lean
+
+
 class ClaudeBackend:
     """Drives the `claude` CLI.
 
@@ -481,6 +508,8 @@ class ClaudeBackend:
             `to_thread` carries this turn's context in, so the guidance
             still reads the session sender and sandbox route it must.
             """
+            if agent.is_lean_turn():
+                return self._system_prompt_args(workspace, agent.LEAN_SYSTEM_PROMPT)
             text = await asyncio.to_thread(
                 build_system_prompt,
                 platform,
@@ -498,6 +527,9 @@ class ClaudeBackend:
         else:
             base = self._native_base_argv()
             executor = agent._exec
+        if agent.is_lean_turn():
+            base = [*base, *_LEAN_ARGV]
+            executor = _lean_executor(executor)
 
         # Pick --resume vs --session-id deterministically by checking whether
         # the session JSONL exists on disk. Old code sniffed claude's error
@@ -554,7 +586,7 @@ class ClaudeBackend:
             argv = [*base, *sysprompt_args, "--resume", session_uuid]
         else:
             logger.info("No existing session %s, creating new", session_uuid)
-            if platform not in agent.NO_HANDOFF_PLATFORMS:
+            if platform not in agent.NO_HANDOFF_PLATFORMS and not agent.is_lean_turn():
                 prompt = transcript.prepend_latest_handoff(
                     workspace, prompt, session_uuid=session_uuid, platform=platform
                 )

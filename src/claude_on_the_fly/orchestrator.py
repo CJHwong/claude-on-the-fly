@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from claude_on_the_fly import (
     account_fallback,
@@ -2361,8 +2361,12 @@ class Orchestrator:
     async def _canary_turn(self) -> str:
         """The canary's agent run, with the per-turn sandbox route it needs.
 
-        One session for every start, so restarts do not pile up a transcript
-        and an account selection each. It grows by one exchange per start.
+        A new session on every start, and a lean turn (agent.lean_turn). Until
+        2026-12 it was one session for every start, to save a transcript and an
+        account selection per restart. That session grew by one exchange per
+        start and was sent whole every time: after two months one PONG cost 141k
+        to 328k input tokens. A new lean session costs a few thousand, and a
+        small file per restart.
         """
         sandbox_token = sandbox.pin_turn()
         held: ServiceSet | None = None
@@ -2387,15 +2391,16 @@ class Orchestrator:
         try:
             relay = await sandbox.open_session_relay(overrides, "canary")
             env_token = sandbox.session_env(overrides) if overrides else None
-            response = await agent.run(
-                workspace,
-                str(uuid5(NAMESPACE_URL, f"{self._platform}/canary")),
-                CANARY_PROMPT,
-                self._platform,
-                channel_context="startup canary",
-                timeout=CANARY_TIMEOUT_S,
-                profile=profile,
-            )
+            with agent.lean_turn():
+                response = await agent.run(
+                    workspace,
+                    str(uuid4()),
+                    CANARY_PROMPT,
+                    self._platform,
+                    channel_context="startup canary",
+                    timeout=CANARY_TIMEOUT_S,
+                    profile=profile,
+                )
         finally:
             if env_token is not None:
                 sandbox.reset_session_env(env_token)

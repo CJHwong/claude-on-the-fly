@@ -4950,14 +4950,39 @@ class TestStartupCanary:
         assert orch.heartbeat_extra()["canary"]["ok"] is False
 
     @pytest.mark.usefixtures("enabled")
-    async def test_one_session_serves_every_start(self, frontend: StubFrontend) -> None:
+    async def test_every_start_uses_a_new_session(self, frontend: StubFrontend) -> None:
+        """One shared session grew by one exchange per start and was sent whole
+        every time: 141k to 328k input tokens for one PONG after two months."""
         orch = Orchestrator(frontend, "slack")
 
         first = await self._run(orch, return_value=Response(body="PONG."))
         second = await self._run(orch, return_value=Response(body="PONG"))
 
         assert orch.heartbeat_extra()["canary"]["ok"] is True
-        assert first.await_args.args[1] == second.await_args.args[1]
+        assert first.await_args.args[1] != second.await_args.args[1]
+
+    @pytest.mark.usefixtures("enabled")
+    async def test_the_canary_runs_a_lean_turn(
+        self, frontend: StubFrontend, monkeypatch
+    ) -> None:
+        seen: list[bool] = []
+
+        async def run(*args, **kwargs):
+            seen.append(agent_mod.is_lean_turn())
+            return Response(body="PONG")
+
+        monkeypatch.setattr(orchestrator_mod.agent, "run", run)
+        monkeypatch.setattr(
+            orchestrator_mod.agent,
+            "resolve_profile",
+            lambda: MagicMock(mode="native"),
+        )
+        orch = Orchestrator(frontend, "slack")
+
+        await orch.run_canary()
+
+        assert seen == [True]
+        assert agent_mod.is_lean_turn() is False
 
     @pytest.mark.usefixtures("enabled")
     async def test_an_agent_error_fails_and_alerts(
