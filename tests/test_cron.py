@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import yaml
 
-from claude_on_the_fly import agent
+from claude_on_the_fly import agent, settings
 from claude_on_the_fly import cron as cron_mod
 from claude_on_the_fly.cron import (
     _NEVER_FIRE,
@@ -3212,3 +3212,130 @@ def test_usage_flag_requires_boolean_and_prompt(tmp_path):
             load_config(
                 cfg(tmp_path, {"name": "example", "cron": "* * * * *", **fields})
             )
+
+
+class TestWeakeningNotice:
+    """The cron daemon reports a live weakening of config.yaml every tick.
+
+    It wakes every minute whether or not anyone chats, so a weakening that
+    only changes how scheduled work runs (`sandbox.mode: jail -> off` on a
+    quiet weekend) reaches the operator within a minute. The chat daemon no
+    longer checks, so each weakening alerts once, from here."""
+
+    WEAKENED = "sandbox.mode: jail -> off"
+
+    @staticmethod
+    def _baseline(operator_settings, monkeypatch, document: str) -> None:
+        monkeypatch.delenv("COTF_SANDBOX", raising=False)
+        operator_settings.write_text(document)
+        settings.check_operator_settings()
+
+    @staticmethod
+    def _texts(sink: _RecordingAlertSink) -> list[str]:
+        return [result.text for _origin, result in sink.calls]
+
+    async def test_a_weakening_is_alerted_once_as_already_in_effect(
+        self, tmp_path: Path, operator_settings, monkeypatch, caplog
+    ) -> None:
+        self._baseline(operator_settings, monkeypatch, "sandbox:\n  mode: jail\n")
+        operator_settings.write_text('sandbox:\n  mode: "off"\n')
+        sink = _RecordingAlertSink()
+        cron = daemon(tmp_path, cfg(tmp_path), alert_sink=sink)
+
+        with caplog.at_level("WARNING", logger="claude_on_the_fly.cron"):
+            for _ in range(3):
+                await cron._report_weakening()
+
+        ((origin, result),) = sink.calls
+        assert origin == {"kind": "daemon", "entry": "claude-cron config weakened"}
+        assert result.ok is False
+        assert self.WEAKENED in result.text
+        assert "already in effect" in result.text
+        assert "weakened since startup" in caplog.text
+
+    async def test_nothing_weakened_sends_nothing(
+        self, tmp_path: Path, operator_settings, monkeypatch
+    ) -> None:
+        self._baseline(operator_settings, monkeypatch, 'sandbox:\n  mode: "off"\n')
+        operator_settings.write_text("sandbox:\n  mode: jail\n")
+        sink = _RecordingAlertSink()
+        cron = daemon(tmp_path, cfg(tmp_path), alert_sink=sink)
+
+        await cron._report_weakening()
+
+        assert sink.calls == []
+
+    async def test_weakening_further_is_alerted_again(
+        self, tmp_path: Path, operator_settings, monkeypatch
+    ) -> None:
+        self._baseline(operator_settings, monkeypatch, "sandbox:\n  mode: jail\n")
+        sink = _RecordingAlertSink()
+        cron = daemon(tmp_path, cfg(tmp_path), alert_sink=sink)
+
+        operator_settings.write_text("sandbox:\n  mode: env\n")
+        await cron._report_weakening()
+        operator_settings.write_text('sandbox:\n  mode: "off"\n')
+        await cron._report_weakening()
+
+        first, second = self._texts(sink)
+        assert "sandbox.mode: jail -> env" in first
+        assert self.WEAKENED in second
+
+    async def test_reverting_then_weakening_again_is_alerted_again(
+        self, tmp_path: Path, operator_settings, monkeypatch
+    ) -> None:
+        self._baseline(operator_settings, monkeypatch, "sandbox:\n  mode: jail\n")
+        sink = _RecordingAlertSink()
+        cron = daemon(tmp_path, cfg(tmp_path), alert_sink=sink)
+
+        for document in ('sandbox:\n  mode: "off"\n', "sandbox:\n  mode: jail\n"):
+            operator_settings.write_text(document)
+            await cron._report_weakening()
+        operator_settings.write_text('sandbox:\n  mode: "off"\n')
+        await cron._report_weakening()
+
+        assert len(sink.calls) == 2
+
+    async def test_without_an_alert_target_it_is_only_logged(
+        self, tmp_path: Path, operator_settings, monkeypatch, caplog
+    ) -> None:
+        self._baseline(operator_settings, monkeypatch, "sandbox:\n  mode: jail\n")
+        operator_settings.write_text('sandbox:\n  mode: "off"\n')
+        cron = daemon(tmp_path, cfg(tmp_path))
+
+        with caplog.at_level("WARNING", logger="claude_on_the_fly.cron"):
+            await cron._report_weakening()
+
+        assert self.WEAKENED in caplog.text
+
+    async def test_a_failed_alert_does_not_take_the_daemon_down(
+        self, tmp_path: Path, operator_settings, monkeypatch, caplog
+    ) -> None:
+        self._baseline(operator_settings, monkeypatch, "sandbox:\n  mode: jail\n")
+        operator_settings.write_text('sandbox:\n  mode: "off"\n')
+        cron = daemon(tmp_path, cfg(tmp_path), alert_sink=_RaisingAlertSink())
+
+        with caplog.at_level("ERROR", logger="claude_on_the_fly.cron"):
+            await cron._report_weakening()  # must not raise
+
+        assert "could not alert the config weakening" in caplog.text
+
+    async def test_every_tick_checks_without_a_chat_turn(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        cron = daemon(tmp_path, cfg(tmp_path, _hourly()))
+        ticks: list[str] = []
+
+        async def tick() -> None:
+            ticks.append("tick")
+
+        async def checked() -> None:
+            ticks.append("checked")
+            if ticks.count("checked") == 2:
+                cron._stop.set()
+
+        monkeypatch.setattr(cron, "_sleep_to_next_minute", tick)
+        monkeypatch.setattr(cron, "_report_weakening", checked)
+        await asyncio.wait_for(cron.run(), timeout=10)
+
+        assert ticks == ["tick", "checked", "tick", "checked"]

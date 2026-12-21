@@ -965,11 +965,6 @@ class Orchestrator:
         # Restart-required config fields already reported. Compared as a set rather
         # than a flag so a second edit is reported too, and reverting one clears it.
         self._restarts_reported: tuple[str, ...] = ()
-        # Live settings already reported as weakened since startup, de-duplicated
-        # the same way and independently: the two notices have opposite tense
-        # (not yet in effect vs already in effect) and must not swallow each
-        # other when both fire on one edit.
-        self._weakening_reported: tuple[str, ...] = ()
         # Whether the interruption notices already went out. Shutdown happens in
         # two steps from two places (see notify_interrupted), and a person told
         # twice that their turn died would go looking for two lost turns.
@@ -1471,29 +1466,16 @@ class Orchestrator:
             await asyncio.sleep(4)
 
     async def _report_config_restarts(self, chat_id: int) -> None:
-        """Name config edits this turn will not honour, and weakenings it will.
+        """Name config edits this turn will not honour, in its conversation.
 
-        Checked per turn. Two notices, opposite tense: a restart-required
-        edit is *not* in effect (`settings.check_reload`), while a weakened
-        live setting already is (`settings.check_weakening`) -- saving the
-        file was enough, which is exactly why it needs naming. Each is
-        reported once per distinct set and de-duplicated independently, so
-        one edit that does both sends both, and reverting either clears only
-        its own.
+        Checked per turn, and reported where the operator already is, because
+        that is where they will be right after saving the file. Reported once
+        per distinct set; reverting the edit clears it.
 
-        The restart notice goes into the conversation the turn came from: it
-        names a field, not a posture. The weakening goes to the operator's
-        alert target instead. Whoever sends the next message triggers the
-        check, and with `allowed_senders: "*"` that is anyone in the
-        workspace; the notice names the security posture (`sandbox.mode:
-        jail -> off`), and the operator must be the one who sees it. With no
-        alert target it is logged only.
-
-        Chat turns only: the caller skips background turns, and the cron /
-        jobs processes never run this check, so a weakening that only ever
-        serves those is not announced there -- the warning below lands in
-        this daemon's log when a chat turn next runs, and nowhere else.
-        Wiring the worker side is deliberately not done here.
+        A live weakening (`settings.check_weakening`) is not checked here.
+        The cron daemon checks it every minute and alerts the operator, so it
+        is reported with or without chat traffic, and once rather than once
+        per daemon.
 
         Frontend failures are swallowed on purpose. A missed notice is a worse log
         line; an exception here would kill the drain task with turns still queued.
@@ -1520,24 +1502,6 @@ class Orchestrator:
                     logger.exception(
                         "settings: could not report the restart-required change"
                     )
-        weakened = settings.check_weakening()
-        if weakened != self._weakening_reported:
-            self._weakening_reported = weakened
-            if weakened:
-                logger.warning(
-                    "settings: weakened since startup in %s: %s",
-                    settings.operator_settings(),
-                    "; ".join(weakened),
-                )
-                body = (
-                    f"Config change weakened live settings: "
-                    f"{'; '.join(weakened)}. Unlike a restart-required "
-                    "change, this is already in effect -- this turn and the "
-                    "ones after it run the weaker value, no restart needed. "
-                    f"Edit {settings.FILENAME} back to restore the startup "
-                    "posture."
-                )
-                await self._alert_operator("config weakened", body)
 
     async def _process(self, chat_id: int, turn: Turn) -> None:
         # The status spans account setup too. A setup failure that skipped the
