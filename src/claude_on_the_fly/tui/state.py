@@ -351,6 +351,8 @@ def _job_detail(entry: CronEntry) -> str:
     else the prompt text, else the prompt_file path. Kept raw — the cell
     collapses whitespace at display time.
     """
+    if entry.retention_days is not None and entry.retention_target == "inbox":
+        return "Trim each inbox over its upload cap, oldest files first"
     if entry.retention_days is not None and entry.retention_target == "scratch":
         return f"Expire scratch entries unused for {entry.retention_days} days"
     if entry.retention_days is not None:

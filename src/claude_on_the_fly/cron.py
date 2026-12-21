@@ -149,6 +149,10 @@ DEFAULT_WORKSPACE_RETENTION_DAYS = 30
 # Scratch holds clones and snapshots, nothing meant to last (see scratch.py), so
 # its default is shorter. `scratch_retention_days: 0` turns it off.
 DEFAULT_SCRATCH_RETENTION_DAYS = 14
+# With the workspace sweep off, this built-in entry still holds each inbox to
+# its upload cap (`_inbox_trim_entry`).
+INBOX_TRIM_NAME = "inbox-trim"
+INBOX_TRIM_TARGET = "inbox"
 # Root keys besides the entry list, each a built-in daily sweep.
 _RETENTION_KEYS = {
     "workspace_retention_days": (
@@ -303,9 +307,10 @@ EXAMPLE_YAML = """\
 # goes to logs/cron-<name>-<host>-<date>.log. This file auto-reloads when saved.
 #
 # A built-in daily workspace sweep removes workspace output older than
-# 30 days (memory, inbox/outbox, personas and git trees are protected).
-# Set top-level `workspace_retention_days: N` to change the age, or 0
-# to disable the sweep.
+# 30 days (memory, outbox, personas and git trees are protected) and holds
+# each inbox to its upload cap. Set top-level `workspace_retention_days: N`
+# to change the age, or 0 to disable the age sweep; an `inbox-trim` job
+# then still holds each inbox to its cap.
 #
 # A second daily sweep removes entries in each chat's scratch directory
 # ($COTF_SCRATCH) unused for 14 days. Set top-level
@@ -612,7 +617,8 @@ class CronEntry:
     success_marker: str | None = None
     record_usage: bool = False
     retention_days: int | None = None
-    # Which tree a retention entry sweeps: "workspaces" or "scratch".
+    # Which tree a retention entry sweeps: "workspaces", "scratch", or
+    # "inbox" (the cap-only inbox trim; its retention_days is 0).
     retention_target: str = "workspaces"
 
     @property
@@ -1128,6 +1134,8 @@ def load_config(path: Path, text: str | None = None) -> list[CronEntry]:
     ]
     for setting, (name, target, default, schedule) in _RETENTION_KEYS.items():
         days = _positive_int(data, setting, default, "cron config", max_value=3650)
+        if not days and target == "workspaces":
+            entries.append(_inbox_trim_entry(seen))
         if not days:
             continue
         if name in seen:
@@ -1145,6 +1153,28 @@ def load_config(path: Path, text: str | None = None) -> list[CronEntry]:
             )
         )
     return entries
+
+
+def _inbox_trim_entry(seen: set[str]) -> CronEntry:
+    """The daily inbox trim, for an install with the age sweep off.
+
+    The upload path refuses files once an inbox is at its cap, and the age
+    sweep was the only thing that brought one back under. Without it, a full
+    inbox stayed full and refused every upload after. The trim removes only
+    the oldest inbox files of an inbox over its cap; it has no opt-out,
+    because the cap without it turns into a permanent refusal.
+    """
+    if INBOX_TRIM_NAME in seen:
+        raise ValueError(
+            f"{INBOX_TRIM_NAME!r} conflicts with the built-in inbox trim, which "
+            "runs while 'workspace_retention_days' is 0; rename the entry"
+        )
+    return CronEntry(
+        name=INBOX_TRIM_NAME,
+        cron="30 3 * * *",
+        retention_days=0,
+        retention_target=INBOX_TRIM_TARGET,
+    )
 
 
 def _rename_root_key(text: str) -> tuple[str, bool]:
@@ -2244,6 +2274,15 @@ class CronDaemon:
 
     async def _run_retention(self, entry: CronEntry) -> None:
         assert entry.retention_days is not None
+        if entry.retention_target == INBOX_TRIM_TARGET:
+            count, size = await asyncio.to_thread(
+                workspace_retention.trim_inboxes,
+                agent.DATA_DIR,
+                apply=True,
+                stopping=self._stop.is_set,
+            )
+            append_log(entry.name, f"Removed {count} inbox files ({size} bytes)\n")
+            return
         if entry.retention_target == "scratch":
             count, size = await asyncio.to_thread(
                 scratch.sweep,

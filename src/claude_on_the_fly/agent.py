@@ -367,6 +367,16 @@ class InboxQuotaExceeded(ValueError):
     """The workspace inbox is at its file-count or total-bytes cap."""
 
 
+def inbox_full_line(name: str) -> str:
+    """The prompt line for an upload a full inbox refused.
+
+    A frontend puts it where "[File saved: ...]" would go, so the message
+    still reaches the agent and the agent can tell the sender why the file
+    is missing. Dropping the whole message lost the sender's text too.
+    """
+    return f"[File not saved: {name} (this conversation's inbox is full)]"
+
+
 class InboxUsage(NamedTuple):
     files: int
     bytes: int

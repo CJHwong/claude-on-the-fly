@@ -371,8 +371,10 @@ def test_the_two_sweeps_are_set_independently(tmp_path):
     entries = _cron(
         tmp_path, "workspace_retention_days: 0\nscratch_retention_days: 3\n" + _ONE
     )
+    # With the workspace sweep off, the inbox trim still runs.
     assert [(e.name, e.retention_days) for e in entries] == [
         ("a", None),
+        ("inbox-trim", 0),
         ("scratch-retention", 3),
     ]
 

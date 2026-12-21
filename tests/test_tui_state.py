@@ -156,6 +156,12 @@ class TestFrontends:
 # ---------------------------------------------------------------------------
 
 
+def _written(snap) -> list:
+    """The rows a test wrote: the built-in inbox trim, which runs whenever
+    the workspace sweep is off, is not one of them."""
+    return [job for job in snap.jobs if job.name != "inbox-trim"]
+
+
 def _write_schedule(path: Path, jobs: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Retention defaults on and would add its own job row; these tests
@@ -176,7 +182,7 @@ class TestJobs:
         snap = snapshot(
             empty_state, Path("/nonexistent/schedule.yaml"), process_check=alive_check
         )
-        assert snap.jobs == []
+        assert _written(snap) == []
         assert snap.schedule_error is None
 
     def test_well_formed_schedule_yields_jobs(self, tmp_path, empty_state, alive_check):
@@ -193,11 +199,11 @@ class TestJobs:
             ],
         )
         snap = snapshot(empty_state, schedule, process_check=alive_check)
-        assert len(snap.jobs) == 2
-        names = {j.name for j in snap.jobs}
+        assert len(_written(snap)) == 2
+        names = {j.name for j in _written(snap)}
         assert names == {"digest", "pr-watch"}
         # All jobs are prompt kind here.
-        assert all(j.kind == "prompt" for j in snap.jobs)
+        assert all(j.kind == "prompt" for j in _written(snap))
 
     def test_jobs_sorted_by_next_fire(self, tmp_path, empty_state, alive_check):
         schedule = tmp_path / "cron.yaml"
@@ -210,7 +216,7 @@ class TestJobs:
         )
         snap = snapshot(empty_state, schedule, process_check=alive_check)
         # every-min fires before daily on any reasonable now.
-        assert snap.jobs[0].name == "every-min"
+        assert _written(snap)[0].name == "every-min"
 
     def test_one_shot_entry_fires_at_its_time(self, tmp_path, empty_state, alive_check):
         """An `at:` entry has no cron expression; handing None to croniter
@@ -225,16 +231,16 @@ class TestJobs:
         )
         snap = snapshot(empty_state, schedule, process_check=alive_check)
         assert snap.schedule_error is None
-        once = next(j for j in snap.jobs if j.name == "once")
+        once = next(j for j in _written(snap) if j.name == "once")
         assert once.next_fire == datetime(2099, 1, 2, 9, 30)
         assert once.cron == "at 09:30"
-        assert snap.jobs[-1].name == "once"
+        assert _written(snap)[-1].name == "once"
 
     def test_malformed_yaml_reports_error(self, tmp_path, empty_state, alive_check):
         schedule = tmp_path / "cron.yaml"
         schedule.write_text("entries: not-a-list")
         snap = snapshot(empty_state, schedule, process_check=alive_check)
-        assert snap.jobs == []
+        assert _written(snap) == []
         assert snap.schedule_error is not None
 
     def test_job_detail_prefers_the_command(self, tmp_path, empty_state, alive_check):
@@ -253,7 +259,7 @@ class TestJobs:
             ],
         )
         snap = snapshot(empty_state, schedule, process_check=alive_check)
-        assert snap.jobs[0].detail == "~/scripts/prune.sh --verbose"
+        assert _written(snap)[0].detail == "~/scripts/prune.sh --verbose"
 
     def test_job_detail_keeps_the_prompt_text(self, tmp_path, empty_state, alive_check):
         """The preview shows the prompt as written (newlines intact); the table
@@ -270,7 +276,7 @@ class TestJobs:
             ],
         )
         snap = snapshot(empty_state, schedule, process_check=alive_check)
-        assert snap.jobs[0].detail == "summarise\nmy inbox\n\nplease"
+        assert _written(snap)[0].detail == "summarise\nmy inbox\n\nplease"
 
     def test_job_detail_shows_the_prompt_file_path(
         self, tmp_path, empty_state, alive_check
@@ -291,7 +297,7 @@ class TestJobs:
             ],
         )
         snap = snapshot(empty_state, schedule, process_check=alive_check)
-        assert snap.jobs[0].detail == str(prompt_file)
+        assert _written(snap)[0].detail == str(prompt_file)
 
     def test_job_detail_keeps_a_long_prompt_in_full(
         self, tmp_path, empty_state, alive_check
@@ -303,7 +309,7 @@ class TestJobs:
             [{"name": "digest", "cron": "0 9 * * *", "prompt": "x" * 500}],
         )
         snap = snapshot(empty_state, schedule, process_check=alive_check)
-        assert snap.jobs[0].detail == "x" * 500
+        assert _written(snap)[0].detail == "x" * 500
 
 
 class TestJobPreview:
@@ -319,7 +325,7 @@ class TestJobPreview:
             [{"name": "digest", "cron": "0 9 * * *", "prompt": "summarise\nmy inbox"}],
         )
         snap = snapshot(empty_state, schedule, process_check=alive_check)
-        assert snap.jobs[0].preview == "summarise\nmy inbox"
+        assert _written(snap)[0].preview == "summarise\nmy inbox"
 
     def test_a_bare_command_is_its_own_preview(
         self, tmp_path, empty_state, alive_check
@@ -330,7 +336,7 @@ class TestJobPreview:
             [{"name": "prune", "cron": "0 4 * * *", "command": "prune.sh"}],
         )
         snap = snapshot(empty_state, schedule, process_check=alive_check)
-        assert snap.jobs[0].preview == "prune.sh"
+        assert _written(snap)[0].preview == "prune.sh"
 
     def test_a_producer_shows_the_command_and_the_prompt(
         self, tmp_path, empty_state, alive_check
@@ -349,9 +355,9 @@ class TestJobPreview:
                 },
             ],
         )
-        preview = (
-            snapshot(empty_state, schedule, process_check=alive_check).jobs[0].preview
-        )
+        preview = _written(snapshot(empty_state, schedule, process_check=alive_check))[
+            0
+        ].preview
         assert preview == (
             "--- command ---\nacli jira search | jq -c '.[]'\n\n"
             "--- prompt ---\nwork on {{ item.key }}"
@@ -368,9 +374,9 @@ class TestJobPreview:
             schedule,
             [{"name": "digest", "cron": "0 9 * * *", "prompt_file": str(prompt_file)}],
         )
-        preview = (
-            snapshot(empty_state, schedule, process_check=alive_check).jobs[0].preview
-        )
+        preview = _written(snapshot(empty_state, schedule, process_check=alive_check))[
+            0
+        ].preview
         assert preview == f"--- prompt ({prompt_file}) ---\nsummarise my inbox"
 
     def test_an_edited_prompt_file_shows_its_new_text(
@@ -385,13 +391,13 @@ class TestJobPreview:
             schedule,
             [{"name": "digest", "cron": "0 9 * * *", "prompt_file": str(prompt_file)}],
         )
-        first = (
-            snapshot(empty_state, schedule, process_check=alive_check).jobs[0].preview
-        )
+        first = _written(snapshot(empty_state, schedule, process_check=alive_check))[
+            0
+        ].preview
         prompt_file.write_text("second, longer")
-        second = (
-            snapshot(empty_state, schedule, process_check=alive_check).jobs[0].preview
-        )
+        second = _written(snapshot(empty_state, schedule, process_check=alive_check))[
+            0
+        ].preview
         assert "first" in first
         assert "second, longer" in second
 
@@ -432,9 +438,9 @@ class TestJobPreview:
             schedule,
             [{"name": "digest", "cron": "0 9 * * *", "prompt_file": str(prompt_file)}],
         )
-        preview = (
-            snapshot(empty_state, schedule, process_check=alive_check).jobs[0].preview
-        )
+        preview = _written(snapshot(empty_state, schedule, process_check=alive_check))[
+            0
+        ].preview
         assert f"[truncated at {PREVIEW_MAX_CHARS} characters]" in preview
         assert preview.count("x") == PREVIEW_MAX_CHARS
 
@@ -452,9 +458,9 @@ class TestJobPreview:
         )
         snapshot(empty_state, schedule, process_check=alive_check)
         prompt_file.unlink()
-        preview = (
-            snapshot(empty_state, schedule, process_check=alive_check).jobs[0].preview
-        )
+        preview = _written(snapshot(empty_state, schedule, process_check=alive_check))[
+            0
+        ].preview
         assert "[cannot read:" in preview
 
     def test_a_read_failure_is_not_cached(self, tmp_path, empty_state, alive_check):
@@ -474,11 +480,15 @@ class TestJobPreview:
         snapshot(empty_state, schedule, process_check=alive_check)
         prompt_file.unlink()
         assert "[cannot read:" in (
-            snapshot(empty_state, schedule, process_check=alive_check).jobs[0].preview
+            _written(snapshot(empty_state, schedule, process_check=alive_check))[
+                0
+            ].preview
         )
         prompt_file.write_text("back again")
         assert "back again" in (
-            snapshot(empty_state, schedule, process_check=alive_check).jobs[0].preview
+            _written(snapshot(empty_state, schedule, process_check=alive_check))[
+                0
+            ].preview
         )
 
 
