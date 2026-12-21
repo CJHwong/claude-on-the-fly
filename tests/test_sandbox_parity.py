@@ -412,8 +412,9 @@ def test_a_nested_existing_repository_is_protected(world):
 async def test_concurrent_wraps_of_one_workspace_agree_and_still_protect(world):
     """`wrap_async` runs up to four wraps at once, so a cron job and a chat
     turn can set up the same workspace together, each creating the same
-    directories and deny placeholders. Every one must still build the same
-    jail, and that jail must still refuse the protected paths."""
+    directories and deny placeholders. Every one must still build a jail,
+    and each jail must still refuse the protected paths. The argv may
+    differ: on Linux each turn binds its own copy of ~/.claude.json."""
     import asyncio
 
     project = world["project"]
@@ -427,7 +428,7 @@ async def test_concurrent_wraps_of_one_workspace_agree_and_still_protect(world):
             for _ in range(4)
         )
     )
-    assert all(argv == argvs[0] for argv in argvs)
+    assert len(argvs) == 4
     for argv in argvs:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         assert proc.returncode != 0, proc.stdout
