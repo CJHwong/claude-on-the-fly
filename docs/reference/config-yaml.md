@@ -493,7 +493,7 @@ not an unbounded workspace history replay. None of these bounds is a setting.
 | `job_command` | string / `$job` | Prefix for background work; empty disables | Restart Slack |
 | `alert_target` | string / unset | Slack channel or DM id for alerts: cron and job failures, a Slack message handler that raises (at most one alert per 30 minutes), and a failed startup canary; unset disables alerts | Next alert |
 | `unlisted_bots` | string / `ask` | What a post from an unlisted bot that tags the agent gets: `ask` drops it and posts an approval card, `allow` answers it (mention-only), `drop` only logs it. See [Unlisted bots that tag the agent](#unlisted-bots-that-tag-the-agent) | Immediate |
-| `startup_canary` | boolean / `false` | At startup, run one agent turn that must answer `PONG`; a failure is logged, shown in the dashboard and `claude-tui status`, and sent to `alert_target`. Costs one agent turn per start | Startup |
+| `startup_canary` | boolean / `false` | At startup, run one agent turn that must answer `PONG`; a failure is logged, shown in the dashboard and `claude-tui status`, and sent to `alert_target`. Costs one small turn per start: a new session, a one-line system prompt, and on claude no tools, skills, MCP servers or CLAUDE.md files | Startup |
 | `progress_end_label` | boolean / `false` | When a turn ends, add `✓ Completed` or `■ Stopped` as the last line of its progress timeline in a DM or group DM | Immediate |
 | `session_cap` | positive integer / `1000` | Retained thread sessions; invalid uses default | Immediate |
 | `reply_soft_limit` | positive integer / `10` | Turns admitted per thread before `$continue` is required; a turn counts when it reaches the agent, so messages queued behind a running one are counted too | Immediate |

@@ -1606,6 +1606,10 @@ class CodexBackend:
         # every turn inflates tokens (~4.7KB per turn) and bloats context.
         if existing_thread:
             composed_prompt = prompt
+        elif agent.is_lean_turn():
+            # codex has no switch for its built-in tools, so a lean turn drops
+            # only what cotf adds: the full prompt and the earlier conversation.
+            composed_prompt = f"{agent.LEAN_SYSTEM_PROMPT}\n\n---\n\n{prompt}"
         else:
             user_payload = prompt
             if platform not in agent.NO_HANDOFF_PLATFORMS:

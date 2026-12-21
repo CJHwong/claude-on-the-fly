@@ -19,7 +19,7 @@ import shutil
 import stat
 import time
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -1795,6 +1795,32 @@ def reset_progress_sink(token: Token[Callable[[str], None] | None]) -> None:
 def progress_sink() -> Callable[[str], None] | None:
     """Return the current turn's progress sink, if one was installed."""
     return _PROGRESS_SINK.get()
+
+
+# A turn that only proves the backend answers: the startup canary. The backends
+# then send LEAN_SYSTEM_PROMPT instead of the full one, carry no earlier
+# conversation, and ask the CLI to load as little as it can. A ContextVar for
+# the same reason as _PROGRESS_SINK: only the canary sets it, and a parameter
+# would change every backend's `run` and every fake that stands in for one.
+_LEAN_TURN: ContextVar[bool] = ContextVar("cotf_lean_turn", default=False)
+LEAN_SYSTEM_PROMPT = (
+    "This is a health check from the service that runs you. "
+    "Answer the message exactly as it asks."
+)
+
+
+@contextlib.contextmanager
+def lean_turn() -> Iterator[None]:
+    """Run the turns inside this block as lean turns."""
+    token = _LEAN_TURN.set(True)
+    try:
+        yield
+    finally:
+        _LEAN_TURN.reset(token)
+
+
+def is_lean_turn() -> bool:
+    return _LEAN_TURN.get()
 
 
 class InterimRelay:

@@ -498,6 +498,11 @@ async def open_session_relay(overrides: dict[str, str], key: str) -> SessionRela
     return SessionRelay(relay, _SESSION_SOCKETS.set(sockets))
 
 
+def add_session_env(values: dict[str, str]) -> Token[dict[str, str] | None]:
+    """Layer `values` onto this turn's existing overrides. Reset with the token."""
+    return _SESSION_ENV.set({**(_SESSION_ENV.get() or {}), **values})
+
+
 def reset_session_env(token: Token[dict[str, str] | None]) -> None:
     _SESSION_ENV.reset(token)
 

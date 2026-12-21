@@ -757,7 +757,8 @@ slack:
   # raises, or a startup canary that fails.
   # alert_target: C0123456789
   # Run one real agent turn at startup and alert if it does not answer PONG.
-  # Proves the agent CLI and its login work from this daemon. Costs one turn per start.
+  # Proves the agent CLI and its login work from this daemon. Costs one small turn
+  # per start: a new session with a one-line prompt and no tools where the CLI allows.
   # startup_canary: false
 
   # Add a last line to a DM's progress timeline when the turn ends: "✓ Completed"

@@ -1173,6 +1173,34 @@ class TestCodexBackendRun:
         # and the rollout already carries everything it put on stdout.
         assert "--json" not in cmd
 
+    async def test_a_lean_turn_sends_only_the_lean_prompt(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """codex has no switch for its built-in tools, so a lean turn drops only
+        what cotf adds: the full system prompt and the earlier conversation."""
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+
+        def no_handoff(*args, **kwargs):
+            raise AssertionError("a lean turn carries no earlier conversation")
+
+        monkeypatch.setattr(
+            "claude_on_the_fly.transcript.prepend_latest_handoff", no_handoff
+        )
+        with (
+            agent.lean_turn(),
+            patch(
+                "claude_on_the_fly.backends.codex._run_codex_exec",
+                new_callable=AsyncMock,
+                return_value=_success_result(),
+            ) as mock,
+        ):
+            await CodexBackend().run(workspace, "sess", "PING", "slack")
+
+        assert mock.call_args[0][1][-1] == (
+            f"{agent.LEAN_SYSTEM_PROMPT}\n\n---\n\nPING"
+        )
+
     async def test_system_prompt_prepended_to_user_prompt(self, tmp_path: Path):
         workspace = tmp_path / "ws"
         workspace.mkdir()
