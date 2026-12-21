@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -638,3 +639,75 @@ def test_ensure_refuses_another_users_marker(tmp_path, monkeypatch):
     monkeypatch.setattr(scratch.os, "fstat", fstat)
     with pytest.raises(scratch.ScratchRefused, match="regular file"):
         scratch.ensure(data / "workspaces" / "slack" / "dm" / "U1", data)
+
+
+# --- concurrent ensures ------------------------------------------------------
+
+
+def _all_at_once(call, workers: int = 4) -> list[BaseException]:
+    """Run `call` in `workers` threads released together; their errors."""
+    import threading
+
+    gate = threading.Barrier(workers)
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        gate.wait()
+        try:
+            call()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return errors
+
+
+def test_concurrent_ensures_of_one_chat_all_succeed(tmp_path):
+    """`wrap_async` runs up to four wraps at once, so a cron job and a chat
+    turn can ensure the same scratch together. On APFS, concurrent
+    open(O_CREAT) of one new name can fail with ENOENT, which read as a
+    planted marker and refused the turn (about 1 in 10 on macOS 27)."""
+    for trial in range(50):
+        data = tmp_path / f"data{trial}"
+        workspace = data / "workspaces" / "slack" / "dm" / "U1"
+        workspace.mkdir(parents=True)
+        assert _all_at_once(partial(scratch.ensure, workspace, data)) == []
+
+
+def test_a_marker_someone_else_creates_first_is_opened(tmp_path, monkeypatch):
+    """The open-or-create sequence: missing on the first open, created by a
+    concurrent caller before our exclusive create, then opened as theirs."""
+    real_open = os.open
+    seen: list[str] = []
+
+    def racing_open(path, flags, *args, **kwargs):
+        if flags & os.O_EXCL:
+            seen.append("exclusive")
+            real_open(path, os.O_WRONLY | os.O_CREAT, 0o600, **kwargs)  # them
+            raise FileExistsError(path)
+        seen.append("existing")
+        return real_open(path, flags, *args, **kwargs)
+
+    folder = tmp_path / "chat"
+    folder.mkdir()
+    dir_fd = os.open(folder, os.O_RDONLY)
+    monkeypatch.setattr(scratch.os, "open", racing_open)
+    try:
+        os.close(scratch.open_marker("m", dir_fd=dir_fd))
+    finally:
+        os.close(dir_fd)
+    assert seen == ["existing", "exclusive", "existing"]
+    assert (folder / "m").is_file()
+
+
+def test_a_marker_that_keeps_vanishing_gives_up(tmp_path, monkeypatch):
+    def vanishing(path, flags, *args, **kwargs):
+        raise FileExistsError(path) if flags & os.O_EXCL else FileNotFoundError(path)
+
+    monkeypatch.setattr(scratch.os, "open", vanishing)
+    with pytest.raises(FileNotFoundError):
+        scratch.open_marker(tmp_path / "m")

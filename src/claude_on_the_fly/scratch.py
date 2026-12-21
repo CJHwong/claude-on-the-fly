@@ -68,6 +68,39 @@ def _refused(path: Path, why: str) -> ScratchRefused:
     )
 
 
+# Attempts at open-or-create before a marker that keeps vanishing is an error.
+_MARKER_ATTEMPTS = 8
+
+
+def open_marker(
+    path: Path | str,
+    *,
+    dir_fd: int | None = None,
+    flags: int = os.O_RDWR,
+) -> int:
+    """Open a marker file, creating it (0600) if missing. Returns the fd.
+
+    Never `O_CREAT` without `O_EXCL` on a name several callers share: on
+    APFS, concurrent `open(O_CREAT)` of one new name can fail with ENOENT
+    although the directory exists, and callers read that as a planted marker
+    and refuse the turn. Instead: open the existing file; if it is missing,
+    create it exclusively; if a concurrent caller created it first, open
+    theirs. `O_NOFOLLOW | O_NONBLOCK` always: a planted link is refused, a
+    planted FIFO does not block. The caller still checks what it opened.
+    """
+    base = flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    for _attempt in range(_MARKER_ATTEMPTS):
+        try:
+            return os.open(path, base, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        try:
+            return os.open(path, base | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+        except FileExistsError:
+            continue
+    raise FileNotFoundError(f"{path} kept vanishing while being opened")
+
+
 def ensure(workspace: Path, data_dir: Path | None = None) -> Path | None:
     """Create the chat's scratch directory and mark this turn's use of it.
 
@@ -119,12 +152,7 @@ def ensure(workspace: Path, data_dir: Path | None = None) -> Path | None:
             # lets another local user swap the leaf for a link between turns.
             os.fchmod(fd, 0o700)
         try:
-            marker = os.open(
-                MARKER,
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                0o600,
-                dir_fd=fd,
-            )
+            marker = open_marker(MARKER, dir_fd=fd)
         except OSError as exc:
             raise _refused(
                 target / MARKER, f"is not a marker this daemon can open ({exc})"

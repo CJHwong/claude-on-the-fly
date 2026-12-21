@@ -883,11 +883,7 @@ def ensure_turn_tmpdir(workspace: Path) -> Path:
     # directory itself.
     marker = path / _TURN_TMP_MARKER
     try:
-        fd = os.open(
-            marker,
-            os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-            0o600,
-        )
+        fd = scratch.open_marker(marker, flags=os.O_WRONLY)
     except OSError as exc:
         raise SandboxBoundaryError(
             f"sandbox: {marker} is not a marker this daemon can open ({exc}); "

@@ -13,6 +13,7 @@ import hashlib
 import os
 import re
 import stat
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -558,3 +559,14 @@ def test_an_aside_directory_it_cannot_reread_goes_back(sweep_root, monkeypatch, 
         assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
     assert (entry / "deep" / "file").exists()
     assert "cannot re-read" in caplog.text
+
+
+def test_concurrent_ensures_of_one_turn_tmpdir_all_succeed(tmp_path, tmp_root):
+    """Same race as the scratch marker: concurrent O_CREAT of the marker on
+    APFS could fail with ENOENT and refuse the turn."""
+    from tests.test_scratch import _all_at_once
+
+    for trial in range(50):
+        workspace = tmp_path / f"ws{trial}"
+        workspace.mkdir()
+        assert _all_at_once(partial(sandbox.ensure_turn_tmpdir, workspace)) == []

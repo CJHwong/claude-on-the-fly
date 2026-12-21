@@ -409,6 +409,31 @@ def test_a_nested_existing_repository_is_protected(world):
     assert _run(["/bin/sh", "-c", f"mv {nested}/.git {nested}/moved"], project) != 0
 
 
+async def test_concurrent_wraps_of_one_workspace_agree_and_still_protect(world):
+    """`wrap_async` runs up to four wraps at once, so a cron job and a chat
+    turn can set up the same workspace together, each creating the same
+    directories and deny placeholders. Every one must still build the same
+    jail, and that jail must still refuse the protected paths."""
+    import asyncio
+
+    project = world["project"]
+    nested = project / "sub"
+    (nested / ".git" / "hooks").mkdir(parents=True)
+    (nested / ".git" / "config").write_text("[core]\n")
+    target = nested / ".git" / "config"
+    argvs = await asyncio.gather(
+        *(
+            sandbox.wrap_async(["/bin/sh", "-c", f"echo x >> {target}"], project)
+            for _ in range(4)
+        )
+    )
+    assert all(argv == argvs[0] for argv in argvs)
+    for argv in argvs:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        assert proc.returncode != 0, proc.stdout
+    assert target.read_text() == "[core]\n"
+
+
 def test_another_spelling_cannot_write_a_protected_repository(world):
     """On a case-folding filesystem (macOS APFS by default) `.git/HOOKS` and
     `.GIT/hooks` open the same files as `.git/hooks`. The jail names the
