@@ -7301,13 +7301,33 @@ class TestABotsThreadBroadcastIsABotReply:
         and `bot_id`. The bot identity decides: an untrusted bot is refused
         on the plain reply and the broadcast alike, even though the `user`
         riding along is an allowed sender -- otherwise any app could borrow
-        an allowed user's id to walk past the trusted-bot list."""
+        an allowed user's id to walk past the trusted-bot list.
+
+        Slack lookup tells the two apart: a bot user says `is_bot`. A live
+        person's id on an app post means their own app holds their user
+        token, and that post is theirs (test_slack_parser covers it)."""
         plain = _thread_reply("U_ALLOWED", "<@U_SELF> please check", broadcast=False)
         cast = _thread_reply("U_ALLOWED", "<@U_SELF> please check", broadcast=True)
         plain["bot_id"] = cast["bot_id"] = "B_APP"
-        plain_fe, broadcast_fe = await _ingest_pair(tmp_path, plain, cast)
+        bot_user = AsyncMock(return_value=False)
+        with patch.object(SlackFrontend, "_is_live_person", bot_user):
+            plain_fe, broadcast_fe = await _ingest_pair(tmp_path, plain, cast)
         plain_fe._on_message.assert_not_awaited()
         broadcast_fe._on_message.assert_not_awaited()
+        assert bot_user.await_count == 2
+
+        # The same pair from a live person's own app is that person: plain
+        # and broadcast alike.
+        plain = _thread_reply("U_ALLOWED", "<@U_SELF> please check", broadcast=False)
+        cast = _thread_reply("U_ALLOWED", "<@U_SELF> please check", broadcast=True)
+        plain["bot_id"] = cast["bot_id"] = "B_APP"
+        person = AsyncMock(return_value=True)
+        with patch.object(SlackFrontend, "_is_live_person", person):
+            plain_fe, broadcast_fe = await _ingest_pair(
+                tmp_path / "person", plain, cast
+            )
+        plain_fe._on_message.assert_awaited_once()
+        broadcast_fe._on_message.assert_awaited_once()
 
         # Trusted, the same pair dispatches like any trusted bot post,
         # plain and broadcast alike.

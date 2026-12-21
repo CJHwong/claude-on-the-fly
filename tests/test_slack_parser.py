@@ -1167,6 +1167,108 @@ class TestIngestEventTrustedBot:
         await fe._ingest_event(_bot_event(bot_id="B_OTHER"))
         fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
 
+    @staticmethod
+    def _personal_app_post(**overrides) -> dict:
+        # A person's own app (slacker.sh, a Slack workflow client) posting
+        # with their user token: Slack stamps the person's `user` beside the
+        # app's bot_id and bot_profile, and sets no subtype.
+        event = {
+            "type": "message",
+            "text": "<@UBOT> what changed in ACE-1?",
+            "user": "U_PERSON",
+            "bot_id": "B_PERSONAL_APP",
+            "app_id": "A_PERSONAL_APP",
+            "bot_profile": {"id": "B_PERSONAL_APP", "app_id": "A_PERSONAL_APP"},
+            "channel": "C07EBTHK6",
+            "channel_type": "channel",
+            "ts": "1781239500.000100",
+        }
+        event.update(overrides)
+        return event
+
+    @staticmethod
+    def _users_info(fe: SlackFrontend, **user) -> AsyncMock:
+        mock = AsyncMock(return_value={"user": {"id": "U_PERSON", **user}})
+        fe._app.client.users_info = mock  # type: ignore[invalid-assignment]
+        return mock
+
+    async def test_a_person_posting_through_their_own_app_is_that_person(self):
+        fe = _make_frontend()
+        lookup = self._users_info(fe, is_bot=False, deleted=False)
+        await fe._ingest_event(self._personal_app_post())
+        fe._on_message.assert_awaited_once()  # type: ignore[union-attr]
+        lookup.assert_awaited_once_with(user="U_PERSON")
+        # The second post reuses the answer instead of asking Slack again.
+        await fe._ingest_event(self._personal_app_post(ts="1781239500.000200"))
+        assert lookup.await_count == 1
+
+    async def test_a_personal_app_post_still_meets_the_person_allowlist(self):
+        fe = _make_frontend(allowed_user_ids={"U_SOMEONE_ELSE"})
+        self._users_info(fe, is_bot=False, deleted=False)
+        await fe._ingest_event(self._personal_app_post())
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+
+    async def test_a_blocked_person_stays_blocked_through_an_app(self):
+        fe = _make_frontend(blocked_senders={"U_PERSON"})
+        self._users_info(fe, is_bot=False, deleted=False)
+        await fe._ingest_event(self._personal_app_post())
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+
+    @pytest.mark.parametrize(
+        "user",
+        [{"is_bot": True, "deleted": False}, {"is_bot": False, "deleted": True}],
+        ids=["bot-user", "deactivated"],
+    )
+    async def test_an_app_post_whose_user_is_not_a_live_person_stays_a_bot(self, user):
+        # A bot-token app stamps its own bot user as `user`: that is the
+        # post d88edd8 stopped `*` from admitting, and it stays stopped.
+        fe = _make_frontend()
+        self._users_info(fe, **user)
+        await fe._ingest_event(self._personal_app_post())
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+
+    async def test_a_failed_person_lookup_drops_the_post_loudly(self, caplog):
+        fe = _make_frontend()
+        fe._app.client.users_info = AsyncMock(side_effect=RuntimeError("ratelimited"))  # type: ignore[invalid-assignment]
+        with caplog.at_level("WARNING", logger="claude_on_the_fly.slack"):
+            await fe._ingest_event(self._personal_app_post())
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+        assert "U_PERSON" in caplog.text and "ratelimited" in caplog.text
+        # A failure is not remembered: the next post asks again.
+        assert "U_PERSON" not in fe._human_user_cache
+
+    async def test_a_bot_message_subtype_is_a_bot_whatever_user_it_names(self):
+        fe = _make_frontend()
+        lookup = self._users_info(fe, is_bot=False, deleted=False)
+        await fe._ingest_event(self._personal_app_post(subtype="bot_message"))
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+        lookup.assert_not_awaited()
+
+    async def test_our_own_user_through_another_app_is_not_a_person(self):
+        # The agent's own scripts post with its user token through other
+        # apps. Taking those as a person would make the agent answer itself.
+        fe = _make_frontend()
+        lookup = self._users_info(fe, is_bot=False, deleted=False)
+        await fe._ingest_event(self._personal_app_post(user="UBOT"))
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+        lookup.assert_not_awaited()
+
+    async def test_a_listed_app_keeps_its_bot_policy(self):
+        # An operator who listed the app chose the bot path and its policy.
+        fe = _make_frontend(
+            allowed_bot_ids={"B_PERSONAL_APP"},
+            bot_policies={
+                "B_PERSONAL_APP": {
+                    "mode": "selective",
+                    "drop_before_ai": [{"name": "ace", "match": "ACE-1"}],
+                }
+            },
+        )
+        lookup = self._users_info(fe, is_bot=False, deleted=False)
+        await fe._ingest_event(self._personal_app_post())
+        fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+        lookup.assert_not_awaited()
+
     async def test_bot_message_skipped_when_no_bots_allowlisted(self):
         fe = _make_frontend()  # default: no allowed_bot_ids
         await fe._ingest_event(_bot_event())
