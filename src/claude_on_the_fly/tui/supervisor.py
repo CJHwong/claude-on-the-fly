@@ -762,7 +762,8 @@ class PendingWork:
     # what the operator must weigh, and zeros would read as "nothing to lose".
     known: bool = True
     # How recoverable work comes back. Chat turns and jobs resume; a cron
-    # command is cancelled and runs again only at its next scheduled time.
+    # command is cancelled. It runs again on the next start if its entry has
+    # `catch_up`, else at its next scheduled time.
     comes_back: str = "resumes after the restart"
 
     @property
@@ -821,15 +822,17 @@ def pending_work(frontend: str) -> PendingWork | None:
             recoverable=True,
         )
     if frontend == "cron":
-        # A cancelled command re-fires on its own schedule, and a job it already
-        # enqueued is durable. So cron is only ever postponed, never lost.
+        # A cancelled command re-fires on the next start (with `catch_up`) or
+        # on its own schedule, and a job it already enqueued is durable. So
+        # cron is only ever postponed, never lost.
         pending = _pending_or_none(
             frontend, _count_list(extra, "running_commands"), 0, recoverable=True
         )
         if pending is None:
             return None
         return replace(
-            pending, comes_back="cancelled, runs again at its next scheduled time"
+            pending,
+            comes_back="cancelled, runs again at its next scheduled time, or on start with catch_up",
         )
     # Imported per call, not bound at module level: `state` owns the queue-kind
     # check, and a module-level binding here would freeze whichever function

@@ -3153,6 +3153,160 @@ class TestScheduledAt:
         assert datetime.fromisoformat(stamp).utcoffset() is not None
 
 
+def _cut_entry(**extra) -> dict:
+    return {
+        "name": "a",
+        "cron": "40 * * * *",
+        "command": "sleep 30",
+        "timeout": 60,
+        **extra,
+    }
+
+
+async def _start_and_stop(
+    tmp_path: Path, entry: dict, scheduled: datetime, command: str = "sleep 30"
+) -> None:
+    """One daemon life: fire the entry for `scheduled`, then stop.
+
+    A `sleep 30` is still running at the stop, so the stop cuts it. A `true`
+    has finished by then, so the stop cuts nothing.
+    """
+    first, _queue = _missed_daemon(tmp_path, {**entry, "command": command})
+    first._record_schedule(first._state["a"].entry, scheduled)
+    await first._fire(first._state["a"].entry, scheduled)
+    if command == "true":
+        await asyncio.gather(*list(first._command_tasks))
+    else:
+        await asyncio.sleep(0.05)
+    await first.stop()
+
+
+async def _next_start(tmp_path: Path, entry: dict, now: datetime) -> list[datetime]:
+    """Start a fresh daemon at `now` and return the times it re-fired."""
+    second, _queue = _missed_daemon(tmp_path, entry)
+    fired: list[datetime] = []
+
+    async def record(_entry, scheduled):
+        fired.append(scheduled)
+
+    second._fire = record  # type: ignore[method-assign]
+    await second._catch_up_missed(now)
+    return fired
+
+
+class TestCutRuns:
+    """A stop that cuts a running command re-fires it once on the next start.
+
+    Avery, 2026-12-21: two restarts cut the 18:40 ops-qa-handoff producer. Its
+    round ran on and finished at 18:57, but nothing read the receipt until the
+    next scheduled fire the following morning.
+    """
+
+    async def test_a_run_cut_by_a_stop_fires_once_on_the_next_start(
+        self, tmp_path: Path
+    ) -> None:
+        scheduled = datetime(2026, 1, 1, 18, 40)
+        await _start_and_stop(tmp_path, _cut_entry(catch_up="30m"), scheduled)
+
+        restart = datetime(2026, 1, 1, 18, 43)
+        assert await _next_start(tmp_path, _cut_entry(catch_up="30m"), restart) == [
+            scheduled
+        ]
+        assert await _next_start(tmp_path, _cut_entry(catch_up="30m"), restart) == []
+
+    async def test_a_cut_producer_fires_again_too(self, tmp_path: Path) -> None:
+        entry = {**_cut_entry(catch_up="30m"), "prompt": "x {{ item.key }}"}
+        scheduled = datetime(2026, 1, 1, 18, 40)
+        await _start_and_stop(tmp_path, entry, scheduled)
+
+        restart = datetime(2026, 1, 1, 18, 43)
+        assert await _next_start(tmp_path, entry, restart) == [scheduled]
+
+    async def test_a_finished_run_does_not_fire_again(self, tmp_path: Path) -> None:
+        scheduled = datetime(2026, 1, 1, 18, 40)
+        await _start_and_stop(
+            tmp_path, _cut_entry(catch_up="30m"), scheduled, command="true"
+        )
+
+        restart = datetime(2026, 1, 1, 18, 43)
+        assert await _next_start(tmp_path, _cut_entry(catch_up="30m"), restart) == []
+
+    async def test_a_cut_older_than_the_window_does_not_fire(
+        self, tmp_path: Path
+    ) -> None:
+        scheduled = datetime(2026, 1, 1, 18, 40)
+        await _start_and_stop(tmp_path, _cut_entry(catch_up="10m"), scheduled)
+
+        late = datetime(2026, 1, 1, 18, 51)
+        assert await _next_start(tmp_path, _cut_entry(catch_up="10m"), late) == []
+
+    async def test_an_entry_without_catch_up_does_not_fire_again(
+        self, tmp_path: Path
+    ) -> None:
+        scheduled = datetime(2026, 1, 1, 18, 40)
+        await _start_and_stop(tmp_path, _cut_entry(), scheduled)
+
+        restart = datetime(2026, 1, 1, 18, 43)
+        assert await _next_start(tmp_path, _cut_entry(catch_up="30m"), restart) == []
+
+    async def test_a_cut_and_a_missed_fire_fire_once_for_the_miss(
+        self, tmp_path: Path
+    ) -> None:
+        """One fire is enough: a daily report run twice proves nothing."""
+        scheduled = datetime(2026, 1, 1, 18, 40)
+        await _start_and_stop(tmp_path, _cut_entry(catch_up="2h"), scheduled)
+
+        restart = datetime(2026, 1, 1, 19, 45)
+        assert await _next_start(tmp_path, _cut_entry(catch_up="2h"), restart) == [
+            datetime(2026, 1, 1, 19, 40)
+        ]
+
+    async def test_a_run_that_raises_clears_its_mark(self, tmp_path: Path) -> None:
+        cron, _queue = _missed_daemon(tmp_path, _cut_entry(catch_up="30m"))
+        entry = cron._state["a"].entry
+
+        async def broken(_entry, scheduled_at):
+            raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError):
+            await cron._marked_run(entry, work=broken, scheduled_at=STAMP)
+
+        assert (
+            await _next_start(
+                tmp_path, _cut_entry(catch_up="30m"), datetime(2026, 1, 1, 9, 5)
+            )
+            == []
+        )
+
+    async def test_a_running_record_that_cannot_be_written_still_runs(
+        self, tmp_path: Path, caplog, monkeypatch
+    ) -> None:
+        """The record only serves the next start. A full disk must not cost the run."""
+        cron, _queue = _missed_daemon(tmp_path, _cut_entry(catch_up="30m"))
+        ran: list[str] = []
+
+        async def work(_entry, scheduled_at):
+            ran.append(scheduled_at)
+
+        def broken(key, mutate):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(cron._key_state, "update", broken)
+        await cron._marked_run(cron._state["a"].entry, work=work, scheduled_at=STAMP)
+
+        assert ran == [STAMP]
+        assert "could not record its running fire" in caplog.text
+
+    async def test_an_unreadable_running_record_fires_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        cron, _queue = _missed_daemon(tmp_path, _cut_entry(catch_up="30m"))
+        cron._set_running(cron._state["a"].entry, "not a time")
+
+        restart = datetime(2026, 1, 1, 18, 43)
+        assert await _next_start(tmp_path, _cut_entry(catch_up="30m"), restart) == []
+
+
 class TestCatchUpConfig:
     def test_a_window_is_read_in_seconds(self, tmp_path: Path) -> None:
         entries = load_config(cfg(tmp_path, _hourly(catch_up="90m")))

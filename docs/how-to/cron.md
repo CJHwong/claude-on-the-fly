@@ -163,6 +163,12 @@ once, with `COTF_SCHEDULED_AT` set to the 18:00 time. A prompt reads the same va
 `{{ scheduled_at }}`. Use it in any entry that checks the clock, so a late run still
 does the missed run's work.
 
+The same window covers a run that a stop cut. If a restart cancels the entry's command
+at 18:02 and the daemon starts again at 18:03, the entry fires once more at 18:03 with
+`COTF_SCHEDULED_AT` set to 18:00. The command must be safe to start twice for one
+scheduled time. For example, it can find a round that the cut run left running and wait
+for it, instead of starting a second round.
+
 ## Checking your config
 
 ```bash

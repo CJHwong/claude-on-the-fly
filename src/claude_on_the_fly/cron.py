@@ -96,6 +96,10 @@ _ONE_SHOT_FINGERPRINT = "one-shot"
 # `<entry>/@schedule`. Not the entry's own key: the job worker writes that one on
 # every outcome, from another process, and two writers of one file lose updates.
 _SCHEDULE_ITEM = "@schedule"
+# Key-state item, `<entry>/@running`, that holds the scheduled time of a command
+# or producer while it runs. A stop that cuts the run leaves it behind, and the
+# next start fires that run again. Only entries with `catch_up` write it.
+_RUNNING_ITEM = "@running"
 # Most missed occurrences counted for one entry. An every-minute entry stopped for
 # a week has ten thousand; past this the count shows as "10000+".
 MAX_MISSED_COUNT = 10_000
@@ -369,6 +373,9 @@ EXAMPLE_YAML = """\
 #                    fires while the daemon was stopped fires ONCE, for the latest
 #                    missed time, if that time is inside the window. Missed fires
 #                    are logged and alerted either way. Not allowed with 'at'.
+#                    A command or producer that a stop cut also fires once more
+#                    on the next start, for the same scheduled time, if that
+#                    time is inside the window.
 #   success_marker   require this marker on the first nonblank line of the
 #                    agent's final reply. The worker allows trailing spaces or
 #                    tabs on a marker configured without them. Set on a prompt
@@ -658,6 +665,8 @@ class CronEntry:
 
 # What `CronDaemon._spawn` runs in a task: a coroutine function taking the entry.
 _EntryWork = Callable[["CronEntry"], Coroutine[Any, Any, None]]
+# A command or producer run: called as `work(entry, scheduled_at=stamp)`.
+_ScheduledWork = Callable[..., Coroutine[Any, Any, None]]
 
 
 @dataclass
@@ -983,6 +992,13 @@ def _catch_up_window(
             f"(at most 366d), got {raw!r}"
         )
     return float(seconds)
+
+
+def _inside_catch_up(entry: CronEntry, now: datetime, scheduled: datetime) -> bool:
+    """Whether a fire scheduled for `scheduled` may still run late at `now`."""
+    return entry.catch_up is not None and now - scheduled <= timedelta(
+        seconds=entry.catch_up
+    )
 
 
 def missed_fires(
@@ -2213,30 +2229,100 @@ class CronDaemon:
             entry = state.entry
             if entry.cron is None:
                 continue
-            last = self._last_scheduled(entry)
-            if last is None:
-                self._record_schedule(entry, now)
-                continue
-            count, latest = missed_fires(entry.cron, last, now)
-            if latest is None:
-                continue
-            shown = f"{count}" if count < MAX_MISSED_COUNT else f"{count}+"
-            logger.warning(
-                "cron: missed %s x%s (last %s)", entry.name, shown, _stamp(latest)
-            )
-            line = f"{entry.name} x{shown} (last {_stamp(latest)})"
-            if entry.catch_up is not None and now - latest <= timedelta(
-                seconds=entry.catch_up
-            ):
-                logger.info("cron: catching up %s for %s", entry.name, _stamp(latest))
-                line += ", caught up once"
-                self._record_schedule(entry, latest)
-                await self._fire(entry, latest)
-            else:
-                self._record_schedule(entry, now)
-            lines.append(line)
+            cut = self._take_cut_run(entry)
+            line, fired = await self._replay_missed(entry, now)
+            if line is not None:
+                lines.append(line)
+            if not fired and cut is not None and _inside_catch_up(entry, now, cut):
+                logger.info(
+                    "cron: firing %s again, the last stop cut its %s run",
+                    entry.name,
+                    _stamp(cut),
+                )
+                await self._fire(entry, cut)
         if lines:
             await self._alert_missed(lines)
+
+    async def _replay_missed(
+        self, entry: CronEntry, now: datetime
+    ) -> tuple[str | None, bool]:
+        """Report this entry's missed fires and catch up the latest if opted in.
+
+        Returns the alert line, or None when nothing was missed, and whether it
+        fired.
+        """
+        assert entry.cron is not None
+        last = self._last_scheduled(entry)
+        if last is None:
+            self._record_schedule(entry, now)
+            return None, False
+        count, latest = missed_fires(entry.cron, last, now)
+        if latest is None:
+            return None, False
+        shown = f"{count}" if count < MAX_MISSED_COUNT else f"{count}+"
+        logger.warning(
+            "cron: missed %s x%s (last %s)", entry.name, shown, _stamp(latest)
+        )
+        line = f"{entry.name} x{shown} (last {_stamp(latest)})"
+        if not _inside_catch_up(entry, now, latest):
+            self._record_schedule(entry, now)
+            return line, False
+        logger.info("cron: catching up %s for %s", entry.name, _stamp(latest))
+        self._record_schedule(entry, latest)
+        await self._fire(entry, latest)
+        return line + ", caught up once", True
+
+    # --- runs a stop cut ---
+
+    def _running_key(self, entry: CronEntry) -> str:
+        return f"{entry.name}/{_RUNNING_ITEM}"
+
+    def _set_running(self, entry: CronEntry, scheduled_at: str | None) -> None:
+        """Record the scheduled time of the run that starts now, or clear it."""
+        extras = {} if scheduled_at is None else {"scheduled_at": scheduled_at}
+        try:
+            self._key_state.update(
+                self._running_key(entry),
+                lambda state: setattr(state, "extras", extras),
+            )
+        except OSError:
+            logger.exception("cron %s: could not record its running fire", entry.name)
+
+    def _take_cut_run(self, entry: CronEntry) -> datetime | None:
+        """The scheduled time of a run the last stop cut, as naive local time.
+
+        Clears the record, so a run is fired again at most once. A record from a
+        daemon that crashed counts too: the run did not finish either way.
+        """
+        stamp = self._key_state.load(self._running_key(entry)).extras.get(
+            "scheduled_at"
+        )
+        if stamp is None:
+            return None
+        self._set_running(entry, None)
+        try:
+            moment = datetime.fromisoformat(str(stamp))
+        except ValueError:
+            return None
+        return moment.astimezone().replace(tzinfo=None)
+
+    async def _marked_run(
+        self, entry: CronEntry, *, work: _ScheduledWork, scheduled_at: str
+    ) -> None:
+        """Run `work` with a running record that only a stop leaves behind.
+
+        A run that finishes or fails clears the record. A cancelled one keeps it,
+        so the next start can fire it again.
+        """
+        self._set_running(entry, scheduled_at)
+        try:
+            await work(entry, scheduled_at=scheduled_at)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._set_running(entry, None)
+            raise
+        self._set_running(entry, None)
 
     async def _alert_missed(self, lines: list[str]) -> None:
         """One alert for every entry this start found missed. Guarded like the rest."""
@@ -2652,16 +2738,24 @@ class CronDaemon:
                 entry.name,
             )
             return
+        self._spawn_scheduled(entry, self._fire_producer, scheduled_at)
+
+    def _spawn_scheduled(
+        self, entry: CronEntry, work: _ScheduledWork, scheduled_at: str
+    ) -> None:
+        """Spawn a command or producer. With `catch_up`, a cut run fires again."""
+        if entry.catch_up is None:
+            self._spawn(entry, functools.partial(work, scheduled_at=scheduled_at))
+            return
         self._spawn(
-            entry, functools.partial(self._fire_producer, scheduled_at=scheduled_at)
+            entry,
+            functools.partial(self._marked_run, work=work, scheduled_at=scheduled_at),
         )
 
     # --- side-effect commands ---
 
     def _spawn_command(self, entry: CronEntry, scheduled_at: str) -> None:
-        self._spawn(
-            entry, functools.partial(self._run_side_effect, scheduled_at=scheduled_at)
-        )
+        self._spawn_scheduled(entry, self._run_side_effect, scheduled_at)
 
     async def _run_side_effect(self, entry: CronEntry, scheduled_at: str) -> None:
         assert entry.command is not None

@@ -35,7 +35,7 @@ entries:
 | `profile` | string / unset | Names an `agent.profiles` block in `config.yaml`; needs a prompt, since a bare command runs no agent |
 | `min_tool_calls` | integer / `0` | Fewest tool calls a fire must make to count as a success; `0` is no floor. Needs a prompt, since a bare command runs no agent |
 | `success_marker` | nonblank single-line string / unset | Requires a match on the first nonblank line of the final agent reply. Allows trailing spaces and tabs on a marker configured without them. Accepts `prompt`, `prompt_file`, and their producer forms |
-| `catch_up` | string / unset | A window: `30m`, `2h`, `1d`. On start, if the entry's latest missed fire is inside the window, it fires once for that time. Needs `cron`, not `at` |
+| `catch_up` | string / unset | A window: `30m`, `2h`, `1d`. On start, if the entry's latest missed fire is inside the window, it fires once for that time. A command or producer that a stop cut also fires once more, for its own scheduled time, under the same window. Needs `cron`, not `at` |
 | `record_usage` | boolean / `false` | Include the model and token usage in the entry's completion record. Needs a prompt, since a bare command runs no agent |
 
 Every entry needs a prompt, prompt file, or command. A producer command writes one JSON
@@ -90,6 +90,10 @@ that came due while it was stopped:
 3. If the entry has `catch_up` and its latest miss is inside that window, the entry
    fires once, for the latest missed time only. An entry that missed several fires
    still runs once.
+4. If the entry has `catch_up` and the stop cut its command or producer, the entry
+   fires once more for the cut run's scheduled time, if that time is inside the
+   window. It does not fire for the cut run when step 3 already fired it. A daemon
+   that crashed counts the same as a stop.
 
 An entry with no record yet (new, or first start after an upgrade) starts its record
 then and replays nothing. A changed `cron` expression also starts a new record, so the

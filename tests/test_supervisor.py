@@ -1584,7 +1584,8 @@ class TestPendingWork:
         assert pending is not None
         assert (pending.running, pending.at_risk) == (1, 0)
         assert pending.describe() == (
-            "cron: 1 running (cancelled, runs again at its next scheduled time)"
+            "cron: 1 running (cancelled, runs again at its next scheduled time, "
+            "or on start with catch_up)"
         )
 
     def test_an_idle_cron_reports_nothing(self, isolated_state):
