@@ -472,7 +472,17 @@ def ensure_write_deny_targets(
             # followed into a write outside the workspace.
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
             flags |= getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(target, flags, 0o644)
+            try:
+                fd = os.open(target, flags, 0o644)
+            except FileExistsError:
+                # A concurrent wrap of this workspace made it first. Its
+                # regular file is what this one was making; a link is a swap.
+                if target.is_symlink() or not target.is_file():
+                    raise ValueError(
+                        f"sandbox: write-deny target {target} was "
+                        "replaced during materialisation; refusing."
+                    ) from None
+                continue
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(source.read_text())
         created.append(target)
