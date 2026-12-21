@@ -32,8 +32,10 @@ from telegram.helpers import escape_markdown
 from claude_on_the_fly import logs, sandbox, settings
 from claude_on_the_fly.agent import (
     DATA_DIR,
+    InboxQuotaExceeded,
     Response,
     footer_parts,
+    inbox_full_line,
     inbox_path,
     install_download,
     persona_for,
@@ -1372,11 +1374,8 @@ class TelegramFrontend(Frontend):
             return
 
         if file_id and file_name:
-            saved = await self._save_file(chat_id, file_id, file_name)
-            text = (
-                f"[File saved: {saved.relative_to(saved.parent.parent)}]\n"
-                f"{caption or 'Please review the uploaded file.'}"
-            )
+            line = await self._save_line(chat_id, file_id, file_name)
+            text = f"{line}\n{caption or 'Please review the uploaded file.'}"
         else:
             text = caption
 
@@ -1501,6 +1500,19 @@ class TelegramFrontend(Frontend):
             return msg.photo[-1].file_id, f"photo_{msg.message_id}.jpg"
         return None, None
 
+    async def _save_line(self, chat_id: int, file_id: str, file_name: str) -> str:
+        """Save one upload and return its prompt line.
+
+        A full inbox skips the file, not the message: the line says so and
+        the caption still reaches the agent.
+        """
+        try:
+            saved = await self._save_file(chat_id, file_id, file_name)
+        except InboxQuotaExceeded as exc:
+            logger.warning("chat %s: file %s not saved: %s", chat_id, file_name, exc)
+            return inbox_full_line(file_name)
+        return f"[File saved: {saved.relative_to(saved.parent.parent)}]"
+
     async def _save_file(self, chat_id: int, file_id: str, file_name: str) -> Path:
         if not self._app:
             raise RuntimeError("App not started")
@@ -1562,10 +1574,7 @@ class TelegramFrontend(Frontend):
         try:
             file_lines = []
             for file_id, file_name in group["files"]:
-                saved = await self._save_file(chat_id, file_id, file_name)
-                file_lines.append(
-                    f"[File saved: {saved.relative_to(saved.parent.parent)}]"
-                )
+                file_lines.append(await self._save_line(chat_id, file_id, file_name))
             text = "\n".join(file_lines)
             text += (
                 f"\n{group['caption']}"

@@ -44,10 +44,12 @@ from claude_on_the_fly import slack_bot_approvals as bot_approvals
 from claude_on_the_fly.agent import (
     DATA_DIR,
     MAX_ATTACHMENT_BYTES,
+    InboxQuotaExceeded,
     Response,
     cached_skills,
     footer_parts,
     get_backend,
+    inbox_full_line,
     inbox_path,
     persona_for,
     read_attachment,
@@ -6424,7 +6426,14 @@ class SlackFrontend(Frontend):
             if not url:
                 logger.warning("file %s has no url_private_download, skipping", name)
                 continue
-            dest = inbox_path(workspace, name)
+            try:
+                dest = inbox_path(workspace, name)
+            except InboxQuotaExceeded as exc:
+                logger.warning(
+                    "file %s not saved for session %s: %s", name, session_id, exc
+                )
+                lines.append(inbox_full_line(name))
+                continue
             try:
                 await self._download_file(url, dest, token)
                 lines.append(f"[File saved: {dest.relative_to(workspace)}]")

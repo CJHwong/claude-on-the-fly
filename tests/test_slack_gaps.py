@@ -636,6 +636,34 @@ async def test_a_cancelled_download_releases_its_inbox_placeholder(frontend, tmp
     assert not (tmp_path / "inbox" / "doc.pdf").exists()
 
 
+async def test_a_full_inbox_skips_the_file_not_the_message(frontend, tmp_path, caplog):
+    # Avery, 2026-12-21: a full inbox raised out of the listener, and 4 review
+    # tasks were lost with their text. The file is skipped; the message stays.
+    from claude_on_the_fly import agent
+
+    frontend._download_file = AsyncMock()
+    files = [
+        {"id": "F1", "name": "payload.json", "url_private_download": "https://x"},
+        {"id": "F2", "name": "b.png", "url_private_download": "https://y"},
+    ]
+    with (
+        patch.object(frontend, "_workspace_path", return_value=tmp_path),
+        patch.object(
+            slack_mod,
+            "inbox_path",
+            side_effect=agent.InboxQuotaExceeded("inbox cap reached (9/9 files)"),
+        ),
+        caplog.at_level(logging.WARNING, logger="claude_on_the_fly.slack"),
+    ):
+        lines = await frontend._save_files(42, files)
+    assert lines == [
+        "[File not saved: payload.json (this conversation's inbox is full)]",
+        "[File not saved: b.png (this conversation's inbox is full)]",
+    ]
+    frontend._download_file.assert_not_awaited()
+    assert "inbox cap reached (9/9 files)" in _messages(caplog)
+
+
 async def test_a_failed_download_marks_nothing_and_reports_no_file(frontend, tmp_path):
     frontend._download_file = AsyncMock(side_effect=RuntimeError("boom"))
     files = [{"id": "F1", "name": "doc.pdf", "url_private_download": "https://x"}]

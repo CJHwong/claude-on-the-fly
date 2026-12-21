@@ -180,3 +180,68 @@ def test_all_workspace_layouts_only_expire_old_task_output(tmp_path, layout):
     assert retention.sweep(tmp_path, 30, apply=True) == (1, 5)
     assert not stale.exists() and work.is_dir()
     assert all(item.exists() for item in protected)
+
+
+def test_trim_inboxes_only_trims_an_inbox_over_its_cap(tmp_path):
+    # The age sweep can be off (workspace_retention_days: 0); the trim must
+    # still hold each inbox to the upload caps, and touch nothing else.
+    ws = tmp_path / "workspaces/slack/dm/U1"
+    full, small = ws / "inbox", tmp_path / "workspaces/slack/dm/U2/inbox"
+    for folder in (full, small):
+        folder.mkdir(parents=True)
+    for age, name in enumerate(["c", "b", "a"]):
+        (full / name).write_bytes(b"x" * 10)
+        os.utime(full / name, (1 + age, 1 + age))
+    (small / "keep").write_bytes(b"x")
+    os.utime(small / "keep", (1, 1))
+    for name in ["old-output", ".claude/settings.json"]:
+        path = ws / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+        os.utime(path, (1, 1))
+    assert retention.trim_inboxes(tmp_path, inbox_max_files=2) == (1, 10)
+    assert (full / "c").exists()
+    assert retention.trim_inboxes(tmp_path, apply=True, inbox_max_files=2) == (1, 10)
+    # The oldest file goes first; the rest stay.
+    assert not (full / "c").exists()
+    assert (full / "b").exists() and (full / "a").exists()
+    assert (small / "keep").exists()
+    assert (ws / "old-output").exists()
+    assert (ws / ".claude/settings.json").exists()
+
+
+async def test_engine_trims_inboxes_when_the_age_sweep_is_off(tmp_path, monkeypatch):
+    import asyncio
+
+    from claude_on_the_fly import agent, cron
+    from claude_on_the_fly.tui.state import _job_preview
+    from tests.test_cron import WHEN, daemon
+
+    config = tmp_path / "cron.yaml"
+    config.write_text("workspace_retention_days: 0\nscratch_retention_days: 0\n")
+    monkeypatch.setattr(agent, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(retention, "MAX_INBOX_FILES", 1)
+    inbox = tmp_path / "workspaces/slack/dm/U1/inbox"
+    inbox.mkdir(parents=True)
+    for age, name in enumerate(["older", "newer"]):
+        (inbox / name).write_bytes(b"x")
+        os.utime(inbox / name, (1 + age, 1 + age))
+    engine = daemon(tmp_path, config)
+    engine.reload()
+    assert set(engine._state) == {"inbox-trim"}
+    job = engine._state["inbox-trim"].entry
+    assert job.kind == "retention" and job.cron == "30 3 * * *"
+    assert "inbox" in _job_preview(job)
+    await engine._fire(job, WHEN)
+    await asyncio.gather(*engine._command_tasks)
+    assert not (inbox / "older").exists() and (inbox / "newer").exists()
+    # With the age sweep on, that sweep already trims: no second job.
+    config.write_text("workspace_retention_days: 30\nscratch_retention_days: 0\n")
+    engine.reload()
+    assert set(engine._state) == {"workspace-retention"}
+    config.write_text(
+        "workspace_retention_days: 0\nentries:\n  - name: inbox-trim\n"
+        '    cron: "1 * * * *"\n    command: date\n'
+    )
+    with pytest.raises(ValueError, match="inbox-trim"):
+        cron.load_config(config)

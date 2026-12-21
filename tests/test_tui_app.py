@@ -872,6 +872,10 @@ class TestCronTab:
         monkeypatch.setattr(
             "claude_on_the_fly.tui.state.DEFAULT_JOBS_DIR", tmp_path / "jobs"
         )
+        # The sweeps are off, so the built-in inbox trim adds a row. These tests
+        # size the columns against the entries they write, so the trim's name
+        # is kept no wider than theirs.
+        monkeypatch.setattr("claude_on_the_fly.cron.INBOX_TRIM_NAME", "trim")
         config = tmp_path / "cron.yaml"
         config.write_text(
             "workspace_retention_days: 0\n"
@@ -914,7 +918,8 @@ class TestCronTab:
             screen._refresh()
             await pilot.pause()
 
-            assert table.row_count == 1
+            # The entry plus the built-in inbox trim row (sweep off).
+            assert table.row_count == 2
             assert (
                 sum(column.get_render_width(table) for column in table.ordered_columns)
                 <= table.container_size.width

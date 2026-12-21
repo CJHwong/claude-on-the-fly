@@ -53,7 +53,7 @@ dashboard's cron tab shows the highlighted entry's command and prompt, with a
 
 For entries a real deployment runs, see [Cron recipes](cron-recipes.md).
 
-The built-in daily workspace sweep runs by default, removing workspace output older than 30 days (memory, inbox/outbox, personas and git trees are protected). The cron engine inserts the job automatically. Set top-level `workspace_retention_days: N` to change the age; zero disables it.
+The built-in daily workspace sweep runs by default, removing workspace output older than 30 days (memory, outbox, personas and git trees are protected). It also holds each chat's `inbox/` to its upload cap (1,000 files or 200 MiB), oldest files first. The cron engine inserts the job automatically. Set top-level `workspace_retention_days: N` to change the age; zero disables the age sweep, and a built-in `inbox-trim` job then keeps only the inbox cap.
 
 A second built-in sweep runs at 03:45 and removes scratch entries (`$COTF_SCRATCH`) unused for 14 days. Set top-level `scratch_retention_days: N` to change the age; zero disables it.
 

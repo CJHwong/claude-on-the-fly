@@ -1107,6 +1107,42 @@ class TestOnUpdate:
         assert "[File saved: inbox/report.pdf]" in call_text
         assert "check this" in call_text
 
+    async def test_a_full_inbox_skips_the_file_not_the_message(
+        self, frontend: TelegramFrontend
+    ) -> None:
+        from claude_on_the_fly.agent import InboxQuotaExceeded
+
+        frontend._on_message = AsyncMock()
+        frontend._app = MagicMock()
+        update = MagicMock()
+        update.effective_user = make_user(user_id=123)
+        update.effective_chat = MagicMock()
+        update.effective_chat.id = 1
+        doc = MagicMock()
+        doc.file_id = "file123"
+        doc.file_name = "report.pdf"
+        msg = MagicMock()
+        msg.text = None
+        msg.caption = "check this"
+        msg.document = doc
+        msg.photo = []
+        msg.media_group_id = None
+        msg.message_id = 10
+        update.message = msg
+        with patch.object(
+            frontend,
+            "_save_file",
+            new_callable=AsyncMock,
+            side_effect=InboxQuotaExceeded("inbox cap reached"),
+        ):
+            await frontend._on_update(update, MagicMock())
+        call_text = frontend._on_message.call_args[0][1]
+        assert (
+            "[File not saved: report.pdf (this conversation's inbox is full)]"
+            in call_text
+        )
+        assert "check this" in call_text
+
     async def test_media_group_enqueues(self, frontend: TelegramFrontend) -> None:
         frontend._on_message = AsyncMock()
         frontend._app = MagicMock()
@@ -1301,6 +1337,33 @@ class TestFlushMediaGroup:
         call_text = frontend._on_message.call_args[0][1]
         assert "Please review the uploaded files." in call_text
         assert "[File saved: inbox/a.jpg]" in call_text
+
+    async def test_a_full_inbox_skips_the_file_not_the_group(
+        self, frontend: TelegramFrontend
+    ) -> None:
+        from claude_on_the_fly.agent import InboxQuotaExceeded
+
+        frontend._on_message = AsyncMock()
+        frontend._media_groups["grp4"] = {
+            "chat_id": 1,
+            "files": [("fid1", "a.jpg")],
+            "caption": "look",
+        }
+        with (
+            patch.object(
+                frontend,
+                "_save_file",
+                new_callable=AsyncMock,
+                side_effect=InboxQuotaExceeded("inbox cap reached"),
+            ),
+            patch("claude_on_the_fly.telegram.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await frontend._flush_media_group("grp4")
+        call_text = frontend._on_message.call_args[0][1]
+        assert (
+            "[File not saved: a.jpg (this conversation's inbox is full)]" in call_text
+        )
+        assert "look" in call_text
 
     async def test_noop_when_group_missing(self, frontend: TelegramFrontend) -> None:
         frontend._on_message = AsyncMock()

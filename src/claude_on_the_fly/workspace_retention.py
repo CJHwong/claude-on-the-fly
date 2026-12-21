@@ -74,6 +74,42 @@ def sweep(
     """
     if days < 1:
         raise ValueError("Retention days must be positive")
+    return _sweep(data, days, apply, stopping, inbox_max_files, inbox_max_bytes)
+
+
+def trim_inboxes(
+    data: Path,
+    *,
+    apply: bool = False,
+    stopping: Callable[[], bool] | None = None,
+    inbox_max_files: int | None = None,
+    inbox_max_bytes: int | None = None,
+) -> tuple[int, int]:
+    """Hold each inbox to the upload caps, oldest files first. Nothing else.
+
+    For an install with the age sweep off (`workspace_retention_days: 0`):
+    the upload path refuses new files at the cap, so without this an inbox
+    that reached it stayed full and every later upload was refused.
+    """
+    return _sweep(
+        data,
+        None,
+        apply,
+        stopping,
+        MAX_INBOX_FILES if inbox_max_files is None else inbox_max_files,
+        MAX_INBOX_BYTES if inbox_max_bytes is None else inbox_max_bytes,
+    )
+
+
+def _sweep(
+    data: Path,
+    days: int | None,
+    apply: bool,
+    stopping: Callable[[], bool] | None,
+    inbox_max_files: int,
+    inbox_max_bytes: int,
+) -> tuple[int, int]:
+    """The age rule (unless `days` is None), then the inbox capacity pass."""
     if inbox_max_files < 1 or inbox_max_bytes < 1:
         raise ValueError("Inbox caps must be positive")
     root = data / "workspaces"
@@ -82,7 +118,8 @@ def sweep(
     if not root.exists():
         return 0, 0
     device = root.stat().st_dev
-    cutoff = time.time() - days * 86400
+    # No age rule: nothing is old enough, so only the capacity pass removes.
+    cutoff = float("-inf") if days is None else time.time() - days * 86400
     count = size = 0
     # Inbox survivors of the age rule, per inbox, for the capacity pass:
     # (mtime, folder, name, size, ino, ctime_ns). Only regular single-link
@@ -150,10 +187,12 @@ def sweep(
 
         in_config_dir = any(part.lower() in CONFIG_DIRS for part in parts)
         for name in files:
-            if inbox_key is None and name.lower() in PERSONAS:
+            if inbox_key is None and (days is None or name.lower() in PERSONAS):
                 continue
-            settings_class = name.lower() in SETTINGS_CLASS and (
-                in_config_dir or name.lower() in {".mcp.json", "mcp.json"}
+            settings_class = (
+                days is not None
+                and name.lower() in SETTINGS_CLASS
+                and (in_config_dir or name.lower() in {".mcp.json", "mcp.json"})
             )
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
