@@ -492,6 +492,7 @@ not an unbounded workspace history replay. None of these bounds is a setting.
 | `slash_command` | string / unset | Bot-token Slack command | Restart required |
 | `job_command` | string / `$job` | Prefix for background work; empty disables | Restart Slack |
 | `alert_target` | string / unset | Slack channel or DM id for alerts: cron and job failures, a Slack message handler that raises (at most one alert per 30 minutes), and a failed startup canary; unset disables alerts | Next alert |
+| `unlisted_bots` | string / `ask` | What a post from an unlisted bot that tags the agent gets: `ask` drops it and posts an approval card, `allow` answers it (mention-only), `drop` only logs it. See [Unlisted bots that tag the agent](#unlisted-bots-that-tag-the-agent) | Immediate |
 | `startup_canary` | boolean / `false` | At startup, run one agent turn that must answer `PONG`; a failure is logged, shown in the dashboard and `claude-tui status`, and sent to `alert_target`. Costs one agent turn per start | Startup |
 | `progress_end_label` | boolean / `false` | When a turn ends, add `✓ Completed` or `■ Stopped` as the last line of its progress timeline in a DM or group DM | Immediate |
 | `session_cap` | positive integer / `1000` | Retained thread sessions; invalid uses default | Immediate |
@@ -542,9 +543,21 @@ the existing trusted-bot behavior instead of silently discarding work.
 
 ### Unlisted bots that tag the agent
 
-An unlisted bot is dropped. When its post tags the agent, the drop is logged at INFO
-(`skipped: untrusted ... bot_id=B...`), and the first such post also raises a card in
-`alert_target`. The card names the bot, its app, the channel and a link to the post,
+`slack.unlisted_bots` decides what happens to a post from an unlisted bot that tags the
+agent. An untagged post from an unlisted bot is always dropped, at DEBUG.
+
+| Value | A tagged post from an unlisted bot | Lifecycle |
+|---|---|---|
+| `ask` (default) | Dropped and logged at INFO (`skipped: untrusted ... bot_id=B...`). The first such post raises a card, described below. | Immediate |
+| `allow` | Answered, with the same implied mention-only policy an allowed bot gets. Logged at INFO as `admitted unlisted bot B...`. No card. | Immediate |
+| `drop` | Dropped and logged at INFO. No card. | Immediate |
+
+An unknown value acts as `ask` and logs one WARNING, so a typo cannot admit bots.
+`blocked_senders` wins in every mode. `allow` trusts every bot in the workspace that can
+put the agent's mention in a post, including integrations that relay outside text; use
+it only where that is acceptable.
+
+With `ask`, the first tagged post raises a card in `alert_target`. The card names the bot, its app, the channel and a link to the post,
 and shows the start of the text. It has two buttons:
 
 | Button | Effect |

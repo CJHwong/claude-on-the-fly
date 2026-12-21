@@ -128,6 +128,8 @@ TAG_REQUIRED_CHANNEL_TYPES = frozenset({"channel", "group"})
 # (catch-up history carries no channel_type of its own) and dropped if they
 # still cannot be named.
 KNOWN_CHANNEL_TYPES = frozenset({"channel", "group", "im", "mpim"})
+# `slack.unlisted_bots`: what a post from an unlisted bot that tags us gets.
+_UNLISTED_BOT_MODES = frozenset({"ask", "allow", "drop"})
 # How long an untagged channel message sits unanswered before the bot says why.
 # 0, the default, turns the notice off entirely -- nothing is scheduled and no
 # per-thread state is recorded, so an install that does not want the bot speaking
@@ -1834,6 +1836,8 @@ class SlackFrontend(Frontend):
         # In memory only: after a restart the next tagged post asks again.
         self._bot_cards: dict[str, bot_approvals.BotCard] = {}
         self._bot_card_by_bot: dict[str, str] = {}
+        # Unknown `slack.unlisted_bots` values already warned about.
+        self._warned_unlisted_modes: set[str] = set()
         self._active_channels: dict[str, str] = {}  # channel_id -> last event_ts
         # (channel_id, thread_ts) -> last event_ts. History omits thread replies.
         self._active_threads: dict[tuple[str, str], str] = {}
@@ -2114,13 +2118,24 @@ class SlackFrontend(Frontend):
     @property
     def _allowed_bot_ids(self) -> set[str]:
         """Bot senders that bypass the @mention gate, by `B…` prefix."""
+        # An approver's "allow" on a first-contact card counts as a listing.
+        return self._listed_bot_ids() | self._bot_approvals.allowed()
+
+    def _listed_bot_ids(self) -> set[str]:
+        """Bots the operator listed in config, before any approval."""
         pinned = self._pinned_allowed_bot_ids
         if pinned is not None:
-            listed = set(pinned)
-        else:
-            listed = {sid for sid in self._configured_senders() if sid.startswith("B")}
-        # An approver's "allow" on a first-contact card counts as a listing.
-        return listed | self._bot_approvals.allowed()
+            return set(pinned)
+        return {sid for sid in self._configured_senders() if sid.startswith("B")}
+
+    def _implied_policy_applies(self, bot_id: str) -> bool:
+        """Whether a bot gets the mention-only policy for lack of its own."""
+        if bot_id in self._bot_approvals.allowed():
+            return True
+        return (
+            self._unlisted_bots_mode() == "allow"
+            and bot_id not in self._listed_bot_ids()
+        )
 
     @property
     def _processed_ts(self) -> ProcessedEvents:
@@ -2386,9 +2401,10 @@ class SlackFrontend(Frontend):
             return _INVALID_BOT_POLICY
         present = bot_id in policies
         raw = policies.get(bot_id)
-        if not present and bot_id in self._bot_approvals.allowed():
-            # Allowed from a card: reach the agent only by tagging it, unless
-            # the operator wrote a policy of their own, which wins.
+        if not present and self._implied_policy_applies(bot_id):
+            # Allowed from a card, or admitted by `unlisted_bots: allow`: reach
+            # the agent only by tagging it, unless the operator wrote a policy
+            # of their own, which wins.
             present, raw = True, bot_approvals.IMPLIED_POLICY
         # repr, not a hash: the block is a handful of keys, and an equal repr
         # means an equal parse. A miss costs one re-parse, never a wrong answer.
@@ -3112,6 +3128,46 @@ class SlackFrontend(Frontend):
                 return
         future.set_result(action.get("action_id") == "cotf-grant")
 
+    def _unlisted_bots_mode(self) -> str:
+        """`slack.unlisted_bots`: ask (default), allow or drop.
+
+        An unknown value asks, with one warning: a typo must not admit bots.
+        """
+        raw = str(settings.get("SLACK_UNLISTED_BOTS", "") or "").strip().lower()
+        if raw in _UNLISTED_BOT_MODES:
+            return raw
+        if raw and raw not in self._warned_unlisted_modes:
+            self._warned_unlisted_modes.add(raw)
+            logger.warning(
+                "slack: slack.unlisted_bots=%r is not ask, allow or drop; using ask",
+                raw,
+            )
+        return "ask"
+
+    async def _refuse_unlisted_bot(
+        self, event: dict, subtype: object, bot_id: str, user_id: str
+    ) -> bool:
+        """Whether an unlisted bot's post is refused. False admits it.
+
+        Only a post that tags us can get in, and `slack.unlisted_bots` decides
+        how: `allow` admits it with the mention-only policy, `ask` drops it and
+        offers an approver a card, `drop` only drops it. A tagged drop goes to
+        INFO so someone can trace "it never answered"; the rest of bot traffic
+        is routine and stays at DEBUG.
+        """
+        tags_us = f"<@{self._user_id}>" in str(event.get("text") or "")
+        mode = self._unlisted_bots_mode()
+        blocked = bool({bot_id, user_id} & self._blocked_senders)
+        if tags_us and mode == "allow" and not blocked:
+            logger.info(
+                "slack: admitted unlisted bot %s (slack.unlisted_bots: allow)", bot_id
+            )
+            return False
+        self._skip(tags_us, "untrusted %s bot_id=%s", subtype, bot_id)
+        if tags_us and mode == "ask":
+            await self._offer_bot_card(event, bot_id, user_id)
+        return True
+
     def _bot_card_wanted(self, bot_id: str, user_id: str) -> bool:
         """Whether a tagging, unlisted bot should get a first-contact card.
 
@@ -3167,6 +3223,11 @@ class SlackFrontend(Frontend):
             return
         card.card_channel = str(posted.get("channel") or alert)
         card.card_ts = str(posted.get("ts") or "")
+        logger.info(
+            "slack: posted a first-contact card for bot %s to %s",
+            bot_id,
+            card.card_channel,
+        )
 
     async def _post_bot_card(
         self, alert: str, card: bot_approvals.BotCard, nonce: str
@@ -4512,14 +4573,9 @@ class SlackFrontend(Frontend):
                 self._skip(False, "bot subtype=%s bot_id=%s", subtype, bot_id)
                 return
             if not is_trusted_bot:
-                # A bot that tags us addressed us on purpose: its drop goes to
-                # INFO so someone can trace "it never answered". The rest of
-                # bot traffic is routine and stays at DEBUG.
-                tags_us = f"<@{self._user_id}>" in str(event.get("text") or "")
-                self._skip(tags_us, "untrusted %s bot_id=%s", subtype, bot_id)
-                if tags_us:
-                    await self._offer_bot_card(event, bot_id, user_id)
-                return
+                if await self._refuse_unlisted_bot(event, subtype, bot_id, user_id):
+                    return
+                is_trusted_bot = True
         elif subtype and subtype not in _ALLOWED_SUBTYPES:
             self._skip(False, "subtype=%s", subtype)
             return

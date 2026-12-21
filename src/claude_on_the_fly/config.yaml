@@ -693,6 +693,11 @@ slack:
   # senders; if allowed_senders contains "*", approvers must be listed here
   # or nobody can approve.
   # approvers: [U012ABCDEF]
+  # An unlisted bot that tags the agent: "ask" (default) drops the post and
+  # posts one card to alert_target so an approver can allow or ignore that
+  # bot; "allow" answers it at once, only when the post tags the agent;
+  # "drop" only logs it. Untagged posts from unlisted bots are always dropped.
+  # unlisted_bots: ask
 
   # Optional per-bot gate, evaluated before a session or agent process is created.
   # Bot ids here must still appear in allowed_senders. Invalid policies log an

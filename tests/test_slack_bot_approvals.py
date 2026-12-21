@@ -81,6 +81,8 @@ async def test_a_tagging_unlisted_bot_gets_one_card(caplog):
         await fe._ingest_event(_post())
     fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
     assert "skipped: untrusted" in caplog.text
+    # The card itself leaves a line, so the log shows the ask was made.
+    assert "posted a first-contact card for bot B_FLOW" in caplog.text
     (card,) = _cards(fe)
     assert card.kwargs["channel"] == ALERT
     headline = card.kwargs["blocks"][0]["text"]
@@ -384,3 +386,77 @@ def test_the_context_line_takes_only_slack_shaped_ids_and_links():
     assert approvals.card_context(card, "https://x.slack.com/p1|evil>") == ""
     blocks = approvals.card_blocks(card, "text", "", "n1")
     assert [block["type"] for block in blocks] == ["section", "section", "actions"]
+
+
+# --- slack.unlisted_bots: ask (default) | allow | drop ----------------------
+
+
+async def test_allow_mode_answers_an_unlisted_bot_that_tags_us(monkeypatch, caplog):
+    monkeypatch.setenv("SLACK_UNLISTED_BOTS", "allow")
+    fe = _frontend()
+    with caplog.at_level("INFO", logger="claude_on_the_fly.slack"):
+        await fe._ingest_event(_post())
+    fe._on_message.assert_awaited_once()  # type: ignore[union-attr]
+    _, text = fe._on_message.call_args.args  # type: ignore[union-attr]
+    # The same mention-only policy an approved bot gets: the tag is stripped.
+    assert "<@UBOT>" not in text and "please run the deploy" in text
+    assert _cards(fe) == []
+    assert "admitted unlisted bot B_FLOW" in caplog.text
+
+
+async def test_allow_mode_still_ignores_an_untagged_bot_post(monkeypatch):
+    monkeypatch.setenv("SLACK_UNLISTED_BOTS", "allow")
+    fe = _frontend()
+    await fe._ingest_event(_post(text="deploy finished"))
+    fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+    assert _cards(fe) == []
+
+
+async def test_allow_mode_never_admits_a_blocked_bot(monkeypatch):
+    monkeypatch.setenv("SLACK_UNLISTED_BOTS", "allow")
+    fe = _frontend(blocked_senders={"B_FLOW"})
+    await fe._ingest_event(_post())
+    fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+
+
+async def test_allow_mode_keeps_an_operator_policy(monkeypatch):
+    # A listed bot with its own policy is the operator's choice, not the
+    # unlisted-bot default.
+    monkeypatch.setenv("SLACK_UNLISTED_BOTS", "allow")
+    fe = _frontend(
+        allowed_bot_ids={"B_FLOW"},
+        bot_policies={"B_FLOW": {"mode": "selective", "process_if": []}},
+    )
+    await fe._ingest_event(_post())
+    fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+
+
+async def test_drop_mode_logs_the_tag_and_posts_no_card(monkeypatch, caplog):
+    monkeypatch.setenv("SLACK_UNLISTED_BOTS", "drop")
+    fe = _frontend()
+    with caplog.at_level("INFO", logger="claude_on_the_fly.slack"):
+        await fe._ingest_event(_post())
+    fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+    assert _cards(fe) == []
+    assert "skipped: untrusted" in caplog.text
+
+
+@pytest.mark.parametrize("value", ["ASK", " ask ", ""])
+async def test_ask_is_the_default_and_reads_loosely(monkeypatch, value):
+    monkeypatch.setenv("SLACK_UNLISTED_BOTS", value)
+    fe = _frontend()
+    await fe._ingest_event(_post())
+    fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+    assert len(_cards(fe)) == 1
+
+
+async def test_an_unknown_value_asks_and_warns_once(monkeypatch, caplog):
+    # A typo must not open the door: it falls back to the approval card.
+    monkeypatch.setenv("SLACK_UNLISTED_BOTS", "alow")
+    fe = _frontend()
+    with caplog.at_level("WARNING", logger="claude_on_the_fly.slack"):
+        await fe._ingest_event(_post())
+        await fe._ingest_event(_post(text="<@UBOT> again", ts=time.time() + 1))
+    fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
+    assert len(_cards(fe)) == 1
+    assert caplog.text.count("slack.unlisted_bots") == 1
