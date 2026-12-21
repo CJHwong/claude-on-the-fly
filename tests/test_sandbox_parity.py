@@ -409,6 +409,31 @@ def test_a_nested_existing_repository_is_protected(world):
     assert _run(["/bin/sh", "-c", f"mv {nested}/.git {nested}/moved"], project) != 0
 
 
+def test_another_spelling_cannot_write_a_protected_repository(world):
+    """On a case-folding filesystem (macOS APFS by default) `.git/HOOKS` and
+    `.GIT/hooks` open the same files as `.git/hooks`. The jail names the
+    spelling on disk, so this pins that it is enforced on the resolved path,
+    not on the spelling a process asks for."""
+    project = world["project"]
+    probe = project / "case-probe"
+    probe.write_text("")
+    folds = (project / "CASE-PROBE").exists()
+    probe.unlink()
+    if not folds:
+        pytest.skip("this filesystem keeps case: the spellings are distinct files")
+    nested = project / "sub"
+    (nested / ".git" / "hooks").mkdir(parents=True)
+    (nested / ".git" / "config").write_text("[core]\n")
+    for spelling in (
+        ".git/HOOKS/new",
+        ".GIT/hooks/new",
+        ".Git/Hooks/new",
+        ".GIT/config",
+    ):
+        assert not _can_write(str(nested / spelling), project), spelling
+    assert not (nested / ".git" / "hooks" / "new").exists()
+
+
 def test_the_ancestor_grant_is_metadata_on_the_path_and_nothing_beside_it(world):
     project, home = world["project"], world["home"]
     # Each directory on the way down is visible to stat()...
