@@ -96,9 +96,12 @@ CLI_CONTRACTS: dict[str, CliContract] = {
         # trust-dialog behaviour on 2.1.220 (docs/agent/backends.md),
         # session-file handling on 2.1.276 and the --system-prompt-file
         # flag's presence in 2.1.276/2.1.281 (backends/claude.py).
+        # 2.1.353 (2026-12-21): a real `claude -p` turn's stream-json and
+        # its session file after a /compact both parsed against the live
+        # specs; --help and --version live probes ok.
         floor=(2, 1, 150),
-        verified_through=(2, 1, 281),
-        evidence="docs/agent/backends.md (2.1.220); backends/claude.py (2.1.150, 2.1.276, 2.1.281)",
+        verified_through=(2, 1, 353),
+        evidence="docs/agent/backends.md (2.1.220); backends/claude.py (2.1.150, 2.1.276, 2.1.281); live turn + /compact session file (2.1.353)",
     ),
     "codex": CliContract(
         name="codex",
@@ -106,9 +109,13 @@ CLI_CONTRACTS: dict[str, CliContract] = {
         # trust needs 0.163.0 (docs/agent/backends.md, "Codex hook
         # trust"). Newest shape in the test suite is 0.167.0
         # (tests/test_preflight.py version-probe cases).
+        # 0.179.0 (2026-12-21): 433 production rollouts on one deployment
+        # checked against the live spec; 428 ok, 23 of them with
+        # compaction. The 5 others are turns cut off before task_complete
+        # (daemon restarts), not drift. --help and --version probes ok.
         floor=(0, 163, 0),
-        verified_through=(0, 167, 0),
-        evidence="docs/agent/backends.md + preflight._CODEX_MIN_VERSION (0.163.0); tests/test_preflight.py (0.167.0)",
+        verified_through=(0, 179, 0),
+        evidence="docs/agent/backends.md + preflight._CODEX_MIN_VERSION (0.163.0); tests/test_preflight.py (0.167.0); production rollouts (0.179.0)",
     ),
     "ollama": CliContract(
         name="ollama",
