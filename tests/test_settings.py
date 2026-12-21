@@ -848,3 +848,54 @@ def test_the_operator_file_is_outside_the_agents_write_scope():
     assert path.parent.name == ".claude-on-the-fly"
     # Same directory that holds the shims, which is read/exec but not writable.
     assert path.parent == sandbox.shim_dir().parent
+
+
+# --- weakening: the value shapes YAML can hand the comparison -----------------
+
+
+@pytest.mark.parametrize(
+    ("path", "raw", "expected"),
+    [
+        # YAML 1.1 reads a bare `off`/`on` as a boolean.
+        ("sandbox.mode", False, (0, "off")),
+        ("sandbox.egress", True, (1, "gated")),
+        ("security.output_sanitize", True, (1, "on")),
+        ("sandbox.mode", True, None),
+        # A list or a number is malformed: no claim either way.
+        ("sandbox.mode", ["jail"], None),
+        # Blank is the reader's default.
+        ("slack.unlisted_bots", "  ", (1, "ask")),
+        # The sanitizer's off side has more spellings than `off`.
+        ("security.output_sanitize", "0", (0, "off")),
+        ("security.output_sanitize", "yes", (1, "on")),
+    ],
+)
+def test_weakening_ranks_each_value_shape(path, raw, expected):
+    assert settings._weakening_ranked(path, raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(0, False), (1, True), (0.0, False), ("no", False), ("yes", True), ([], True)],
+)
+def test_weakening_reads_a_guard_as_its_reader_does(raw, expected):
+    assert settings._weakening_bool(raw) is expected
+
+
+def test_a_legacy_comma_list_is_a_set_like_the_yaml_list():
+    assert settings._weakening_set("slack.approvers", " U1, U2 ,,") == {"U1", "U2"}
+
+
+def test_a_malformed_tools_section_leaves_the_bundled_tools():
+    assert settings._weakening_tools("gh") == settings._weakening_tools(None)
+
+
+def test_a_partial_baseline_compares_only_what_it_holds(operator_settings, monkeypatch):
+    """Each pass skips a path the baseline lacks, rather than calling a
+    value with no startup side a weakening."""
+    _clear_weakening_env(monkeypatch)
+    operator_settings.write_text(
+        'sandbox:\n  mode: "off"\nslack:\n  approvers: [U1, U2]\n'
+    )
+    monkeypatch.setattr(settings, "_STARTUP_VALUES", {"sandbox.mode": "jail"})
+    assert settings.check_weakening() == ("sandbox.mode: jail -> off",)

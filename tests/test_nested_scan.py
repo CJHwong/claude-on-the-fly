@@ -425,3 +425,15 @@ def test_a_file_where_a_claude_directory_belongs_matches_nothing(tmp_path):
         [tmp_path / "absent/hooks", tmp_path / "absent/config"],
         [tmp_path / "absent/hooks"],
     )
+
+
+def test_a_linked_spelling_of_hooks_is_not_denied_by_its_own_name(tmp_path):
+    """A `Hooks` symlink is skipped: denying the link's name would let the
+    jail bind follow it. The canonical names stay denied whatever it is."""
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (git_dir / "Hooks").symlink_to(tmp_path / "elsewhere")
+    denied, dirs = sandbox._git_child_denies(git_dir)
+    assert denied == [git_dir / "hooks", git_dir / "config"]
+    assert dirs == [git_dir / "hooks"]
