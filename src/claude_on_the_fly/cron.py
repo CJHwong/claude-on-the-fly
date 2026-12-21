@@ -2273,7 +2273,11 @@ class CronDaemon:
         )
         try:
             await self._alert_sink.alert(
-                {"kind": "daemon", "entry": "claude-cron config weakened"},
+                {
+                    "kind": "daemon",
+                    "entry": "cotf-cron config weakened",
+                    "headline": "cotf-cron: config weakened",
+                },
                 Result(ok=False, text=text),
             )
         except Exception:
