@@ -808,3 +808,14 @@ class TestDescribeAndConditionals:
         with patch.object(cli_contract, "check_shapes", return_value=[result]):
             assert main(["check-shapes"]) == 0
         assert "unknown events: rate_limit_event" in capsys.readouterr().out
+
+
+def test_a_raw_line_separator_inside_a_string_is_not_a_line_break():
+    # JSON allows U+2028 and U+0085 unescaped, and codex writes them raw: a
+    # real 0.179.0 rollout on Avery (2026-12-21) carried two. str.splitlines()
+    # breaks a line there, so a well-formed record read as invalid JSON.
+    records = _records("codex", "rollout-jsonl")
+    records[0]["payload"]["note"] = "before\u2028after\x85end"
+    text = "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records)
+    assert "\u2028" in text
+    parse_shape_sample("codex", "rollout-jsonl", text, strict_unknown=True)

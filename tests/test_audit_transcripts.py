@@ -417,3 +417,30 @@ def test_a_path_through_a_link_is_judged_where_it_lands(audit, tmp_path):
     tally = audit.Tally()
     audit.replay(transcript, {}, lambda _cwd: grants, tally, home=home)
     assert tally.blocked_writes == {}
+
+
+def test_a_raw_line_separator_in_a_record_does_not_hide_its_tool_use(tmp_path):
+    # JSON allows U+2028 unescaped. Split there, the record failed to parse
+    # and was skipped, so its tool call never reached the audit.
+    record = json.dumps(
+        {
+            "type": "assistant",
+            "cwd": str(tmp_path),
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {"command": "echo 'a\u2028b' > out.md"},
+                    }
+                ]
+            },
+        },
+        ensure_ascii=False,
+    )
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(record + "\n")
+    uses = list(audit_module._claude_tool_uses(transcript))
+    assert [(name, tool_input["command"]) for _cwd, name, tool_input in uses] == [
+        ("Bash", "echo 'a\u2028b' > out.md")
+    ]

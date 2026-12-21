@@ -1302,13 +1302,15 @@ def _parse_jsonl_shape(
     unknown: list[str] = []
     counts: dict[str, int] = {}
     events: list[tuple[str, dict, int]] = []
-    lines = [line for line in text.splitlines() if line.strip()]
+    # JSONL records end at \n only. JSON allows U+2028 and U+0085 raw inside a
+    # string, and str.splitlines() would break the record there.
+    lines = [line for line in text.split("\n") if line.strip()]
     if not lines:
         problems.append(
             f"expected JSONL with at least the required events "
             f"{sorted(spec.required_events)}, got empty output"
         )
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    for line_no, line in enumerate(text.split("\n"), start=1):
         if not line.strip():
             continue
         try:

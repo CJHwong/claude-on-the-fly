@@ -338,7 +338,9 @@ def _resolve(target: str, cwd: Path, home: Path) -> Path:
 
 
 def _claude_tool_uses(transcript: Path) -> Iterator[tuple[str | None, str, dict]]:
-    for line in transcript.read_text(errors="replace").splitlines():
+    # JSONL records end at \n only: JSON allows U+2028 raw inside a string,
+    # and splitlines() there would hide the record's call from the audit.
+    for line in transcript.read_text(errors="replace").split("\n"):
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
@@ -513,7 +515,9 @@ def _codex_calls(payload: dict) -> Iterator[tuple[str | None, str | None, str]]:
 
 def _codex_tool_uses(rollout: Path) -> Iterator[tuple[str | None, str, dict]]:
     cwd: str | None = None
-    for line in rollout.read_text(errors="replace").splitlines():
+    # JSONL records end at \n only: JSON allows U+2028 raw inside a string,
+    # and splitlines() there would hide the record's call from the audit.
+    for line in rollout.read_text(errors="replace").split("\n"):
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
