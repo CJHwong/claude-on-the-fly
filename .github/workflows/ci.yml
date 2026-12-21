@@ -146,9 +146,12 @@ jobs:
           COTF_REQUIRE_JAIL: "1"
         # test_sandbox_parity.py holds the real-jail contract cases and the
         # macOS-only ones (per-chat scratch, per-chat TMPDIR). Without it here
-        # those ran only on a developer's Mac.
+        # those ran only on a developer's Mac. test_parse_sandbox.py and
+        # test_brokerd.py hold the live seatbelt parse jail and the
+        # getpeereid check; the Linux job never collects their darwin cases.
         run: |
           uv run --no-sync pytest -q tests/test_sandbox.py tests/test_sandbox_parity.py \
+            tests/test_parse_sandbox.py tests/test_brokerd.py \
             tests/test_account_fallback_cli.py tests/test_account_fallback_codex_cli.py \
             -rs -o faulthandler_timeout=60
 

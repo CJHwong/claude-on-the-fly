@@ -59,14 +59,54 @@ class TestContractCheckNeverBlocks:
 
 
 class TestCheckSlackIdentityFields:
+    @pytest.mark.parametrize("team_id", [None, 123], ids=["missing", "non-string"])
     @pytest.mark.asyncio
     @patch("claude_on_the_fly.preflight.httpx.AsyncClient")
-    async def test_non_string_team_id_becomes_empty_and_warns(
-        self, mock_client_cls, caplog
+    async def test_no_team_id_refuses_to_start_under_enforce(
+        self, mock_client_cls, monkeypatch, team_id
     ):
-        mock_client_cls.return_value = _make_slack_client(
-            {"ok": True, "user_id": "U1", "user": "u", "team": "t", "team_id": 123}
-        )
+        """No team_id means no workspace binding; enforce (the default) is
+        fail-closed, like a missing user_id."""
+        monkeypatch.setenv("COTF_STRICT_CONFIG", "enforce")
+        payload = {"ok": True, "user_id": "U1", "user": "u", "team": "t"}
+        if team_id is not None:
+            payload["team_id"] = team_id
+        mock_client_cls.return_value = _make_slack_client(payload)
+        with pytest.raises(SystemExit, match="no team_id"):
+            await check_slack("xapp-valid", "xoxp-valid")
+
+    @pytest.mark.asyncio
+    @patch("claude_on_the_fly.preflight.httpx.AsyncClient")
+    async def test_an_org_wide_install_is_named_in_the_refusal(
+        self, mock_client_cls, monkeypatch
+    ):
+        """An Enterprise Grid org-wide install answers with an enterprise_id
+        and no team_id. The operator needs that cause, not only the switch."""
+        monkeypatch.setenv("COTF_STRICT_CONFIG", "enforce")
+        payload = {
+            "ok": True,
+            "user_id": "U1",
+            "user": "u",
+            "enterprise_id": "E0ORG",
+            "is_enterprise_install": True,
+        }
+        mock_client_cls.return_value = _make_slack_client(payload)
+        with pytest.raises(SystemExit, match=r"org-wide install.*E0ORG"):
+            await check_slack("xapp-valid", "xoxp-valid")
+
+    @pytest.mark.parametrize("team_id", [None, 123], ids=["missing", "non-string"])
+    @pytest.mark.asyncio
+    @patch("claude_on_the_fly.preflight.httpx.AsyncClient")
+    async def test_no_team_id_runs_unbound_under_warn(
+        self, mock_client_cls, monkeypatch, caplog, team_id
+    ):
+        """`security.strict_config: warn` is the migration window: the old
+        run-unbound behaviour, with the warning kept."""
+        monkeypatch.setenv("COTF_STRICT_CONFIG", "warn")
+        payload = {"ok": True, "user_id": "U1", "user": "u", "team": "t"}
+        if team_id is not None:
+            payload["team_id"] = team_id
+        mock_client_cls.return_value = _make_slack_client(payload)
         with caplog.at_level(logging.WARNING, logger="claude_on_the_fly.preflight"):
             identity = await check_slack("xapp-valid", "xoxp-valid")
         assert identity.team_id == ""

@@ -67,5 +67,14 @@ degrading there is how a typo used to switch approvals off silently.
 `security.strict_config: warn` restores per-section degrade-and-log for a
 migration window.
 
+A live edit that weakens a security setting takes effect on the next turn, with no
+restart. The chat daemon compares the file with its startup values before each chat turn
+and reports a weakening once, to `slack.alert_target` or `telegram.alert_target`. For
+example, `sandbox.mode: jail -> off`, `slack.unlisted_bots: ask -> allow`, a new
+approver, or a sender removed from `blocked_senders`. Without an alert target, the report
+is a WARNING in the daemon log only. It never goes into the chat that triggered the
+check, because any allowed sender can trigger it. The cron and jobs daemons do not
+check, so a weakening that only affects them is reported at the next chat turn.
+
 The file sits outside agent-writable paths. Otherwise an agent could pre-authorize its
 own host, broker a credentialed CLI, or weaken a readback refusal.

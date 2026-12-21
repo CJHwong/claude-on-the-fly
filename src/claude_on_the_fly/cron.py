@@ -313,8 +313,11 @@ EXAMPLE_YAML = """\
 # then still holds each inbox to its cap.
 #
 # A second daily sweep removes entries in each chat's scratch directory
-# ($COTF_SCRATCH) unused for 14 days. Set top-level
-# `scratch_retention_days: N` to change the age, or 0 to disable it.
+# ($COTF_SCRATCH) unused for 14 days, and, on macOS, each chat's temp
+# directory (/private/tmp/cotf-<hash>) unused for the same period. Set
+# top-level `scratch_retention_days: N` to change the age, or 0 to disable
+# both. Installs sharing one macOS user share those temp directories, so
+# the shortest retention any of them sets is the one that applies.
 #
 # Every entry needs:
 #   name     letters, digits, '-' and '_' only
@@ -1884,7 +1887,9 @@ class CronDaemon:
             async with self._shell_brokers.for_job(workspace, name) as env:
                 token = sandbox.session_env(env)
                 try:
-                    argv = sandbox.wrap(["/bin/sh", "-c", command], workspace)
+                    argv = await sandbox.wrap_async(
+                        ["/bin/sh", "-c", command], workspace
+                    )
                     child_env = sandbox.agent_env()
                     assert child_env is not None
                     child_env[SCHEDULED_AT_ENV] = scheduled_at
@@ -2291,7 +2296,22 @@ class CronDaemon:
                 apply=True,
                 stopping=self._stop.is_set,
             )
-            append_log(entry.name, f"Removed {count} entries ({size} bytes)\n")
+            # The per-chat macOS temp directories ride the same retention:
+            # they are the same kind of kept-between-turns working space,
+            # and a second knob would only be set to the same number. Off
+            # macOS this is a no-op. Disabling the scratch sweep therefore
+            # disables this too.
+            tmp_count, tmp_size = await asyncio.to_thread(
+                sandbox.sweep_turn_tmpdirs,
+                entry.retention_days,
+                apply=True,
+                stopping=self._stop.is_set,
+            )
+            append_log(
+                entry.name,
+                f"Removed {count} entries ({size} bytes); removed "
+                f"{tmp_count} turn temp directories ({tmp_size} bytes)\n",
+            )
             return
         count, size = await asyncio.to_thread(
             workspace_retention.sweep,

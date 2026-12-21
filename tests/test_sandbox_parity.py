@@ -290,6 +290,38 @@ def test_a_turn_writes_its_own_scratch_and_not_another_chats(world, monkeypatch,
     assert (other / "clone.txt").read_text() == "theirs\n"
 
 
+@pytest.mark.parametrize("mode", ["deny-most", "allow-reads"])
+def test_a_turn_cannot_hardlink_a_denied_file_into_the_workspace(
+    world, monkeypatch, mode
+):
+    """Every filesystem rule in both jails is a path policy, and a hardlink
+    gives a denied file a second name no rule was written against. Linux
+    blocks link/linkat with seccomp, seatbelt with (deny file-link); the
+    contract is that neither spelling works, inside the workspace either,
+    while copying -- the fallback tools already have -- still does."""
+    monkeypatch.setenv("COTF_SANDBOX_FS", mode)
+    home, project = world["home"], world["project"]
+    # Control: this filesystem supports hardlinks, so a refusal below is
+    # the jail's doing and not the fixture's.
+    os.link(project / "note.txt", project / "control")
+    (project / "control").unlink()
+    assert (
+        _run(["/bin/ln", str(home / ".ssh" / "id_rsa"), str(project / "link")], project)
+        != 0
+    )
+    assert not (project / "link").exists()
+    assert (
+        _run(["/bin/ln", str(project / "note.txt"), str(project / "link2")], project)
+        != 0
+    )
+    assert not (project / "link2").exists()
+    assert (
+        _run(["/bin/cp", str(project / "note.txt"), str(project / "copy")], project)
+        == 0
+    )
+    assert (project / "copy").read_text() == "work\n"
+
+
 @pytest.mark.skipif(
     sys.platform != "darwin", reason="Linux gives each turn a private /tmp"
 )
@@ -375,6 +407,57 @@ def test_a_nested_existing_repository_is_protected(world):
     assert not _can_write(str(nested / ".git" / "hooks" / "pre-commit"), project)
     assert not _can_write(str(nested / ".git" / "config"), project)
     assert _run(["/bin/sh", "-c", f"mv {nested}/.git {nested}/moved"], project) != 0
+
+
+async def test_concurrent_wraps_of_one_workspace_agree_and_still_protect(world):
+    """`wrap_async` runs up to four wraps at once, so a cron job and a chat
+    turn can set up the same workspace together, each creating the same
+    directories and deny placeholders. Every one must still build a jail,
+    and each jail must still refuse the protected paths. The argv may
+    differ: on Linux each turn binds its own copy of ~/.claude.json."""
+    import asyncio
+
+    project = world["project"]
+    nested = project / "sub"
+    (nested / ".git" / "hooks").mkdir(parents=True)
+    (nested / ".git" / "config").write_text("[core]\n")
+    target = nested / ".git" / "config"
+    argvs = await asyncio.gather(
+        *(
+            sandbox.wrap_async(["/bin/sh", "-c", f"echo x >> {target}"], project)
+            for _ in range(4)
+        )
+    )
+    assert len(argvs) == 4
+    for argv in argvs:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        assert proc.returncode != 0, proc.stdout
+    assert target.read_text() == "[core]\n"
+
+
+def test_another_spelling_cannot_write_a_protected_repository(world):
+    """On a case-folding filesystem (macOS APFS by default) `.git/HOOKS` and
+    `.GIT/hooks` open the same files as `.git/hooks`. The jail names the
+    spelling on disk, so this pins that it is enforced on the resolved path,
+    not on the spelling a process asks for."""
+    project = world["project"]
+    probe = project / "case-probe"
+    probe.write_text("")
+    folds = (project / "CASE-PROBE").exists()
+    probe.unlink()
+    if not folds:
+        pytest.skip("this filesystem keeps case: the spellings are distinct files")
+    nested = project / "sub"
+    (nested / ".git" / "hooks").mkdir(parents=True)
+    (nested / ".git" / "config").write_text("[core]\n")
+    for spelling in (
+        ".git/HOOKS/new",
+        ".GIT/hooks/new",
+        ".Git/Hooks/new",
+        ".GIT/config",
+    ):
+        assert not _can_write(str(nested / spelling), project), spelling
+    assert not (nested / ".git" / "hooks" / "new").exists()
 
 
 def test_the_ancestor_grant_is_metadata_on_the_path_and_nothing_beside_it(world):

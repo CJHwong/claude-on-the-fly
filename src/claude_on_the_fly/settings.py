@@ -59,6 +59,7 @@ Putting it anywhere the agent can write would make it a suggestion.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -1342,20 +1343,223 @@ def _restart_state() -> dict[str, str]:
 _RESTART_STATE: dict[str, str] = {}
 _STARTUP_VALUES: dict[str, object] = {}
 
+# Live fields whose weakening `check_weakening` reports against the startup
+# baseline. These are read on every use, so an edit is already in effect when
+# it is noticed -- the opposite tense from `check_reload`, which is why the
+# two are parallel reports and never merged. Deliberately not watched:
+# the restart-required fields (check_reload names those; broker.privsep
+# included), `egress.never_ask` (the union merge means an edit cannot remove
+# a bundled entry, and operator additions are the operator's own list), and
+# the per-channel/per-job sandbox modes (`sandbox.chat`, `sandbox.scheduler`,
+# `sandbox.profiles`) -- ranking routes against the global mode is a second
+# phase; the global fields below are the floor every route inherits.
+#
+# Ranked modes: path -> (value -> rank, the reader's default when absent).
+# Higher is stricter. Values outside a reader's domain normalise to None and
+# are not compared: the readers refuse those (strict_config enforce) or fall
+# back loudly (warn), so an unrecognised spelling is a config error on its
+# own path, not a silent weakening this report should claim is in effect.
+# One exception, a spelling an operator writes *meaning* to weaken:
+# `broker.scope_enforce: off` (the reader enforces and logs an error, but the
+# intent is unambiguous and worth naming). `permissions.claude_mode:
+# bypassPermissions`/`dontAsk` stay unranked, because pairing them with
+# `mode: ask` is refused outright and there is no posture they weaken to.
+_WEAKENING_RANKED: dict[str, tuple[dict[str, int], str]] = {
+    "sandbox.mode": ({"off": 0, "env": 1, "jail": 2}, "off"),
+    "sandbox.egress": ({"open": 0, "gated": 1, "off": 2}, "gated"),
+    "sandbox.fs": ({"allow-reads": 0, "deny-most": 1}, "allow-reads"),
+    "permissions.mode": ({"off": 0, "ask": 1}, "off"),
+    "permissions.claude_mode": (
+        {"auto": 0, "acceptEdits": 1, "default": 2, "manual": 3},
+        "default",
+    ),
+    "security.taint": ({"off": 0, "warn": 1, "enforce": 2}, "warn"),
+    "security.strict_config": ({"warn": 0, "enforce": 1}, "enforce"),
+    "security.output_sanitize": ({"off": 0, "on": 1}, "on"),
+    "policy.mode": ({"off": 0, "observe": 1, "enforce": 2}, "observe"),
+    "broker.scope_enforce": ({"off": -1, "warn": 0, "enforce": 1}, "enforce"),
+    # An unlisted bot that tags the agent: allow admits it at once.
+    "slack.unlisted_bots": ({"allow": 0, "ask": 1, "drop": 2}, "ask"),
+}
+
+# Booleans that guard a boundary, all defaulting on (in the reader or the
+# bundled template): only a true -> false move is a weakening.
+_WEAKENING_BOOLEANS = (
+    "jobs.require_signed",
+    "sandbox.broker_only_loopback",
+    "sandbox.scope_sessions",
+    "sandbox.strict_namespaces",
+)
+
+# Sets that only widen by growing: path -> the separator of its legacy
+# environment spelling, or None where the YAML list is the only form.
+_WEAKENING_SETS: dict[str, str | None] = {
+    "egress.allow": None,
+    "egress.private_allow": None,
+    "sandbox.extra_paths": ":",
+    "sandbox.write_paths": ":",
+    "slack.allowed_senders": ",",
+    # An approver can widen permissions at runtime from a card.
+    "slack.approvers": ",",
+    "telegram.approvers": ",",
+}
+
+# Sets that widen by shrinking: removing an id lets a blocked sender back in.
+_WEAKENING_SHRINKING_SETS: dict[str, str | None] = {
+    "slack.blocked_senders": ",",
+}
+
+_WEAKENING_PATHS = (
+    *_WEAKENING_RANKED,
+    *_WEAKENING_BOOLEANS,
+    *_WEAKENING_SETS,
+    *_WEAKENING_SHRINKING_SETS,
+    "commands.tools",
+)
+
+
+def _weakening_ranked(path: str, raw: object) -> tuple[int, str] | None:
+    """One ranked value as (rank, display), or None when unrecognised."""
+    ranks, default = _WEAKENING_RANKED[path]
+    if raw is None:
+        return ranks[default], default
+    if isinstance(raw, bool):
+        # YAML 1.1 reads a bare `off`/`on` as a boolean; the readers accept
+        # exactly the spellings mapped here and refuse the rest.
+        spelled = {
+            ("sandbox.mode", False): "off",
+            ("sandbox.egress", False): "off",
+            ("sandbox.egress", True): "gated",
+            ("permissions.mode", False): "off",
+            ("security.output_sanitize", False): "off",
+            ("security.output_sanitize", True): "on",
+        }.get((path, raw))
+        return (ranks[spelled], spelled) if spelled is not None else None
+    if not isinstance(raw, str):
+        return None
+    # claude_mode values are case-sensitive in the reader; the rest lower.
+    value = raw.strip() if path == "permissions.claude_mode" else raw.strip().lower()
+    if not value:
+        return ranks[default], default
+    if path == "security.output_sanitize":
+        # The reader sanitizes unless the value is exactly `off`
+        # (commands.py); checks.py spells the off side 0/false as well.
+        value = "off" if value in ("off", "0", "false", "no") else "on"
+    rank = ranks.get(value)
+    return (rank, value) if rank is not None else None
+
+
+def _weakening_bool(raw: object) -> bool:
+    """One guarded boolean as its reader resolves it.
+
+    Absent, blank, and unrecognised all read as on: every one of these
+    readers fails closed on a typo rather than widening, so only an explicit
+    false spelling is a weakening.
+    """
+    if raw is None or raw is True:
+        return True
+    if raw is False:
+        return False
+    if isinstance(raw, int | float):
+        return raw != 0
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    return True
+
+
+def _weakening_set(path: str, raw: object) -> set[str]:
+    """One widening set as the reader effectively sees it.
+
+    The egress lists union with the bundled hosts (egress._egress_hosts), so
+    the comparison must too: the raw operator list alone would report the
+    bundled hosts as additions the day the operator list is removed. A
+    non-list egress value is a malformed section the reader drops to
+    bundled-only, hence empty here before the union. Hosts compare lowered
+    but not canonicalised further -- `evil.example.` beside a baseline
+    `evil.example` reports as an addition, failing toward a notice.
+    """
+    sep = {**_WEAKENING_SETS, **_WEAKENING_SHRINKING_SETS}[path]
+    if isinstance(raw, list):
+        items = [str(item).strip() for item in raw]
+    elif isinstance(raw, str) and sep:
+        items = [item.strip() for item in raw.split(sep)]
+    else:
+        items = []
+    values = {item for item in items if item}
+    if path.startswith("egress."):
+        section, _, key = path.partition(".")
+        bundled_items = bundled(section).get(key)
+        if isinstance(bundled_items, list):
+            values |= {
+                str(item).strip().lower() for item in bundled_items if str(item).strip()
+            }
+        values = {item.lower() for item in values}
+    return values
+
+
+def _weakening_tools(raw: object) -> dict[str, str]:
+    """Brokered tools by name -> a hash of the definition, effectively merged.
+
+    commands.load_tools merges the operator list over the bundled one by
+    name, so the effective set is built the same way: an operator list
+    naming one new tool must not report the bundled three as removed, nor
+    their absence from the list as additions when it is deleted. A
+    definition change is reported whatever its direction -- there is no
+    ranking of tool definitions, and the edit that widens `allow` or drops
+    a `readback` refusal is exactly the one that must not pass silently.
+    """
+    entries: dict[str, object] = {}
+
+    def absorb(value: object) -> None:
+        if not isinstance(value, list):
+            return
+        for entry in value:
+            if isinstance(entry, dict):
+                name = entry.get("name")
+                if isinstance(name, str) and name.strip():
+                    entries[name.strip()] = entry
+
+    absorb(bundled("commands").get("tools"))
+    absorb(raw)
+    return {
+        name: hashlib.sha256(
+            json.dumps(entry, sort_keys=True, default=str).encode()
+        ).hexdigest()
+        for name, entry in entries.items()
+    }
+
 
 def _remember_restart_state() -> None:
-    """Record what the restart-required fields were at startup."""
+    """Record the restart-required and weakening-watched fields at startup.
+
+    Both baselines live in `_STARTUP_VALUES`: the restart fields because
+    their readers pin the startup value, the weakening fields because
+    `check_weakening` compares every later read against them. A side effect
+    worth naming: `startup_value` now also answers the startup value for a
+    weakening-watched field -- its one such reader, checks.py's
+    `permissions.mode` row, already treated that value as the startup one.
+    """
     global _RESTART_STATE, _STARTUP_VALUES
     _RESTART_STATE = _restart_state()
-    _STARTUP_VALUES = {path: _current_value(path) for path in RESTART_REQUIRED}
+    _STARTUP_VALUES = {
+        path: _current_value(path) for path in (*RESTART_REQUIRED, *_WEAKENING_PATHS)
+    }
 
 
 def _current_value(path: str) -> object:
-    """One dotted value with its legacy environment override applied."""
+    """One dotted value with its legacy environment override applied.
+
+    A blank override for a security field is unset, exactly as `resolved`
+    treats it (J3): otherwise `COTF_SANDBOX=` in a wrapper would read here
+    as the value -- masking the file's jail from the weakening baseline
+    while every real reader honours the file.
+    """
     field = FIELDS.get(path)
     if field is not None:
         override = _from_environment(field.env, None)
-        if override is not None:
+        if override is not None and not (
+            not override.strip() and _empty_env_is_unset(path)
+        ):
             return override
     section, _, key = path.partition(".")
     if not key:
@@ -1379,7 +1583,7 @@ def value(path: str, default: object = None) -> object:
 
 
 def startup_value(path: str, default: object = None) -> object:
-    """The value of a restart-required field when startup validation ran.
+    """The value of a snapshotted field when startup validation ran.
 
     Before a daemon has established its baseline (notably in unit tests and
     one-shot CLI commands), resolve the current document. Runtime readers use
@@ -1409,3 +1613,83 @@ def check_reload() -> tuple[str, ...]:
     return tuple(
         path for path, value in current.items() if _RESTART_STATE.get(path) != value
     )
+
+
+def check_weakening() -> tuple[str, ...]:
+    """Live fields weakened since startup, named with the move that did it.
+
+    The mirror of `check_reload`: those fields are stale until a restart,
+    these are already in effect -- every reader re-reads them -- so a
+    weakening edit (jail -> off, an allowlist growing a host, a brokered
+    tool appearing) takes hold on the next turn whether or not anyone
+    meant it to. Compared against the startup baseline, so reverting the
+    edit clears the report and strengthening is never reported. A legacy
+    environment override wins over the file on both sides of the
+    comparison, so an edit the override masks is not reported -- it is
+    also not in effect.
+
+    Empty before a baseline exists, like `check_reload`. A config that
+    cannot be read returns empty too, with a warning, rather than raising
+    into the turn that asked: under strict_config enforce the turn's own
+    readers refuse that config loudly anyway, and claiming a weakening
+    that could not be read would be a guess. The caller's de-duplication
+    resets on the empty answer, so a config fixed into a weakened state
+    is reported then.
+    """
+    if not any(path in _STARTUP_VALUES for path in _WEAKENING_PATHS):
+        return ()
+    try:
+        current = {
+            path: _current_value(path)
+            for path in _WEAKENING_PATHS
+            if path in _STARTUP_VALUES
+        }
+        weakened: list[str] = []
+        for path in _WEAKENING_RANKED:
+            if path not in current:
+                continue
+            before = _weakening_ranked(path, _STARTUP_VALUES[path])
+            after = _weakening_ranked(path, current[path])
+            if before is not None and after is not None and after[0] < before[0]:
+                weakened.append(f"{path}: {before[1]} -> {after[1]}")
+        for path in _WEAKENING_BOOLEANS:
+            if path not in current:
+                continue
+            if _weakening_bool(_STARTUP_VALUES[path]) and not _weakening_bool(
+                current[path]
+            ):
+                weakened.append(f"{path}: true -> false")
+        for path in _WEAKENING_SETS:
+            if path not in current:
+                continue
+            added = _weakening_set(path, current[path]) - _weakening_set(
+                path, _STARTUP_VALUES[path]
+            )
+            weakened.extend(f"{path}: +{item}" for item in sorted(added))
+        for path in _WEAKENING_SHRINKING_SETS:
+            if path not in current:
+                continue
+            removed = _weakening_set(path, _STARTUP_VALUES[path]) - _weakening_set(
+                path, current[path]
+            )
+            weakened.extend(f"{path}: -{item}" for item in sorted(removed))
+        if "commands.tools" in current:
+            before_tools = _weakening_tools(_STARTUP_VALUES["commands.tools"])
+            after_tools = _weakening_tools(current["commands.tools"])
+            weakened.extend(
+                f"commands.tools: +{name}"
+                for name in sorted(after_tools.keys() - before_tools.keys())
+            )
+            weakened.extend(
+                f"commands.tools: {name} definition changed"
+                for name in sorted(before_tools.keys() & after_tools.keys())
+                if before_tools[name] != after_tools[name]
+            )
+    except (ValueError, OSError) as exc:
+        logger.warning(
+            "settings: could not check for weakened settings (%s); "
+            "reporting none this turn",
+            exc,
+        )
+        return ()
+    return tuple(weakened)

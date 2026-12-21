@@ -940,3 +940,50 @@ def test_a_missing_binary_exits_127_and_other_exec_failures_126(launcher):
     code, err = launcher.run("--harden", "--", "locked")
     assert code == 126
     assert "cannot exec locked" in err
+
+
+def _blind_to(target, monkeypatch):
+    """Both existence checks miss `target`, as when a concurrent wrap of the
+    same workspace creates it between the check and the create."""
+    real_exists = Path.exists
+
+    def blind(self, **kwargs):
+        return False if self == target else real_exists(self, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", blind)
+
+
+def test_a_real_file_target_that_raced_in_is_accepted(tmp_path, places, monkeypatch):
+    """Two wraps of one workspace run at once (the wrap pool has 4 threads),
+    and both materialise the same placeholder. The loser's O_EXCL create
+    fails; the winner's regular file is exactly what it was making."""
+    workspace = tmp_path / "ws"
+    (workspace / ".claude").mkdir(parents=True)
+    target = workspace / ".claude" / "settings.json"
+    target.write_text("{}")
+    _blind_to(target, monkeypatch)
+    assert sandbox_linux.ensure_write_deny_targets([target], places) == []
+    assert target.read_text() == "{}"
+
+
+def test_a_file_target_replaced_by_a_link_refuses(tmp_path, places, monkeypatch):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("theirs")
+    target = workspace / ".mcp.json"
+    target.symlink_to(outside)
+    real_is_symlink = Path.is_symlink
+    answers = iter([False])
+
+    def late(self):
+        # Not a link at the component check; a link after the create fails.
+        if self == target:
+            return next(answers, True)
+        return real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", late)
+    _blind_to(target, monkeypatch)
+    with pytest.raises(ValueError, match="was replaced during materialisation"):
+        sandbox_linux.ensure_write_deny_targets([target], places)
+    assert outside.read_text() == "theirs"

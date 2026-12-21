@@ -515,7 +515,13 @@ class TestCheckSlack:
     @patch("claude_on_the_fly.preflight.httpx.AsyncClient")
     async def test_returns_user_id_from_auth_test(self, mock_client_cls):
         mock_client_cls.return_value = _make_slack_client(
-            {"ok": True, "user_id": "U123", "user": "hoss", "team": "myteam"}
+            {
+                "ok": True,
+                "user_id": "U123",
+                "user": "hoss",
+                "team": "myteam",
+                "team_id": "T123",
+            }
         )
         user_id = await check_slack("xapp-valid", "xoxp-valid")
         assert user_id == "U123"
@@ -524,7 +530,13 @@ class TestCheckSlack:
     @patch("claude_on_the_fly.preflight.httpx.AsyncClient")
     async def test_returns_user_id_for_bot_token(self, mock_client_cls):
         mock_client_cls.return_value = _make_slack_client(
-            {"ok": True, "user_id": "UBOT", "user": "claude", "team": "myteam"}
+            {
+                "ok": True,
+                "user_id": "UBOT",
+                "user": "claude",
+                "team": "myteam",
+                "team_id": "T123",
+            }
         )
         user_id = await check_slack("xapp-valid", "xoxb-valid")
         assert user_id == "UBOT"

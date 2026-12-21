@@ -277,6 +277,39 @@ def test_verify_macos_report_is_mkstemp_created() -> None:
     assert 'REPORT="verify-macos-report.txt"' not in script
 
 
+def test_verify_macos_runs_parity_first_and_the_live_probes() -> None:
+    """The macOS-only boundaries -- the parity contract, the taint exec
+    deny, (deny file-link), the parse sandbox's seatbelt branch and
+    brokerd's getpeereid -- are only proven where sandbox-exec exists.
+    The script is that proof's only runner, so its shape is pinned: the
+    parity file in the first, require-jail step (as in CI), the four
+    probes in order before the hardening suites, and no second parity
+    run under xdist where its skips would read as passes."""
+    script = (ROOT / "scripts/verify-macos.sh").read_text(encoding="utf-8")
+    parity_at = script.index("tests/test_sandbox_parity.py")
+    first_step = script[: script.index("taint_seatbelt_check()")]
+    assert parity_at < len(first_step)
+    assert "COTF_REQUIRE_SEATBELT=1" in first_step
+    assert "COTF_REQUIRE_JAIL=1" in first_step
+    assert "-rs -o faulthandler_timeout=60" in first_step
+    probes = (
+        "taint_seatbelt_check",
+        "file_link_check",
+        "parse_sandbox_check",
+        "brokerd_peer_check",
+    )
+    run_at = []
+    for probe in probes:
+        assert f"{probe}()" in script
+        run_at.append(script.index(f"run {probe}"))
+    assert run_at == sorted(run_at)
+    assert run_at[-1] < script.index("tests/test_namespace_hardening.py")
+    assert "(deny file-link)" in script
+    assert "run_parse_sandbox" in script
+    assert "getpeereid" in script
+    assert "--ignore=tests/test_sandbox_parity.py" in script
+
+
 # -- docs/examples inline dependency pins -------------------------------------
 
 

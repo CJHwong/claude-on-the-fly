@@ -84,6 +84,9 @@ def test_socket_round_trip_and_permissions(running, tmp_path):
     assert result["peer_uid"] == os.getuid()
     if sys.platform.startswith("linux"):
         assert result["peer_mechanism"] == "so_peercred"
+    if sys.platform == "darwin":
+        # No SO_PEERCRED on macOS: getpeereid gives uid/gid and no pid.
+        assert result["peer_mechanism"] == "getpeereid"
     assert stat.S_IMODE(server.socket_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(server.socket_path.parent.stat().st_mode) == 0o700
     assert server.socket_path == tmp_path / "brokerd" / "brokerd.sock"

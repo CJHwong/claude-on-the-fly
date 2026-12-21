@@ -3759,10 +3759,17 @@ class TestSharedWorkspaceFirstTurns:
         backend = CodexBackend()
         first = asyncio.create_task(backend.run(workspace, "s1", "one", "slack"))
         second = asyncio.create_task(backend.run(workspace, "s2", "two", "slack"))
+        # The system prompt is built in a thread, so which turn reaches the
+        # gate first is not ordered; that only one is past it is the point.
+        for _ in range(200):
+            if running:
+                break
+            await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)
-        assert running == ["one"]
+        assert len(running) == 1
         release.set()
         await asyncio.gather(first, second)
+        assert sorted(running) == ["one", "two"]
 
     async def test_a_first_turn_starts_once_the_one_ahead_owns_its_rollout(
         self, tmp_path: Path, monkeypatch
@@ -3794,8 +3801,11 @@ class TestSharedWorkspaceFirstTurns:
         backend = CodexBackend()
         first = asyncio.create_task(backend.run(workspace, "s1", "one", "slack"))
         second = asyncio.create_task(backend.run(workspace, "s2", "two", "slack"))
-        await asyncio.sleep(0.05)
-        assert running == ["one", "two"]
+        for _ in range(200):
+            if len(running) == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert sorted(running) == ["one", "two"]
         release.set()
         await asyncio.gather(first, second)
 
@@ -3881,8 +3891,14 @@ class TestSharedWorkspaceFirstTurns:
         backend = CodexBackend()
         first = asyncio.create_task(backend.run(workspace, "fresh", "one", "slack"))
         second = asyncio.create_task(backend.run(workspace, "resumed", "two", "slack"))
-        await asyncio.sleep(0.05)
-        assert running == ["one", "two"]
+        # The fresh turn builds its system prompt in a thread and the resumed
+        # one does not, so their start order is not ordered; both running
+        # while neither has finished is the point.
+        for _ in range(200):
+            if len(running) == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert sorted(running) == ["one", "two"]
         release.set()
         await asyncio.gather(first, second)
 
