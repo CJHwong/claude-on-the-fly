@@ -2893,6 +2893,75 @@ class TestMissedFires:
         assert queue.jobs == []
         assert "a x1 (last 2026-01-01T10:00:00)" in sink.calls[0][1].text
 
+    async def test_a_start_just_before_a_fire_leaves_it_to_the_schedule(
+        self, tmp_path: Path
+    ) -> None:
+        # Avery, 2026-12-21: a start at 16:55:59.9 reported "x0 (last 16:56)".
+        # The 16:56 fire was still ahead of the start, so the normal schedule
+        # owns it and the alert must not name it.
+        sink = _RecordingAlertSink()
+        cron, _queue = _missed_daemon(tmp_path, _hourly(), sink)
+        cron._record_schedule(cron._state["a"].entry, datetime(2026, 1, 1, 9, 0))
+
+        await cron._catch_up_missed(datetime(2026, 1, 1, 9, 59, 59, 900000))
+
+        assert sink.calls == []
+
+    async def test_a_fire_due_exactly_at_the_start_counts_once(
+        self, tmp_path: Path
+    ) -> None:
+        # The schedule starts strictly after the start time, so a fire due at
+        # exactly that time belongs to the catch-up, counted once.
+        sink = _RecordingAlertSink()
+        cron, _queue = _missed_daemon(tmp_path, _hourly(), sink)
+        cron._record_schedule(cron._state["a"].entry, datetime(2026, 1, 1, 9, 0))
+
+        await cron._catch_up_missed(datetime(2026, 1, 1, 10, 0))
+
+        assert "a x1 (last 2026-01-01T10:00:00)" in sink.calls[0][1].text
+
+    def test_every_fire_is_missed_or_scheduled_never_both(self) -> None:
+        after = datetime(2026, 1, 1, 9, 0)
+        starts = [
+            datetime(2026, 1, 1, 9, 59, 59),
+            datetime(2026, 1, 1, 9, 59, 59, 999999),
+            datetime(2026, 1, 1, 10, 0),
+            datetime(2026, 1, 1, 10, 0, 0, 1),
+            datetime(2026, 1, 1, 10, 59, 59),
+        ]
+        for start in starts:
+            count, latest = cron_mod.missed_fires("0 * * * *", after, start)
+            first = cron_mod.next_fire("0 * * * *", start)
+            fires = [datetime(2026, 1, 1, hour) for hour in (10, 11)]
+            missed = [fire for fire in fires if fire <= start]
+            assert count == len(missed), start
+            assert latest == (missed[-1] if missed else None), start
+            assert first == next(fire for fire in fires if fire > start), start
+
+    async def test_run_uses_one_start_time_for_schedule_and_catch_up(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        cron, _queue = _missed_daemon(tmp_path, _hourly())
+        seen: dict[str, datetime] = {}
+        real_reload = cron.reload
+
+        def spy_reload(now=None):
+            seen["reload"] = now
+            return real_reload(now)
+
+        async def spy_catch_up(now):
+            seen["catch_up"] = now
+            cron._stop.set()
+
+        monkeypatch.setattr(cron, "reload", spy_reload)
+        monkeypatch.setattr(cron, "_catch_up_missed", spy_catch_up)
+        monkeypatch.setattr(cron, "_print_summary", lambda: None)
+
+        await cron.run()
+
+        assert seen["reload"] is not None
+        assert seen["reload"] == seen["catch_up"]
+
     async def test_a_first_start_records_now_and_replays_nothing(
         self, tmp_path: Path
     ) -> None:
@@ -3046,7 +3115,7 @@ class TestMissedFires:
         cron._fire = record  # type: ignore[method-assign]
         cron._catch_up_missed = nothing_missed  # type: ignore[method-assign]
         cron._sleep_to_next_minute = immediately  # type: ignore[method-assign]
-        cron.reload = lambda: (set(), set(), set())  # type: ignore[method-assign]
+        cron.reload = lambda now=None: (set(), set(), set())  # type: ignore[method-assign]
         cron._print_summary = lambda: None  # type: ignore[method-assign]
 
         await asyncio.wait_for(cron.run(), timeout=5)

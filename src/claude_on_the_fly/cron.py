@@ -992,9 +992,11 @@ def missed_fires(
 
     The count stops at `MAX_MISSED_COUNT`; the latest is exact either way.
     """
-    # A second past `now`, because `get_prev` is strict and a fire due at exactly
-    # `now` is missed too: the restart schedules the next one strictly after it.
-    latest = croniter(cron_expr, now + timedelta(seconds=1)).get_prev(datetime)
+    # `get_prev` is strict, so look from one microsecond past `now`: a fire due
+    # at exactly `now` is missed, because the schedule starts strictly after it.
+    # A fire later than `now` is not missed, however close: the schedule runs it.
+    # A whole second here once named such a fire as missed and counted it "x0".
+    latest = croniter(cron_expr, now + timedelta(microseconds=1)).get_prev(datetime)
     if latest <= after:
         return 0, None
     schedule = croniter(cron_expr, after)
@@ -1942,10 +1944,13 @@ class CronDaemon:
             "being read; keeping prior entries"
         )
 
-    def reload(self) -> tuple[set[str], set[str], set[str]]:
+    def reload(
+        self, now: datetime | None = None
+    ) -> tuple[set[str], set[str], set[str]]:
         stamp, text = self._read_config_stamped()
         entries = _scheduled_entries(self._config_path, text)
-        now = datetime.now()
+        if now is None:
+            now = datetime.now()
         fresh: dict[str, EntryState] = {}
         for entry in entries:
             previous = self._state.get(entry.name)
@@ -1998,9 +2003,12 @@ class CronDaemon:
     # --- loop ---
 
     async def run(self) -> None:
-        self.reload()
+        # One start time for both: the schedule takes the fires after it, the
+        # catch-up the fires up to it, so no fire is both or neither.
+        start = datetime.now()
+        self.reload(start)
         self._print_summary()
-        await self._catch_up_missed(datetime.now())
+        await self._catch_up_missed(start)
         while not self._stop.is_set():
             await self._sleep_to_next_minute()
             if self._stop.is_set():
