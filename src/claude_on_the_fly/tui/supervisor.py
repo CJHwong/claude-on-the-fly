@@ -35,7 +35,7 @@ import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -761,6 +761,9 @@ class PendingWork:
     # this process cannot see. Reported rather than dropped: "I cannot tell" is
     # what the operator must weigh, and zeros would read as "nothing to lose".
     known: bool = True
+    # How recoverable work comes back. Chat turns and jobs resume; a cron
+    # command is cancelled and runs again only at its next scheduled time.
+    comes_back: str = "resumes after the restart"
 
     @property
     def at_risk(self) -> int:
@@ -775,9 +778,7 @@ class PendingWork:
             parts.append(f"{self.running} running")
         if self.queued:
             parts.append(f"{self.queued} queued")
-        fate = (
-            "resumes after the restart" if self.recoverable else "lost, needs resending"
-        )
+        fate = self.comes_back if self.recoverable else "lost, needs resending"
         return f"{self.frontend}: {', '.join(parts)} ({fate})"
 
 
@@ -822,8 +823,13 @@ def pending_work(frontend: str) -> PendingWork | None:
     if frontend == "cron":
         # A cancelled command re-fires on its own schedule, and a job it already
         # enqueued is durable. So cron is only ever postponed, never lost.
-        return _pending_or_none(
+        pending = _pending_or_none(
             frontend, _count_list(extra, "running_commands"), 0, recoverable=True
+        )
+        if pending is None:
+            return None
+        return replace(
+            pending, comes_back="cancelled, runs again at its next scheduled time"
         )
     # Imported per call, not bound at module level: `state` owns the queue-kind
     # check, and a module-level binding here would freeze whichever function

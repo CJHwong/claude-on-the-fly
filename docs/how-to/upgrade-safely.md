@@ -22,6 +22,7 @@ upgrade: git fetch (daemons stay up), then git merge --ff-only && uv sync   [git
 pending work:
   slack: 1 running, 2 queued (resumes after the restart)
   jobs: 1 running, 3 queued (resumes after the restart)
+  cron: 1 running (cancelled, runs again at its next scheduled time)
 stop everything and upgrade? [y/N]
 ```
 
@@ -32,7 +33,13 @@ the prompt in a script. Use `--no-resume` to leave the daemons stopped.
 The daemons start again even when the activate step fails, so a failed swap leaves the old
 build running rather than nothing.
 
-All of it is on disk and comes back on its own. A chat turn is written to
+A running cron command does not resume. The stop cancels it, and it runs again at its
+next scheduled time. Jobs it already queued are kept. For an hourly entry the next run is at
+most an hour away; for the last run of the day it is tomorrow. A command that starts its own
+detached process (`start_new_session`) keeps that process running, so only the command's
+wait for it is cancelled.
+
+Chat turns and jobs are on disk and come back on their own. A chat turn is written to
 `state/<platform>.turns.json` before it runs, so a stop delays it rather than destroying it:
 the daemon replays it on the next start, and tells the person it may be repeating itself.
 
