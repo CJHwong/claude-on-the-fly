@@ -256,9 +256,19 @@ def test_a_capitalised_nested_repository_is_denied_and_pinned(tmp_path):
     assert inner in pins
 
 
+def _folds_case(folder: Path) -> bool:
+    """Whether `folder`'s filesystem treats `a` and `A` as one name (APFS
+    and HFS+ by default). Probed, not inferred from the OS name."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "case-probe").touch()
+    return (folder / "CASE-PROBE").exists()
+
+
 def test_git_and_its_capitalised_twin_are_both_protected(tmp_path):
     """On a case-sensitive filesystem they are two repositories; keying the
     listing by folded name must not keep only one of them."""
+    if _folds_case(tmp_path):
+        pytest.skip("this filesystem folds case: .git and .GIT are one folder")
     project = tmp_path / "ws"
     _write(project, "sub/.git/hooks/pre-commit")
     _write(project, "sub/.GIT/hooks/pre-commit")
@@ -274,12 +284,14 @@ def test_capitalised_project_deny_names_are_denied(tmp_path):
     _write(project, "sub/.MCP.JSON", "{}")
     _write(project, "sub/.Claude/SETTINGS.JSON", "{}")
     _write(project, "sub/.Claude/Settings-Extra.JSON", "{}")
-    _write(project, "sub/.claude/SETTINGS.LOCAL.JSON", "{}")
+    # Its own parent: on a case-folding filesystem `.claude` under `sub/`
+    # would be the `.Claude` above, listed by that spelling.
+    _write(project, "other/.claude/SETTINGS.LOCAL.JSON", "{}")
     denied, _dirs, _pins = sandbox._nested_project_denies(project)
     assert project / "sub/.MCP.JSON" in denied
     assert project / "sub/.Claude/SETTINGS.JSON" in denied
     assert project / "sub/.Claude/Settings-Extra.JSON" in denied
-    assert project / "sub/.claude/SETTINGS.LOCAL.JSON" in denied
+    assert project / "other/.claude/SETTINGS.LOCAL.JSON" in denied
 
 
 def test_root_capitalised_variants_are_denied_without_duplicating_the_root(
