@@ -83,10 +83,13 @@ def _alert_body(origin: Mapping[str, Any], result: Result) -> str:
     The header stays plain `cron entry <entry> failed`. Operators match on the
     Slack line starting `:x: cron`, so no markup may sit before the word. A
     daemon's own failure (kind `daemon`) is not a cron entry and must not match
-    that line, so it names itself instead."""
+    that line, so it names itself instead. A daemon notice that is not a
+    failure (a config weakening) passes its own `headline`, so the header
+    does not claim something failed."""
     entry = origin.get("entry") or "?"
     if origin.get("kind") == "daemon":
-        return f"{entry} failed\n{_failure_detail(result.text)}"
+        header = origin.get("headline") or f"{entry} failed"
+        return f"{header}\n{_failure_detail(result.text)}"
     return f"cron entry {entry} failed\n{_failure_detail(result.text)}"
 
 

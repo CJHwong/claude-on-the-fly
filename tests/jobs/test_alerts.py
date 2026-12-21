@@ -112,6 +112,23 @@ def test_alert_body_names_a_daemon_without_the_cron_header() -> None:
     assert body == "slack handler failed\nboom"
 
 
+def test_a_daemon_notice_carries_its_own_headline() -> None:
+    """Not every daemon alert is a failure. A notice names what happened, so
+    the header must not say "failed", and it still must not read `cron`."""
+    origin = {
+        "kind": "daemon",
+        "entry": "cotf-cron config weakened",
+        "headline": "cotf-cron: config weakened",
+    }
+    assert _alert_body(origin, _result("boom")) == "cotf-cron: config weakened\nboom"
+
+
+def test_a_cron_entry_ignores_a_headline() -> None:
+    """The `cron entry <name> failed` header is a contract operators match on."""
+    origin = {"kind": "cron", "entry": "jira", "headline": "anything"}
+    assert _alert_body(origin, _result("boom")).startswith("cron entry jira failed")
+
+
 def test_alert_body_unknown_entry_degrades() -> None:
     body = _alert_body({}, _result("boom"))
     assert body.startswith("cron entry ? failed")

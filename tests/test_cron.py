@@ -3247,7 +3247,11 @@ class TestWeakeningNotice:
                 await cron._report_weakening()
 
         ((origin, result),) = sink.calls
-        assert origin == {"kind": "daemon", "entry": "claude-cron config weakened"}
+        assert origin == {
+            "kind": "daemon",
+            "entry": "cotf-cron config weakened",
+            "headline": "cotf-cron: config weakened",
+        }
         assert result.ok is False
         assert self.WEAKENED in result.text
         assert "already in effect" in result.text
