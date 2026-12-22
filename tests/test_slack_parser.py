@@ -1234,8 +1234,13 @@ class TestIngestEventTrustedBot:
             await fe._ingest_event(self._personal_app_post())
         fe._on_message.assert_not_awaited()  # type: ignore[union-attr]
         assert "U_PERSON" in caplog.text and "ratelimited" in caplog.text
-        # A failure is not remembered: the next post asks again.
-        assert "U_PERSON" not in fe._human_user_cache
+        # A failure is remembered briefly (fail-closed), so an outage
+        # does not turn every post into a fresh API call; the entry
+        # carries an expiry, not a permanent verdict.
+        cached, expiry = fe._human_user_cache["U_PERSON"]
+        assert cached is False and expiry > 0
+        await fe._ingest_event(self._personal_app_post(ts="1781239500.000300"))
+        assert fe._app.client.users_info.await_count == 1  # type: ignore[union-attr]
 
     async def test_a_bot_message_subtype_is_a_bot_whatever_user_it_names(self):
         fe = _make_frontend()

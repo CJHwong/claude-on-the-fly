@@ -8,21 +8,28 @@ target the first time such a bot tags the agent, and an approver answers it.
 
 The answers live here, in a state file of their own, never in config.yaml:
 an automatic rewrite of a hand-edited, commented YAML file would lose the
-comments that explain each entry. An "allow" makes the bot a trusted bot with
-an implied mention-only policy (unless config.yaml has its own policy for it);
-an "ignore" stops the cards. Deleting an entry, or listing the bot in
-`slack.blocked_senders`, revokes it.
+comments that explain each entry. An "allow" makes the bot a trusted bot
+under a mention-only ceiling: a `slack.bot_policies` entry written for it
+while it was unlisted is narrowed to that ceiling (never activated as
+written) until the operator lists the bot in `slack.allowed_senders`.
+An "ignore" stops the cards and wins over `slack.unlisted_bots: allow`.
+Deleting an entry, or listing the bot in `slack.blocked_senders`, revokes
+an allow; `slack.bot_approval_expiry_days` (0, the default, is never)
+bounds how long an allow lasts before a fresh card asks again.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
+import secrets
 import time
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from claude_on_the_fly.logs import write_private_text
@@ -42,6 +49,34 @@ IMPLIED_POLICY = {"mode": "selective", "process_if": ["explicitly_mentions_agent
 # catch-up uses (`slack_watermarks.DEFAULT_MAX_AGE_SECONDS`).
 REPLAY_MAX_AGE_SECONDS = 24 * 3600.0
 EXCERPT_CHARS = 300
+# The scope an approver is actually granting, stated on the card itself:
+# workspace-wide and (by default) permanent is a bigger grant than the
+# one post in front of them suggests.
+DEFAULT_SCOPE = (
+    "Allow applies in every channel, only when the bot tags me, with no "
+    "$ commands. It lasts until revoked (delete its entry in "
+    "state/slack-bot-approvals.json, or list it in slack.blocked_senders) "
+    "or until slack.bot_approval_expiry_days runs out, if set."
+)
+
+
+def approval_expiry_days() -> int | None:
+    """`slack.bot_approval_expiry_days`: 0/absent is never, None is invalid.
+
+    Read live, like the decisions themselves. An invalid value is not
+    read as "never": the operator wrote a bound and got its spelling
+    wrong, so allows are not honoured until it parses -- the same
+    fail-closed reading an invalid bot policy gets.
+    """
+    from claude_on_the_fly import settings
+
+    raw = settings.value("slack.bot_approval_expiry_days")
+    if raw is None:
+        return 0
+    text = str(raw).strip()
+    if not text:
+        return 0
+    return int(text) if text.isdecimal() else None
 
 
 @dataclass
@@ -55,6 +90,10 @@ class BotCard:
     event: dict
     card_channel: str = ""
     card_ts: str = ""
+    # Monotonic creation time, for the open-card TTL the frontend
+    # enforces: a card nobody answered must not hold its bot's slot (or
+    # stay clickable) forever.
+    created_at: float = field(default_factory=time.monotonic)
 
 
 class BotApprovals:
@@ -94,32 +133,98 @@ class BotApprovals:
             if isinstance(entry, dict) and entry.get("decision") in DECISIONS
         }
 
+    def _expired(self, entry: dict) -> bool:
+        """Whether an allow entry has outlived the configured expiry."""
+        if entry.get("decision") != ALLOW:
+            return False
+        days = approval_expiry_days()
+        if days is None:
+            logger.error(
+                "slack: slack.bot_approval_expiry_days is invalid; "
+                "bot allows are not honoured until it parses"
+            )
+            return True
+        if days == 0:
+            return False
+        try:
+            decided = datetime.fromisoformat(str(entry.get("at", "")))
+        except ValueError:
+            # An allow whose age cannot be proved does not get the
+            # benefit of an expiry the operator configured.
+            return True
+        if decided.tzinfo is None:
+            decided = decided.replace(tzinfo=UTC)
+        return datetime.now(UTC) - decided > timedelta(days=days)
+
     def decision(self, bot_id: str) -> str | None:
         entry = self._read().get(bot_id)
-        return None if entry is None else str(entry["decision"])
+        if entry is None or self._expired(entry):
+            return None
+        return str(entry["decision"])
 
     def allowed(self) -> set[str]:
         return {
             bot_id
             for bot_id, entry in self._read().items()
-            if entry["decision"] == ALLOW
+            if entry["decision"] == ALLOW and not self._expired(entry)
         }
+
+    def entries(self) -> dict[str, dict]:
+        """Every recorded decision, for doctor: who, when, expired or not."""
+        return {
+            bot_id: {**entry, "expired": self._expired(entry)}
+            for bot_id, entry in self._read().items()
+        }
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Exclusive flock over one record's read-modify-write.
+
+        Two approvers answering two cards at once used to race the same
+        fixed staging name and the same read: one decision could
+        overwrite the other. The lock file is never renamed, so the
+        flock always covers the same inode.
+        """
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self._path.with_name(self._path.name + ".lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass  # no flock on this platform/filesystem: best effort
+            yield
+        finally:
+            os.close(fd)
 
     def record(self, card: BotCard, decision: str, approver: str) -> None:
         """Store one decision. Atomic: a crash leaves the old file or the new."""
-        entries = dict(self._read())
-        entries[card.bot_id] = {
-            "decision": decision,
-            "by": approver,
-            "at": datetime.now(UTC).isoformat(timespec="seconds"),
-            "app_id": card.app_id,
-            "name": card.name,
-            "channel": card.channel,
-        }
-        staging = self._path.with_name(self._path.name + ".tmp")
-        write_private_text(staging, json.dumps(entries, indent=2, sort_keys=True))
-        os.replace(staging, self._path)
-        self._stamp = None
+        with self._locked():
+            self._stamp = None  # re-read under the lock, not a stale cache
+            entries = dict(self._read())
+            entries[card.bot_id] = {
+                "decision": decision,
+                "by": approver,
+                "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                "app_id": card.app_id,
+                "name": card.name,
+                "channel": card.channel,
+            }
+            staging = self._path.with_name(
+                f"{self._path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            )
+            try:
+                write_private_text(
+                    staging, json.dumps(entries, indent=2, sort_keys=True)
+                )
+                os.replace(staging, self._path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    staging.unlink()
+                raise
+            self._stamp = None
 
 
 def replay_is_fresh(event: dict, now: float | None = None) -> bool:
@@ -132,11 +237,23 @@ def replay_is_fresh(event: dict, now: float | None = None) -> bool:
     return 0 <= current - posted < REPLAY_MAX_AGE_SECONDS
 
 
+def _plain(value: str) -> str:
+    """Bot-chosen text with Slack markup taken out of it.
+
+    The headline doubles as the message's fallback `text`, which Slack
+    parses as mrkdwn even when the blocks render as plain_text: a bot
+    named `<!channel>` would ping the alert channel from its own card.
+    Angle brackets and controls go; the name stays recognisable.
+    """
+    cleaned = re.sub(r"[<>\x00-\x1f\x7f]", "", value).strip()
+    return cleaned
+
+
 def card_headline(card: BotCard) -> str:
-    app = f", app {card.app_id}" if card.app_id else ""
-    return (
-        f"Bot {card.name or 'unnamed'} ({card.bot_id}{app}) tagged me and was ignored"
-    )
+    app_id = _plain(card.app_id)
+    app = f", app {app_id}" if app_id else ""
+    name = _plain(card.name) or "unnamed"
+    return f"Bot {name} ({_plain(card.bot_id)}{app}) tagged me and was ignored"
 
 
 def card_context(card: BotCard, permalink: str) -> str:
@@ -149,8 +266,20 @@ def card_context(card: BotCard, permalink: str) -> str:
     return " ".join(parts)
 
 
-def card_blocks(card: BotCard, excerpt: str, permalink: str, nonce: str) -> list:
-    """The card. Bot-chosen text goes in plain_text so it cannot style the ask."""
+def card_blocks(
+    card: BotCard,
+    excerpt: str,
+    permalink: str,
+    nonce: str,
+    scope: str = DEFAULT_SCOPE,
+) -> list:
+    """The card. Bot-chosen text goes in plain_text so it cannot style the ask.
+
+    `scope` states the grant being asked for -- its reach, its policy
+    ceiling, its lifetime -- in plain_text like the rest: an approver
+    deciding from the one post in front of them must not have to guess
+    that the answer is workspace-wide and permanent.
+    """
     blocks: list[dict] = [
         {
             "type": "section",
@@ -159,6 +288,10 @@ def card_blocks(card: BotCard, excerpt: str, permalink: str, nonce: str) -> list
         {
             "type": "section",
             "text": {"type": "plain_text", "text": excerpt or "(no text)"},
+        },
+        {
+            "type": "section",
+            "text": {"type": "plain_text", "text": _plain(scope) or DEFAULT_SCOPE},
         },
     ]
     context = card_context(card, permalink)
@@ -193,6 +326,17 @@ def card_blocks(card: BotCard, excerpt: str, permalink: str, nonce: str) -> list
 
 
 def decided_text(card: BotCard, decision: str, approver: str) -> str:
+    bot_id = _plain(card.bot_id)
     if decision == ALLOW:
-        return f"Bot {card.bot_id}: allowed by <@{approver}> (only when it tags me)"
-    return f"Bot {card.bot_id}: ignored by <@{approver}>"
+        days = approval_expiry_days()
+        lifetime = (
+            f"expires in {days} day(s)"
+            if days
+            else "no expiry; revoke via state/slack-bot-approvals.json "
+            "or slack.blocked_senders"
+        )
+        return (
+            f"Bot {bot_id}: allowed by <@{approver}> (only when it tags me, "
+            f"every channel, no $ commands; {lifetime})"
+        )
+    return f"Bot {bot_id}: ignored by <@{approver}>"

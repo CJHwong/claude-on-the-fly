@@ -667,6 +667,17 @@ class _Lexer:
             return self._template(in_template)
         if char == "/" and self._regex_allowed(prev, closed, after_dot):
             return self._regex(in_template), []
+        if char == "#" and _ident_start(text[self.pos + 1 : self.pos + 2] or " "):
+            # A private name (`this.#in`, `#count = 0`, `#x in obj`) is
+            # one identifier. Lexed as `#` + `in`, the keyword reading
+            # made a following `/` open a regex and swallow the calls
+            # after it -- an undercount in exactly the cells private
+            # fields appear in.
+            start = self.pos
+            self.pos += 2
+            while self.pos < len(text) and _ident_part(text[self.pos]):
+                self.pos += 1
+            return _Token("ident", text[start : self.pos], in_template=in_template), []
         if _ident_start(char) or text.startswith("\\u", self.pos):
             return self._ident(in_template), []
         if char.isdigit() or (

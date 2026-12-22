@@ -317,9 +317,10 @@ EXAMPLE_YAML = """\
 #
 # A built-in daily workspace sweep removes workspace output older than
 # 30 days (memory, outbox, personas and git trees are protected) and holds
-# each inbox to its upload cap. Set top-level `workspace_retention_days: N`
-# to change the age, or 0 to disable the age sweep; an `inbox-trim` job
-# then still holds each inbox to its cap.
+# each attachment inbox below its upload cap, with headroom for the next
+# upload. Set top-level `workspace_retention_days: N` to change the age,
+# or 0 to disable the age sweep; an `inbox-trim` job then still holds
+# each inbox below its cap.
 #
 # A second daily sweep removes entries in each chat's scratch directory
 # ($COTF_SCRATCH) unused for 14 days, and, on macOS, each chat's temp

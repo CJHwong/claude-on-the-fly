@@ -8,9 +8,17 @@ forever). Inbox files follow the ordinary age rule, and each inbox is
 additionally held to the same file/byte caps the upload path enforces
 (`agent.MAX_INBOX_FILES` / `MAX_INBOX_BYTES`): over either cap, the
 oldest files are eligible first until the inbox is back under both, even
-when they are younger than the age cutoff. `memory/` and `outbox/` stay
-protected (operator/agent notes and undelivered output); symlinks and
-hard links are never counted or removed anywhere.
+when they are younger than the age cutoff. The capacity target sits one
+message's worth *below* each cap (see `_inbox_targets`): trimming to
+exactly the cap left the inbox still full, so the next upload -- the one
+the trim exists to make room for -- was refused anyway, and with the age
+sweep off that refusal was permanent. `memory/` and `outbox/` stay
+protected (operator/agent notes and undelivered output). Symlinks and
+hard links outside an inbox are never counted or removed; inside an
+attachment inbox a link name is agent-planted bulk like any other entry
+-- unlinking the name cannot touch its target -- so links there follow
+the same age/capacity rules, or a thousand planted links would fill the
+inbox past reclaiming.
 """
 
 from __future__ import annotations
@@ -22,7 +30,13 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from claude_on_the_fly.agent import MAX_INBOX_BYTES, MAX_INBOX_FILES, data_dir_from
+from claude_on_the_fly.agent import (
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    MAX_INBOX_BYTES,
+    MAX_INBOX_FILES,
+    data_dir_from,
+)
 
 PROTECTED = {"memory", "outbox", ".git", ".hg", ".svn"}
 PERSONAS = {"claude.md", "agents.md"}
@@ -44,17 +58,49 @@ CONFIG_DIRS = {".claude", ".codex"}
 INBOX = "inbox"
 
 
-def _inbox_key(parts: tuple[str, ...]) -> tuple[str, ...] | None:
-    """The inbox a path sits in, as its root-relative directory parts.
+# Workspace containers that sit between the platform and the workspace
+# itself: Slack conversations (`slack/dm/<id>`) and one-shot job runs
+# (`<platform>/__runs/<run>`). Every other workspace is a direct child of
+# its platform (`telegram/<id>`, `cron/<entry>`, a legacy `slack/<name>`).
+_AGGREGATE_DIRS = {"dm", "channel", "mpim", "__runs"}
 
-    The first `inbox` component names the attachment inbox; everything
-    below it (including a nested `memory/` an agent planted to hide bulk)
-    is inbox content. None when the path is not in an inbox at all.
+
+def _inbox_key(parts: tuple[str, ...]) -> tuple[str, ...] | None:
+    """The attachment inbox a path sits in, as root-relative directory parts.
+
+    Only the workspace-root shape counts: `<platform>/<workspace>/inbox`
+    or `<platform>/<aggregate>/<workspace>/inbox`. The first `inbox`
+    component used to name the inbox wherever it sat, so a project the
+    agent checked out inside its workspace (`<workspace>/project/inbox/`,
+    a maildir, a test fixture) was capacity-trimmed as if it were
+    sender-chosen upload bulk -- fresh files deleted for a quota that
+    was never theirs. Everything below a real attachment inbox
+    (including a nested `memory/` planted to hide bulk) is inbox
+    content. None when the path is not in an attachment inbox.
     """
     lowered = [part.lower() for part in parts]
     if INBOX not in lowered:
         return None
-    return parts[: lowered.index(INBOX) + 1]
+    index = lowered.index(INBOX)
+    prefix = lowered[:index]
+    if len(prefix) == 2 or (len(prefix) == 3 and prefix[1] in _AGGREGATE_DIRS):
+        return parts[: index + 1]
+    return None
+
+
+def _inbox_targets(max_files: int, max_bytes: int) -> tuple[int, int]:
+    """The (files, bytes) a capacity pass trims an inbox down to.
+
+    One message's worth below each cap -- up to
+    `MAX_ATTACHMENTS_PER_MESSAGE` files and one maximum-size attachment
+    of bytes -- so the upload that arrives after the trim fits instead
+    of meeting an inbox trimmed to exactly full. The headroom scales
+    down for the small caps tests and tiny installs use, but never to
+    zero: a cap of 1 trims to empty rather than staying full forever.
+    """
+    file_headroom = min(MAX_ATTACHMENTS_PER_MESSAGE, max(1, max_files // 100))
+    byte_headroom = min(MAX_ATTACHMENT_BYTES, max(1, max_bytes // 10))
+    return max(0, max_files - file_headroom), max(0, max_bytes - byte_headroom)
 
 
 def sweep(
@@ -69,8 +115,9 @@ def sweep(
     """Count eligible (or removed) regular files and their logical bytes.
 
     Eligible means: older than `days` (settings-class config files
-    immediately), or an inbox file evicted oldest-first to bring its
-    inbox back under `inbox_max_files` / `inbox_max_bytes`.
+    immediately), or an inbox entry evicted oldest-first to bring its
+    inbox down to the headroom target under `inbox_max_files` /
+    `inbox_max_bytes` (see `_inbox_targets`).
     """
     if days < 1:
         raise ValueError("Retention days must be positive")
@@ -85,7 +132,7 @@ def trim_inboxes(
     inbox_max_files: int | None = None,
     inbox_max_bytes: int | None = None,
 ) -> tuple[int, int]:
-    """Hold each inbox to the upload caps, oldest files first. Nothing else.
+    """Hold each inbox below the upload caps, oldest first. Nothing else.
 
     For an install with the age sweep off (`workspace_retention_days: 0`):
     the upload path refuses new files at the cap, so without this an inbox
@@ -122,8 +169,10 @@ def _sweep(
     cutoff = float("-inf") if days is None else time.time() - days * 86400
     count = size = 0
     # Inbox survivors of the age rule, per inbox, for the capacity pass:
-    # (mtime, folder, name, size, ino, ctime_ns). Only regular single-link
-    # files are recorded -- the same set the age rule may remove.
+    # (mtime, folder, name, accounted size, ino, ctime_ns). Link names
+    # inside the inbox are recorded too (accounted size 0 for a symlink,
+    # whose target's bytes are not inbox bulk; a hard link accounts its
+    # content, which is) -- the same set the age rule may remove there.
     inbox_files: dict[tuple[str, ...], list[tuple]] = {}
 
     def fail(error: OSError) -> None:
@@ -182,6 +231,12 @@ def _sweep(
             # Inside an inbox nothing is protected by name: a nested
             # `memory/` or `outbox/` is agent-planted bulk, not notes.
             dirs[:] = [d for d in dirs if not d.lower().endswith(".git")]
+        if inbox_key is not None:
+            # A symlinked directory is listed among `dirs` but never entered.
+            # It is a link entry like any other, so judge it with the files.
+            links = {d for d in dirs if (Path(folder) / d).is_symlink()}
+            dirs[:] = [d for d in dirs if d not in links]
+            files = [*files, *sorted(links)]
         if not parts:
             continue
 
@@ -196,7 +251,36 @@ def _sweep(
             )
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                regular = stat.S_ISREG(info.st_mode)
+                if not regular or info.st_nlink != 1:
+                    # A link (or fifo/socket) name. Outside an inbox it
+                    # is never ours to remove; inside one it is planted
+                    # bulk, and unlinking the name -- inode-checked,
+                    # O_NOFOLLOW throughout -- cannot touch the target.
+                    if inbox_key is None:
+                        continue
+                    accounted = info.st_size if regular else 0
+                    if days is None or info.st_mtime >= cutoff:
+                        inbox_files.setdefault(inbox_key, []).append(
+                            (
+                                info.st_mtime,
+                                Path(folder),
+                                name,
+                                accounted,
+                                info.st_ino,
+                                info.st_ctime_ns,
+                            )
+                        )
+                        continue
+                    if apply:
+                        if stopping and stopping():
+                            return count, size
+                        if not remove(
+                            Path(folder), name, info.st_ino, info.st_ctime_ns
+                        ):
+                            continue
+                    count += 1
+                    size += accounted
                     continue
                 if info.st_mtime >= cutoff and not settings_class:
                     if inbox_key is not None:
@@ -226,16 +310,18 @@ def _sweep(
             except FileNotFoundError:
                 continue
 
-    # Capacity pass: each inbox back under both caps, oldest first.
+    # Capacity pass: each inbox down to the headroom target under both
+    # caps, oldest first -- not merely to the caps, which is still full.
+    target_files, target_bytes = _inbox_targets(inbox_max_files, inbox_max_bytes)
     for entries in inbox_files.values():
         total_files = len(entries)
         total_bytes = sum(entry[3] for entry in entries)
-        if total_files <= inbox_max_files and total_bytes <= inbox_max_bytes:
+        if total_files <= target_files and total_bytes <= target_bytes:
             continue
         for _mtime, folder, name, entry_size, ino, ctime_ns in sorted(
             entries, key=lambda entry: (entry[0], entry[2])
         ):
-            if total_files <= inbox_max_files and total_bytes <= inbox_max_bytes:
+            if total_files <= target_files and total_bytes <= target_bytes:
                 break
             if apply:
                 if stopping and stopping():

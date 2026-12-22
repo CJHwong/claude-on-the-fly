@@ -114,6 +114,7 @@ def test_posture_reports_every_boundary_absent_by_default():
         "sandbox.egress",
         "sandbox.scope_sessions",
         "approvers",
+        "slack.bot_approvals",
         "broker.scope_enforce",
         "security.strict_config",
         "security.taint",
@@ -262,7 +263,7 @@ def test_check_all_carries_the_posture_group_first(monkeypatch):
     monkeypatch.setattr(checks.shutil, "which", lambda _name: "/usr/bin/claude")
     results = checks.check_all({})
     assert next(iter(results)) == "posture"
-    assert len(results["posture"]) == 23
+    assert len(results["posture"]) == 24
 
 
 # --- pane turn files: O_NOFOLLOW + fchmod -------------------------------------

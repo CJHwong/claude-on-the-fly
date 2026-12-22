@@ -839,6 +839,12 @@ def validated_tmpdir() -> Path:
 _TURN_TMP_ROOT = Path("/private/tmp")
 _TURN_TMPDIR_RE = re.compile(r"/private/tmp/cotf-[0-9a-f]{12}/?")
 _TURN_TMP_NAME_RE = re.compile(r"cotf-[0-9a-f]{12}")
+# A directory kept aside by the sweep (used during its own removal) is
+# still a turn tmpdir the sweep owns: without this shape in the sweep it
+# was kept forever. The random suffix is what a pre-planted fixed aside
+# name used to block: rename onto an existing non-empty directory fails,
+# so one planted `.cotf-sweep-cotf-<hash>` vetoed that chat's sweep.
+_TURN_TMP_ASIDE_RE = re.compile(r"\.cotf-sweep-cotf-[0-9a-f]{12}(?:-[0-9a-f]+)?")
 # Written by `ensure_turn_tmpdir` and touched on every turn, like the scratch
 # marker: it is how the retention sweep knows when a chat last used its temp
 # directory even when the turn wrote nothing else there.
@@ -958,7 +964,11 @@ def _remove_turn_tmpdir(path: Path, info: os.stat_result, cutoff: float) -> bool
                 path,
             )
             return False
-        aside = path.with_name(f".cotf-sweep-{path.name}")
+        match = re.fullmatch(
+            r"(?:\.cotf-sweep-)?(cotf-[0-9a-f]{12})(?:-[0-9a-f]+)?", path.name
+        )
+        base = match.group(1) if match else path.name
+        aside = path.with_name(f".cotf-sweep-{base}-{secrets.token_hex(6)}")
         os.rename(path, aside)
     except OSError as exc:
         logger.warning("sandbox: turn tmpdir sweep skipping %s: %s", path, exc)
@@ -1044,7 +1054,10 @@ def sweep_turn_tmpdirs(
     for entry in entries:
         if stopping and stopping():
             break
-        if not _TURN_TMP_NAME_RE.fullmatch(entry.name):
+        if not (
+            _TURN_TMP_NAME_RE.fullmatch(entry.name)
+            or _TURN_TMP_ASIDE_RE.fullmatch(entry.name)
+        ):
             continue
         path = Path(entry.path)
         try:

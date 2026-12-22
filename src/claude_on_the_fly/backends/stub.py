@@ -284,7 +284,11 @@ class StubBackend:
         if not path.exists():
             return []
         events = []
-        for line in path.read_text(encoding="utf-8").splitlines():
+        # split("\n"), not splitlines(): the writer terminates records
+        # with "\n" only, and splitlines also breaks on U+2028/U+2029
+        # inside a JSON string, shredding that record into two
+        # unparseable halves and losing the turn from history.
+        for line in path.read_text(encoding="utf-8").split("\n"):
             line = line.strip()
             if not line:
                 continue

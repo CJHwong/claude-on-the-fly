@@ -199,12 +199,13 @@ def test_trim_inboxes_only_trims_an_inbox_over_its_cap(tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x")
         os.utime(path, (1, 1))
-    assert retention.trim_inboxes(tmp_path, inbox_max_files=2) == (1, 10)
+    # Trimming to exactly the cap would leave the inbox still full, so
+    # the target is one below it: two of the three go, oldest first.
+    assert retention.trim_inboxes(tmp_path, inbox_max_files=2) == (2, 20)
     assert (full / "c").exists()
-    assert retention.trim_inboxes(tmp_path, apply=True, inbox_max_files=2) == (1, 10)
-    # The oldest file goes first; the rest stay.
-    assert not (full / "c").exists()
-    assert (full / "b").exists() and (full / "a").exists()
+    assert retention.trim_inboxes(tmp_path, apply=True, inbox_max_files=2) == (2, 20)
+    assert not (full / "c").exists() and not (full / "b").exists()
+    assert (full / "a").exists()
     assert (small / "keep").exists()
     assert (ws / "old-output").exists()
     assert (ws / ".claude/settings.json").exists()
@@ -234,7 +235,9 @@ async def test_engine_trims_inboxes_when_the_age_sweep_is_off(tmp_path, monkeypa
     assert "inbox" in _job_preview(job)
     await engine._fire(job, WHEN)
     await asyncio.gather(*engine._command_tasks)
-    assert not (inbox / "older").exists() and (inbox / "newer").exists()
+    # Cap 1 trims to empty: one slot of headroom is the whole cap, and
+    # an inbox left at the cap would refuse the next upload forever.
+    assert not (inbox / "older").exists() and not (inbox / "newer").exists()
     # With the age sweep on, that sweep already trims: no second job.
     config.write_text("workspace_retention_days: 30\nscratch_retention_days: 0\n")
     engine.reload()

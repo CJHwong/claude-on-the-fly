@@ -46,7 +46,7 @@ def test_caps_must_be_positive(tmp_path: Path) -> None:
 
 def test_capacity_pass_evicts_the_oldest_files_first(tmp_path: Path) -> None:
     _inbox_dir, (oldest, middle, newest) = _inbox(tmp_path)
-    assert retention.sweep(tmp_path, 30, apply=True, inbox_max_files=1) == (2, 20)
+    assert retention.sweep(tmp_path, 30, apply=True, inbox_max_files=2) == (2, 20)
     assert not oldest.exists() and not middle.exists() and newest.exists()
 
 
@@ -63,7 +63,7 @@ def test_a_file_touched_since_the_scan_is_not_evicted(
         os.utime(oldest, (stamp, stamp))
 
     _after_scan(monkeypatch, touch)
-    assert retention.sweep(tmp_path, 30, apply=True, inbox_max_files=1) == (2, 20)
+    assert retention.sweep(tmp_path, 30, apply=True, inbox_max_files=2) == (2, 20)
     assert oldest.exists() and not middle.exists() and not newest.exists()
 
 
@@ -72,7 +72,7 @@ def test_a_file_that_vanished_since_the_scan_is_skipped(
 ) -> None:
     _inbox_dir, (oldest, middle, newest) = _inbox(tmp_path)
     _after_scan(monkeypatch, oldest.unlink)
-    assert retention.sweep(tmp_path, 30, apply=True, inbox_max_files=1) == (2, 20)
+    assert retention.sweep(tmp_path, 30, apply=True, inbox_max_files=2) == (2, 20)
     assert not oldest.exists() and not middle.exists() and not newest.exists()
 
 
@@ -86,7 +86,7 @@ def test_a_stop_request_during_the_capacity_pass_removes_nothing_more(
         tmp_path,
         30,
         apply=True,
-        inbox_max_files=1,
+        inbox_max_files=2,
         stopping=lambda: scanned["done"],
     )
     assert result == (0, 0)

@@ -503,7 +503,8 @@ async def check_slack(app_token: str, token: str) -> SlackIdentity:
                 )
             logger.warning(
                 "Slack auth.test returned no team_id; the frontend will "
-                "run without a team binding"
+                "run without a team binding.%s",
+                cause,
             )
         bot_id = data.get("bot_id") or ""
         if not isinstance(bot_id, str):
