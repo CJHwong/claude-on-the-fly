@@ -57,6 +57,7 @@ from typing import Any, cast
 
 from claude_on_the_fly import logs, sandbox_ops, sandbox_routes, settings
 from claude_on_the_fly.approvals import QuotaTracker
+from claude_on_the_fly.read_requests import hides_a_write, is_graphql_query
 
 logger = logging.getLogger(__name__)
 
@@ -643,6 +644,8 @@ def requests_read_only(argv: list[str]) -> bool:
     An explicit method decides on its own. Without one, a parameter flag means
     the CLI will POST, so only a parameter-free invocation is a read.
     """
+    if hides_a_write(argv):
+        return False
     method = _flag_value(argv, _METHOD_FLAGS)
     if method is not None:
         return method.strip().upper() in _READ_METHODS
@@ -716,8 +719,13 @@ def _admits(tool: ShimmedTool, tokens: tuple[str, ...], argv: list[str]) -> bool
     if any(tokens[: len(prefix)] == prefix for prefix in tool.allow):
         return True
     if any(tokens[: len(prefix)] == prefix for prefix in tool.allow_read_only):
-        return requests_read_only(argv)
+        return _asks_for_a_read(tool, argv)
     return False
+
+
+def _asks_for_a_read(tool: ShimmedTool, argv: list[str]) -> bool:
+    """`requests_read_only`, plus the reads gh can only send as a POST."""
+    return requests_read_only(argv) or (tool.name == "gh" and is_graphql_query(argv))
 
 
 def hidden_by_a_leading_flag(tool: ShimmedTool, argv: list[str]) -> bool:
@@ -743,7 +751,7 @@ def refused_as_write(tool: ShimmedTool, argv: list[str]) -> bool:
     allowlisted" sends the agent to ask for a prefix that is already configured,
     and it retries or works around instead of dropping the write.
     """
-    if allowed_command(tool, argv) or requests_read_only(argv):
+    if allowed_command(tool, argv) or _asks_for_a_read(tool, argv):
         return False
     tokens = leading_tokens(argv, boolean_flags=tool.boolean_flags)
     return any(tokens[: len(prefix)] == prefix for prefix in tool.allow_read_only)
