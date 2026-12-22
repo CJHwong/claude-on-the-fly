@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, cast
 
-from claude_on_the_fly import logs, sandbox_ops, sandbox_routes, settings
+from claude_on_the_fly import git_guard, logs, sandbox_ops, sandbox_routes, settings
 from claude_on_the_fly.approvals import QuotaTracker
 from claude_on_the_fly.read_requests import (
     hides_a_write,
@@ -1849,6 +1849,10 @@ class CommandBroker:
             "commands: RUN %s %s (cwd=%s)", tool.name, logs.redact_argv(argv), cwd
         )
         subprocess_env = _subprocess_env(tool)
+        if tool.name == "gh":
+            subprocess_env = git_guard.with_guarded_git(
+                subprocess_env, self._shim_dir.parent
+            )
         # Names only. Diagnosing "gh behaved differently outside the jail" almost
         # always comes down to which of GH_HOST / GH_REPO leaked in from the
         # daemon, and that question needs the key set, not the values.

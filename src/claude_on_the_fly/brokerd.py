@@ -143,6 +143,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from claude_on_the_fly import git_guard
 from claude_on_the_fly.approvals import QuotaTracker
 
 logger = logging.getLogger(__name__)
@@ -1111,6 +1112,8 @@ class Brokerd:
         for key in tool.env_passthrough:
             if key in environ:
                 env[key] = environ[key]
+        if tool.name == "gh":
+            env = git_guard.with_guarded_git(env, default_data_dir())
         timeout = self.config.command_timeout
         if args.get("timeout") is not None:
             try:

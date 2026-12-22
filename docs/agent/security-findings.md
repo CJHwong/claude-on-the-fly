@@ -479,3 +479,19 @@ Three properties were tested and held, so they need no fix:
 - **The agent cannot choose the subprocess environment.** `_subprocess_env`
   copies from the daemon's own environment, so an `env_passthrough` name such as
   `GH_HOST` carries the operator's value and nothing the agent set.
+
+### A brokered gh ran programs named by the agent's repository (fixed)
+
+The broker runs `gh` outside the jail, in a folder the agent can write, and `gh` calls
+`git` there. `gh pr create` without `--head` runs `git status --porcelain`, which ran a
+planted `filter.<name>.clean` and `core.fsmonitor` with the operator's access. Measured
+with gh dry runs on macOS: the planted filter ran 5 times. Turning `core.fsmonitor` off
+alone still left the filter running, and no setting turns off a filter whose name the
+agent picks. The other subcommands checked (`pr view`, `diff`, `checks`, `list`,
+`status`, `repo view`, `issue list`, `run list`) call only `git remote`, `config`,
+`rev-parse` and `symbolic-ref`, which run none of these.
+
+`git_guard.py` puts a `git` first on the PATH of a brokered `gh`: `status` prints
+nothing, and other commands run with hooks, fsmonitor, signature checks and, for `log`,
+lazy fetches off. Still open: `pr checkout`, `repo sync` and `repo clone` can start a
+fetch or a smudge filter. They are not in the bundled allowlist.

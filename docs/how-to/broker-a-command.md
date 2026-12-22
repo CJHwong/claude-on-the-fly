@@ -124,6 +124,18 @@ Name your organization in the path. The body is not checked, so list only writes
 every possible body is acceptable. A call with a flag the gate does not know, a second
 endpoint, a query string in the path, or a header that could change the method is refused.
 
+### What `gh` can see of your uncommitted changes
+
+`gh` runs outside the jail and calls `git` in the agent's repository. That repository's
+config can name programs for git to run, so the broker puts its own `git` first on the
+PATH of a brokered `gh`. `git status` prints nothing there, so `gh pr create` does not
+warn about uncommitted changes. Hooks, `core.fsmonitor`, signature checks in `git log`
+and fetches of missing objects are off.
+
+This does not make every subcommand safe. `gh pr checkout`, `gh repo sync` and
+`gh repo clone` fetch or write files, and the config can still name programs for that.
+Leave them off the allowlist and let the agent use `git` inside the jail.
+
 ## Declare a tool's boolean flags
 
 The broker has no flag table, so it reads every bare flag as taking the next token as
