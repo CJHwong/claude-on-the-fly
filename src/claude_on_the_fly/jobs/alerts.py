@@ -195,6 +195,11 @@ class CooldownAlertSink:
         self._last_alerted_at: dict[str, float] = {}
 
     async def alert(self, origin: Mapping[str, Any], result: Result) -> None:
+        if origin.get("headline"):
+            # A daemon notice with its own headline reports a new event each
+            # time. As a reply under an older one, nobody would see it.
+            await self._inner.alert(origin, result)
+            return
         entry = str(origin.get("entry") or "")
         now = time.monotonic()
         last = self._last_alerted_at.get(entry)
@@ -350,9 +355,27 @@ class LiveAlertSink:
     async def alert(
         self, origin: Mapping[str, Any], result: Result, *, repeat: bool = False
     ) -> None:
-        inner = self._current()
-        if inner is not None:
-            await inner.alert(origin, result, repeat=repeat)
+        sinks = [self._current(), self._previous(origin)]
+        configured = [sink for sink in sinks if sink is not None]
+        if configured:
+            await MultiAlertSink(configured).alert(origin, result, repeat=repeat)
+
+    def _previous(self, origin: Mapping[str, Any]) -> Any | None:
+        """Sinks for the targets the reported edit replaced, if any.
+
+        A moved or cleared alert target is itself what the alert reports, so
+        the old target hears it too. Only the old ones: the live sinks
+        already cover the rest.
+        """
+        previous = origin.get("previous_alert_targets")
+        if not isinstance(previous, Mapping):
+            return None
+        env = {
+            name: value
+            for name, value in self._environment().items()
+            if name not in ("SLACK_ALERT_TARGET", "TELEGRAM_ALERT_TARGET")
+        }
+        return _platform_sinks({**env, **previous}, self._cron_only)
 
 
 def live_alert_sink(

@@ -68,14 +68,23 @@ degrading there is how a typo used to switch approvals off silently.
 migration window.
 
 A live edit that weakens a security setting takes effect on the next turn, with no
-restart. The cron daemon compares the file with its startup values every minute and
-reports a weakening once, to `slack.alert_target` or `telegram.alert_target`. For
-example, `sandbox.mode: jail -> off`, `slack.unlisted_bots: ask -> allow`, a new
-approver, or a sender removed from `blocked_senders`. All daemons read the same file, so
-this one report covers chat turns and scheduled work alike, with or without chat
-traffic. Without an alert target, the report is a WARNING in the cron log only. Reverting
-the edit clears the report, so a later weakening is reported again. An install that runs
-no cron daemon gets no report.
+restart. The cron daemon checks the file every minute and reports each weakening once,
+to `slack.alert_target` or `telegram.alert_target`. For example, `sandbox.mode: jail ->
+off`, `slack.unlisted_bots: ask -> allow`, a new approver, a wider `bot_policies` entry,
+or a channel moved out of the jail. A stricter value is not reported.
+
+If you meant the change, do nothing: the new value is what the next check compares with.
+The daemon keeps those values in `~/.claude-on-the-fly/state/config-posture.json`, so:
+
+- A change you save while cron is stopped, or just before a restart, is still reported.
+- A restart does not repeat an alert that was sent. An alert that could not be sent is
+  tried again every minute.
+- An upgrade that changes a bundled list is not reported as your edit.
+
+If the edit moves or clears an alert target, the old target gets the alert too. All
+daemons read the same file, so this one report covers chat turns and scheduled work
+alike. Without an alert target, the report is a WARNING in the cron log only. An install
+that runs no cron daemon gets no report.
 
 The file sits outside agent-writable paths. Otherwise an agent could pre-authorize its
 own host, broker a credentialed CLI, or weaken a readback refusal.

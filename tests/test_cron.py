@@ -3532,7 +3532,7 @@ class TestWeakeningNotice:
         assert result.ok is False
         assert self.WEAKENED in result.text
         assert "already in effect" in result.text
-        assert "weakened since startup" in caplog.text
+        assert "settings: weakened in" in caplog.text
 
     async def test_nothing_weakened_sends_nothing(
         self, tmp_path: Path, operator_settings, monkeypatch
@@ -3560,7 +3560,7 @@ class TestWeakeningNotice:
 
         first, second = self._texts(sink)
         assert "sandbox.mode: jail -> env" in first
-        assert self.WEAKENED in second
+        assert "sandbox.mode: env -> off" in second
 
     async def test_reverting_then_weakening_again_is_alerted_again(
         self, tmp_path: Path, operator_settings, monkeypatch

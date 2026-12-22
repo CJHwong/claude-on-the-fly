@@ -1929,7 +1929,6 @@ class CronDaemon:
         self._stop = asyncio.Event()
         self._command_tasks: set[asyncio.Task] = set()
         self._shell_brokers: JobBrokers | None = None
-        self._weakening_reported: tuple[str, ...] = ()
 
     @contextlib.asynccontextmanager
     async def shell_services(self) -> AsyncIterator[None]:
@@ -2588,45 +2587,54 @@ class CronDaemon:
             logger.exception("cron: could not alert the missed fires")
 
     async def _report_weakening(self) -> None:
-        """Alert a live weakening of config.yaml, once per distinct set.
+        """Alert a live weakening of config.yaml once, then accept it.
 
         Checked every tick, so the operator hears within a minute whether or
         not anyone chats. The weakened value is already in effect: every
         reader re-reads the file, and saving it was enough. This is the only
         checker; all daemons read one config.yaml, so one report covers them.
-        Reverting the edit clears the report, so a later weakening alerts
-        again. With no alert target it is a log line only.
+
+        The new values are recorded only after the alert is out, so an outage
+        or a restart in between repeats the alert instead of losing it, and a
+        restart after it stays quiet. With no alert target it is a log line.
         """
-        weakened = settings.check_weakening()
-        if weakened == self._weakening_reported:
+        weakened, values = settings.review_posture()
+        if values is None:
             return
-        self._weakening_reported = weakened
-        if not weakened:
+        if weakened and not await self._alert_weakening(weakened):
             return
+        settings.accept_posture(values)
+
+    async def _alert_weakening(self, weakened: tuple[str, ...]) -> bool:
+        """Log and send one weakening report. False when it must be retried."""
         logger.warning(
-            "settings: weakened since startup in %s: %s",
+            "settings: weakened in %s: %s",
             settings.operator_settings(),
             "; ".join(weakened),
         )
         if self._alert_sink is None:
-            return
+            return True
         text = (
             f"Config change weakened live settings: {'; '.join(weakened)}. "
             "Unlike a restart-required change, this is already in effect: "
             "chat turns and scheduled work run the weaker value now, no restart "
-            f"needed. Edit {settings.FILENAME} back to restore the startup posture."
+            f"needed. If you meant it, do nothing. If not, edit {settings.FILENAME} "
+            "back. This alert is sent once."
         )
+        origin: dict[str, Any] = {
+            "kind": "daemon",
+            "entry": "cotf-cron config weakened",
+            "headline": "cotf-cron: config weakened",
+        }
+        previous = settings.replaced_alert_targets()
+        if previous:
+            origin["previous_alert_targets"] = previous
         try:
-            await self._alert_sink.alert(
-                {
-                    "kind": "daemon",
-                    "entry": "cotf-cron config weakened",
-                    "headline": "cotf-cron: config weakened",
-                },
-                Result(ok=False, text=text),
-            )
+            await self._alert_sink.alert(origin, Result(ok=False, text=text))
         except Exception:
             logger.exception("cron: could not alert the config weakening")
+            return False
+        return True
 
     # --- firing ---
 
@@ -3304,6 +3312,7 @@ def main() -> int:
     if not config.is_file():
         raise SystemExit(f"config not found: {config}")
     settings.check_operator_settings()
+    settings.load_posture_record()
     try:
         _scheduled_entries(config)
     except (ValueError, sandbox.SandboxModeError) as exc:

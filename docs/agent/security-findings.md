@@ -410,10 +410,8 @@ replay from a partial journal record; submodules and the checkout's own `.git/ho
 
 ## Not covered by any review yet
 
-- The per-channel and per-job sandbox modes (`sandbox.chat`, `sandbox.scheduler`,
-  `sandbox.profiles`) are not ranked by the live weakening check yet. The check itself
-  runs in the cron daemon every minute, so an install without a cron daemon gets no
-  weakening report.
+- The live weakening check runs in the cron daemon every minute, so an install without a
+  cron daemon gets no weakening report.
 - claude-pty under the jail end to end on macOS (the Linux script-fallback degrade is
   the documented behaviour; the macOS profile shape is unit/parity-tested, live
   verification is `scripts/verify-macos.sh`).
