@@ -185,10 +185,12 @@ def isolate_startup_settings():
     saved_env = os.environ.get("COTF_SANDBOX")
     settings._RESTART_STATE = {}
     settings._STARTUP_VALUES = {}
+    settings._POSTURE = {}
     sandbox_routes._turn.set(None)
     yield
     settings._RESTART_STATE = {}
     settings._STARTUP_VALUES = {}
+    settings._POSTURE = {}
     settings._DOCUMENTS = {}
     sandbox_routes._turn.set(None)
     if saved_env is None:
@@ -245,6 +247,7 @@ def operator_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "_DOCUMENTS", {})
     monkeypatch.setattr(settings, "_RESTART_STATE", {})
     monkeypatch.setattr(settings, "_STARTUP_VALUES", {})
+    monkeypatch.setattr(settings, "_POSTURE", {})
     return data / settings.FILENAME
 
 

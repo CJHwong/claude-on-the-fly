@@ -58,17 +58,20 @@ Putting it anywhere the agent can write would make it a suggestion.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
 import logging
 import math
 import os
+import re
+import secrets
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 logger = logging.getLogger(__name__)
 
@@ -1343,17 +1346,17 @@ def _restart_state() -> dict[str, str]:
 
 _RESTART_STATE: dict[str, str] = {}
 _STARTUP_VALUES: dict[str, object] = {}
+# What `check_weakening` compares against: the raw watched values the operator
+# was last told about. This process's startup values, until the cron daemon,
+# the one checker, loads its record (`load_posture_record`).
+_POSTURE: dict[str, object] = {}
+POSTURE_RECORD_FILENAME = "config-posture.json"
 
-# Live fields whose weakening `check_weakening` reports against the startup
-# baseline. These are read on every use, so an edit is already in effect when
+# Live fields whose weakening `check_weakening` reports. These are read on every use, so an edit is already in effect when
 # it is noticed -- the opposite tense from `check_reload`, which is why the
 # two are parallel reports and never merged. Deliberately not watched:
 # the restart-required fields (check_reload names those; broker.privsep
-# included), `egress.never_ask` (the union merge means an edit cannot remove
-# a bundled entry, and operator additions are the operator's own list), and
-# the per-channel/per-job sandbox modes (`sandbox.chat`, `sandbox.scheduler`,
-# `sandbox.profiles`) -- ranking routes against the global mode is a second
-# phase; the global fields below are the floor every route inherits.
+# included).
 #
 # Ranked modes: path -> (value -> rank, the reader's default when absent).
 # Higher is stricter. Values outside a reader's domain normalise to None and
@@ -1403,19 +1406,42 @@ _WEAKENING_SETS: dict[str, str | None] = {
     # An approver can widen permissions at runtime from a card.
     "slack.approvers": ",",
     "telegram.approvers": ",",
+    # Ports a jailed turn may reach on loopback, and ports the egress proxy
+    # tunnels.
+    "sandbox.macos_loopback_ports": ",",
+    "egress.allowed_ports": ",",
 }
 
-# Sets that widen by shrinking: removing an id lets a blocked sender back in.
+# Sets that widen by shrinking: removing an id lets a blocked sender back in,
+# gives a silent one its replies and `$` commands back, or lets a host the
+# operator refused be asked about again.
 _WEAKENING_SHRINKING_SETS: dict[str, str | None] = {
     "slack.blocked_senders": ",",
+    "slack.silent_senders": ",",
+    "egress.never_ask": None,
 }
+
+# Who the one Telegram user is, and where alerts go. No value is weaker than
+# another, but a changed one is a diversion. Setting a first value is setup.
+_WEAKENING_IDENTITIES = (
+    "telegram.allowed_user_id",
+    "slack.alert_target",
+    "telegram.alert_target",
+)
 
 _WEAKENING_PATHS = (
     *_WEAKENING_RANKED,
     *_WEAKENING_BOOLEANS,
     *_WEAKENING_SETS,
     *_WEAKENING_SHRINKING_SETS,
+    *_WEAKENING_IDENTITIES,
+    "agent.codex.chatgpt_via_broker",
     "commands.tools",
+    "sandbox.chat",
+    "sandbox.scheduler",
+    "sandbox.profiles",
+    "slack.bot_approval_expiry_days",
+    "slack.bot_policies",
 )
 
 
@@ -1495,6 +1521,9 @@ def _weakening_set(path: str, raw: object) -> set[str]:
                 str(item).strip().lower() for item in bundled_items if str(item).strip()
             }
         values = {item.lower() for item in values}
+    if path == "egress.allowed_ports":
+        # The proxy always tunnels 443, listed or not.
+        values.add("443")
     return values
 
 
@@ -1530,21 +1559,338 @@ def _weakening_tools(raw: object) -> dict[str, str]:
     }
 
 
+_DISPLAY_CAP = 80
+
+
+def _display(value: object) -> str:
+    """One value as an alert or a log line may show it.
+
+    It is text from the edited file. A host spelled `<!channel>` would ping the
+    channel from the alert that reports it, and a newline would forge a line.
+    """
+    text = re.sub(r"[<>\x00-\x1f\x7f]", "", str(value)).strip()
+    return text[:_DISPLAY_CAP] or "(unprintable)"
+
+
+def _table(raw: object) -> dict[str, Any]:
+    """A mapping with text keys. Anything else reads as empty: the setting's
+    own reader reports a malformed one."""
+    if not isinstance(raw, Mapping):
+        return {}
+    return {str(key): entry for key, entry in raw.items()}
+
+
+def _identity_moves(path: str, before: object, after: object) -> list[str]:
+    old, new = (str(raw or "").strip() for raw in (before, after))
+    if not old or old == new:
+        return []
+    return [f"{path}: {_display(old)} -> {_display(new) if new else '(unset)'}"]
+
+
+def _chatgpt_broker_moves(path: str, before: object, after: object) -> list[str]:
+    """The ChatGPT login route: off by default, so only true -> not true counts."""
+
+    def enabled(raw: object) -> bool:
+        return raw is True or str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+    return [f"{path}: true -> false"] if enabled(before) and not enabled(after) else []
+
+
+def _expiry_moves(path: str, before: object, after: object) -> list[str]:
+    """A bound on bot approvals that was lengthened or removed.
+
+    An unreadable value is not reported: no approval is honoured under one.
+    """
+    texts = [
+        str(raw if raw is not None else 0).strip() or "0" for raw in (before, after)
+    ]
+    if not all(text.isdigit() for text in texts):
+        return []
+    old, new = (int(text) for text in texts)
+    if old == 0 or 0 < new <= old:
+        return []
+    return [f"{path}: {old} -> {new or 'never'}"]
+
+
+def _route_rules(raw: object) -> dict[str, tuple[object, str]]:
+    """`sandbox.chat` or `sandbox.scheduler` as route -> (mode, profile)."""
+    rules: dict[str, tuple[object, str]] = {}
+    for key, entry in _table(raw).items():
+        if key == "mode":
+            rules[key] = (entry, "")
+            continue
+        for name, rule in _table(entry).items():
+            detail = _table(rule)
+            mode = detail.get("mode") if detail else rule
+            rules[f"{key}.{name}"] = (mode, str(detail.get("profile") or ""))
+    return rules
+
+
+def _route_moves(
+    path: str, before: object, after: object, global_mode: object
+) -> list[str]:
+    """Channels and jobs that dropped to a weaker sandbox, or left a profile.
+
+    A route without a rule takes the block's `mode`, then the global one.
+    `sandbox.mode` has its own row, so both sides fall back to the same
+    global value here and an edit to it is not repeated for each route.
+    """
+    old, new = _route_rules(before), _route_rules(after)
+    old_default = old.get("mode", (global_mode, ""))
+    new_default = new.get("mode", (global_mode, ""))
+    moves = []
+    for route in sorted({"mode", *old, *new}):
+        old_mode, old_profile = old.get(route, old_default)
+        new_mode, new_profile = new.get(route, new_default)
+        was = _weakening_ranked("sandbox.mode", old_mode)
+        now = _weakening_ranked("sandbox.mode", new_mode)
+        name = f"{path}.{_display(route)}"
+        if was and now and now[0] < was[0]:
+            moves.append(f"{name}: {was[1]} -> {now[1]}")
+        elif old_profile and new_profile != old_profile:
+            shown = _display(new_profile) if new_profile else "(none)"
+            moves.append(f"{name}: profile {_display(old_profile)} -> {shown}")
+    return moves
+
+
+def _profile_grants(raw: object) -> set[str]:
+    """Every entry of every sandbox profile. Each list in one is an allowlist."""
+    grants = set()
+
+    def walk(where: str, node: object) -> None:
+        if isinstance(node, Mapping):
+            for key, child in node.items():
+                walk(f"{where}.{key}", child)
+        elif isinstance(node, list):
+            grants.update(f"{where} {item}" for item in node)
+
+    for name, rules in _table(raw).items():
+        walk(name, rules)
+    return grants
+
+
+def _profile_moves(path: str, before: object, after: object) -> list[str]:
+    added = _profile_grants(after) - _profile_grants(before)
+    return [f"{path}: +{_display(grant)}" for grant in sorted(added)]
+
+
+_BOT_POLICY_RANKS = {"all": 0, "selective": 1, "drop": 2}
+
+
+def _bot_policy_move(old: object, new: object) -> str | None:
+    """How one bot's policy got wider, or None.
+
+    No policy means every post reaches the agent and no `$` commands, which is
+    `mode: all`. A mode the reader refuses drops the bot, so it ranks as `drop`.
+    """
+    before, after = _table(old), _table(new)
+    modes = [
+        str(policy.get("mode", "all")).strip().lower() for policy in (before, after)
+    ]
+    was, now = (_BOT_POLICY_RANKS.get(mode, 2) for mode in modes)
+    if now < was:
+        return (
+            "policy removed"
+            if new is None
+            else f"mode {_display(modes[0])} -> {modes[1]}"
+        )
+    if (
+        after.get("allow_commands") is True
+        and before.get("allow_commands") is not True
+        and now < _BOT_POLICY_RANKS["drop"]
+    ):
+        return "allow_commands false -> true"
+    if was == now == _BOT_POLICY_RANKS["selective"] and any(
+        before.get(rules) != after.get(rules)
+        for rules in ("process_if", "drop_before_ai")
+    ):
+        # Two patterns cannot be ranked, so a changed one is worth a look.
+        return "rules changed"
+    return None
+
+
+def _bot_policy_moves(path: str, before: object, after: object) -> list[str]:
+    old, new = _table(before), _table(after)
+    moves = []
+    for bot_id in sorted({*old, *new}):
+        move = _bot_policy_move(old.get(bot_id), new.get(bot_id))
+        if move:
+            moves.append(f"{path}.{_display(bot_id)}: {move}")
+    return moves
+
+
+def _set_moves(path: str, before: object, after: object) -> list[str]:
+    old, new = _weakening_set(path, before), _weakening_set(path, after)
+    if path in _WEAKENING_SHRINKING_SETS:
+        return [f"{path}: -{_display(item)}" for item in sorted(old - new)]
+    return [f"{path}: +{_display(item)}" for item in sorted(new - old)]
+
+
+def _tool_moves(path: str, before: object, after: object) -> list[str]:
+    old, new = _weakening_tools(before), _weakening_tools(after)
+    return [
+        *(f"{path}: +{_display(name)}" for name in sorted(new.keys() - old.keys())),
+        *(
+            f"{path}: {_display(name)} definition changed"
+            for name in sorted(old.keys() & new.keys())
+            if old[name] != new[name]
+        ),
+    ]
+
+
+def _ranked_moves(path: str, before: object, after: object) -> list[str]:
+    old, new = _weakening_ranked(path, before), _weakening_ranked(path, after)
+    if old is None or new is None or new[0] >= old[0]:
+        return []
+    return [f"{path}: {old[1]} -> {new[1]}"]
+
+
+def _boolean_moves(path: str, before: object, after: object) -> list[str]:
+    if _weakening_bool(before) and not _weakening_bool(after):
+        return [f"{path}: true -> false"]
+    return []
+
+
+_WEAKENING_CHECKS: dict[str, Callable[[str, object, object], list[str]]] = {
+    **dict.fromkeys(_WEAKENING_RANKED, _ranked_moves),
+    **dict.fromkeys(_WEAKENING_BOOLEANS, _boolean_moves),
+    **dict.fromkeys(_WEAKENING_SETS, _set_moves),
+    **dict.fromkeys(_WEAKENING_SHRINKING_SETS, _set_moves),
+    **dict.fromkeys(_WEAKENING_IDENTITIES, _identity_moves),
+    "agent.codex.chatgpt_via_broker": _chatgpt_broker_moves,
+    "commands.tools": _tool_moves,
+    "sandbox.profiles": _profile_moves,
+    "slack.bot_approval_expiry_days": _expiry_moves,
+    "slack.bot_policies": _bot_policy_moves,
+}
+
+
+def _weakened_between(
+    before: Mapping[str, object], after: Mapping[str, object]
+) -> tuple[str, ...]:
+    """Every weakening move between two sets of raw watched values.
+
+    A field missing from `before` is one an older version did not watch.
+    """
+    moves: list[str] = []
+    for path in _WEAKENING_PATHS:
+        if path not in before or path not in after:
+            continue
+        if path in ("sandbox.chat", "sandbox.scheduler"):
+            mode = before.get("sandbox.mode")
+            moves += _route_moves(path, before[path], after[path], mode)
+            continue
+        moves += _WEAKENING_CHECKS[path](path, before[path], after[path])
+    return tuple(moves)
+
+
+# Lists whose readers merge the operator's entries over the bundled ones.
+_BUNDLED_MERGES = (
+    "commands.tools",
+    "egress.allow",
+    "egress.private_allow",
+    "egress.never_ask",
+)
+
+
+def _watched_values() -> dict[str, object]:
+    """The watched settings now, as the record stores them.
+
+    For a list that merges with a bundled one, only the operator's own entries:
+    the bundled half is added at each comparison, from the installed version.
+    Round-tripped through JSON, so a value read back from the record compares
+    equal to the same value read from the file.
+    """
+    values = {path: _current_value(path) for path in _WEAKENING_PATHS}
+    for path in _BUNDLED_MERGES:
+        section, _, key = path.partition(".")
+        values[path] = copy.deepcopy(_dig(operator(section), key))
+    return json.loads(json.dumps(values, default=str, skipkeys=True))
+
+
+def posture_record_path() -> Path:
+    """Where the cron daemon keeps the watched values it last reported on."""
+    return operator_settings().parent / "state" / POSTURE_RECORD_FILENAME
+
+
+def load_posture_record() -> None:
+    """Compare against the values the last cron daemon left, not this start's.
+
+    Without the record, a weakening saved while cron was stopped, or just
+    before a restart, became the startup value and was never reported. Raw
+    values are kept, and both sides are read by the installed version's rules
+    and bundled defaults, so an upgrade does not look like an edit.
+    """
+    global _POSTURE
+    path = posture_record_path()
+    try:
+        recorded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(recorded, dict):
+            raise ValueError("not a mapping")
+    except FileNotFoundError:
+        accept_posture(_POSTURE)
+    except (OSError, ValueError) as exc:
+        logger.error(
+            "settings: cannot read %s (%s); a config weakening made while cron "
+            "was stopped is not reported",
+            path,
+            exc,
+        )
+        accept_posture(_POSTURE)
+    else:
+        _POSTURE = recorded
+
+
+def accept_posture(values: Mapping[str, object]) -> None:
+    """Compare against `values` from now on: the operator has been told.
+
+    A failed write costs one repeated alert after the next restart, never a
+    missed one, because the older record stays.
+    """
+    from claude_on_the_fly.logs import write_private_text  # logs imports settings
+
+    global _POSTURE
+    _POSTURE = dict(values)
+    path = posture_record_path()
+    staging = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        write_private_text(staging, json.dumps(_POSTURE, indent=2, sort_keys=True))
+        os.replace(staging, path)
+    except OSError as exc:
+        logger.error("settings: could not save %s (%s)", path, exc)
+        with contextlib.suppress(OSError):
+            staging.unlink()
+
+
+def replaced_alert_targets() -> dict[str, str]:
+    """Alert targets the live config no longer names, by environment name.
+
+    An edit that clears or moves an alert target must not decide alone where
+    the report of that edit goes.
+    """
+    targets = {}
+    for path in ("slack.alert_target", "telegram.alert_target"):
+        old = str(_POSTURE.get(path) or "").strip()
+        if old and old != str(_current_value(path) or "").strip():
+            targets[FIELDS[path].env] = old
+    return targets
+
+
 def _remember_restart_state() -> None:
     """Record the restart-required and weakening-watched fields at startup.
 
-    Both baselines live in `_STARTUP_VALUES`: the restart fields because
-    their readers pin the startup value, the weakening fields because
-    `check_weakening` compares every later read against them. A side effect
-    worth naming: `startup_value` now also answers the startup value for a
-    weakening-watched field -- its one such reader, checks.py's
-    `permissions.mode` row, already treated that value as the startup one.
+    The restart fields because their readers pin the startup value. The watched
+    fields as the first thing `check_weakening` compares against. A side effect
+    worth naming: `startup_value` also answers the startup value for a
+    watched field -- its one such reader, checks.py's `permissions.mode` row,
+    already treated that value as the startup one.
     """
-    global _RESTART_STATE, _STARTUP_VALUES
+    global _RESTART_STATE, _STARTUP_VALUES, _POSTURE
     _RESTART_STATE = _restart_state()
     _STARTUP_VALUES = {
         path: _current_value(path) for path in (*RESTART_REQUIRED, *_WEAKENING_PATHS)
     }
+    _POSTURE = _watched_values()
 
 
 def _current_value(path: str) -> object:
@@ -1616,81 +1962,50 @@ def check_reload() -> tuple[str, ...]:
     )
 
 
-def check_weakening() -> tuple[str, ...]:
-    """Live fields weakened since startup, named with the move that did it.
+class PostureReview(NamedTuple):
+    """The weakening moves found, and the values they were found in.
+
+    `values` is None when there is nothing to accept: no baseline yet, a config
+    that does not read, or no change at all.
+    """
+
+    weakened: tuple[str, ...]
+    values: dict[str, object] | None
+
+
+def review_posture() -> PostureReview:
+    """Compare the live watched settings with the last accepted ones.
 
     The mirror of `check_reload`: those fields are stale until a restart,
     these are already in effect -- every reader re-reads them -- so a
     weakening edit (jail -> off, an allowlist growing a host, a brokered
     tool appearing) takes hold on the next turn whether or not anyone
-    meant it to. Compared against the startup baseline, so reverting the
-    edit clears the report and strengthening is never reported. A legacy
-    environment override wins over the file on both sides of the
-    comparison, so an edit the override masks is not reported -- it is
-    also not in effect.
+    meant it to. The caller passes `values` to `accept_posture` once the
+    operator has been told. A legacy environment override wins over the file on
+    both sides, so an edit the override masks is not reported -- it is also not
+    in effect.
 
-    Empty before a baseline exists, like `check_reload`. A config that
-    cannot be read returns empty too, with a warning, rather than raising
-    into the turn that asked: under strict_config enforce the turn's own
-    readers refuse that config loudly anyway, and claiming a weakening
-    that could not be read would be a guess. The caller's de-duplication
-    resets on the empty answer, so a config fixed into a weakened state
-    is reported then.
+    A config that does not parse here -- mid-edit, unlike the startup path --
+    logs a warning and answers nothing instead of raising: a notice must not
+    take the daemon down over a half-saved file. The readers refuse that config
+    loudly anyway, and claiming a weakening that could not be read would be a
+    guess.
     """
-    if not any(path in _STARTUP_VALUES for path in _WEAKENING_PATHS):
-        return ()
+    if not _POSTURE:
+        return PostureReview((), None)
     try:
-        current = {
-            path: _current_value(path)
-            for path in _WEAKENING_PATHS
-            if path in _STARTUP_VALUES
-        }
-        weakened: list[str] = []
-        for path in _WEAKENING_RANKED:
-            if path not in current:
-                continue
-            before = _weakening_ranked(path, _STARTUP_VALUES[path])
-            after = _weakening_ranked(path, current[path])
-            if before is not None and after is not None and after[0] < before[0]:
-                weakened.append(f"{path}: {before[1]} -> {after[1]}")
-        for path in _WEAKENING_BOOLEANS:
-            if path not in current:
-                continue
-            if _weakening_bool(_STARTUP_VALUES[path]) and not _weakening_bool(
-                current[path]
-            ):
-                weakened.append(f"{path}: true -> false")
-        for path in _WEAKENING_SETS:
-            if path not in current:
-                continue
-            added = _weakening_set(path, current[path]) - _weakening_set(
-                path, _STARTUP_VALUES[path]
-            )
-            weakened.extend(f"{path}: +{item}" for item in sorted(added))
-        for path in _WEAKENING_SHRINKING_SETS:
-            if path not in current:
-                continue
-            removed = _weakening_set(path, _STARTUP_VALUES[path]) - _weakening_set(
-                path, current[path]
-            )
-            weakened.extend(f"{path}: -{item}" for item in sorted(removed))
-        if "commands.tools" in current:
-            before_tools = _weakening_tools(_STARTUP_VALUES["commands.tools"])
-            after_tools = _weakening_tools(current["commands.tools"])
-            weakened.extend(
-                f"commands.tools: +{name}"
-                for name in sorted(after_tools.keys() - before_tools.keys())
-            )
-            weakened.extend(
-                f"commands.tools: {name} definition changed"
-                for name in sorted(before_tools.keys() & after_tools.keys())
-                if before_tools[name] != after_tools[name]
-            )
+        values = _watched_values()
+        weakened = _weakened_between(_POSTURE, values)
     except (ValueError, OSError) as exc:
         logger.warning(
             "settings: could not check for weakened settings (%s); "
-            "reporting none this turn",
+            "the config does not read cleanly",
             exc,
         )
-        return ()
-    return tuple(weakened)
+        return PostureReview((), None)
+    return PostureReview(weakened, None if values == _POSTURE else values)
+
+
+def check_weakening() -> tuple[str, ...]:
+    """The weakening moves alone. See `review_posture`."""
+    return review_posture().weakened

@@ -897,5 +897,5 @@ def test_a_partial_baseline_compares_only_what_it_holds(operator_settings, monke
     operator_settings.write_text(
         'sandbox:\n  mode: "off"\nslack:\n  approvers: [U1, U2]\n'
     )
-    monkeypatch.setattr(settings, "_STARTUP_VALUES", {"sandbox.mode": "jail"})
+    monkeypatch.setattr(settings, "_POSTURE", {"sandbox.mode": "jail"})
     assert settings.check_weakening() == ("sandbox.mode: jail -> off",)
