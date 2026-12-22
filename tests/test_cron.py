@@ -3233,8 +3233,12 @@ async def _next_start(tmp_path: Path, entry: dict, now: datetime) -> list[dateti
     second, _queue = _missed_daemon(tmp_path, entry)
     fired: list[datetime] = []
 
-    async def record(_entry, scheduled):
+    async def record(_entry, scheduled, **kwargs):
         fired.append(scheduled)
+        # A started re-fire replaces the cut record it came from.
+        if kwargs.get("replaces_token") is not None:
+            second._clear_running(_entry, kwargs["replaces_token"])
+        return True
 
     second._fire = record  # type: ignore[method-assign]
     await second._catch_up_missed(now)
@@ -3296,16 +3300,19 @@ class TestCutRuns:
         restart = datetime(2026, 1, 1, 18, 43)
         assert await _next_start(tmp_path, _cut_entry(catch_up="30m"), restart) == []
 
-    async def test_a_cut_and_a_missed_fire_fire_once_for_the_miss(
-        self, tmp_path: Path
-    ) -> None:
-        """One fire is enough: a daily report run twice proves nothing."""
+    async def test_a_cut_and_a_missed_fire_both_fire(self, tmp_path: Path) -> None:
+        """The miss and the cut are different scheduled runs; both run.
+
+        Firing only the miss consumed the cut record, so the cut run's
+        work vanished without a retry or a line anywhere.
+        """
         scheduled = datetime(2026, 1, 1, 18, 40)
         await _start_and_stop(tmp_path, _cut_entry(catch_up="2h"), scheduled)
 
         restart = datetime(2026, 1, 1, 19, 45)
         assert await _next_start(tmp_path, _cut_entry(catch_up="2h"), restart) == [
-            datetime(2026, 1, 1, 19, 40)
+            datetime(2026, 1, 1, 19, 40),
+            scheduled,
         ]
 
     async def test_a_run_that_raises_clears_its_mark(self, tmp_path: Path) -> None:

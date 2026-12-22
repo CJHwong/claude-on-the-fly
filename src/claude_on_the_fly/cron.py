@@ -96,10 +96,23 @@ _ONE_SHOT_FINGERPRINT = "one-shot"
 # `<entry>/@schedule`. Not the entry's own key: the job worker writes that one on
 # every outcome, from another process, and two writers of one file lose updates.
 _SCHEDULE_ITEM = "@schedule"
-# Key-state item, `<entry>/@running`, that holds the scheduled time of a command
-# or producer while it runs. A stop that cuts the run leaves it behind, and the
-# next start fires that run again. Only entries with `catch_up` write it.
+# Key-state item, `<entry>/@running`, that holds one record per running
+# command or producer run: scheduled time, a per-run token, the entry
+# definition's fingerprint, and how many times this scheduled run has
+# already been re-fired. A stop that cuts a run leaves its record behind,
+# and the next start fires that run again -- if the definition still
+# matches, the time is not in the future, and the attempt cap allows.
+# Only entries with `catch_up` write it.
 _RUNNING_ITEM = "@running"
+# Most times one scheduled run is re-fired after being cut. A run that
+# keeps getting cut (a command that hangs past every restart, say) must
+# not chain restarts into an unbounded replay loop.
+_MAX_CUT_REFIRE_ATTEMPTS = 3
+# How far ahead of the restart clock a cut record's scheduled time may
+# sit and still be believed. Beyond this the record is a clock that
+# jumped or a planted future fire, and re-firing it would run work
+# before its schedule.
+_CUT_RUN_FUTURE_SKEW = timedelta(minutes=5)
 # Most missed occurrences counted for one entry. An every-minute entry stopped for
 # a week has ten thousand; past this the count shows as "10000+".
 MAX_MISSED_COUNT = 10_000
@@ -1005,6 +1018,63 @@ def _inside_catch_up(entry: CronEntry, now: datetime, scheduled: datetime) -> bo
     return entry.catch_up is not None and now - scheduled <= timedelta(
         seconds=entry.catch_up
     )
+
+
+@dataclass(frozen=True)
+class _CutRun:
+    """One cut run a restart may re-fire: its record token and attempt count."""
+
+    token: str
+    scheduled: datetime
+    attempt: int
+
+
+def _entry_fingerprint(entry: CronEntry) -> str:
+    """Hash of the entry definition a running record is bound to.
+
+    Schedule, kind, command, and prompt: re-firing a cut run under a
+    definition the operator edited after that run started would run
+    work nobody scheduled. A prompt file contributes its content hash;
+    an unreadable one contributes its path, so the record still binds
+    to something stable.
+    """
+    prompt_part: object = entry.prompt
+    if entry.prompt_file is not None:
+        try:
+            prompt_part = hashlib.sha256(entry.prompt_file.read_bytes()).hexdigest()
+        except OSError:
+            prompt_part = f"unreadable:{entry.prompt_file}"
+    return hashlib.sha256(
+        json.dumps(
+            [entry.cron, entry.kind, entry.command, prompt_part],
+            default=str,
+        ).encode()
+    ).hexdigest()
+
+
+def _running_records(extras: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Running records by token, from a key-state extras mapping.
+
+    The legacy shape -- a bare `scheduled_at` with no token,
+    fingerprint, or attempt -- reads as one record under a fixed token,
+    so a run cut by the previous version still re-fires once.
+    """
+    runs = extras.get("runs")
+    if isinstance(runs, dict):
+        return {
+            str(token): dict(record)
+            for token, record in runs.items()
+            if isinstance(record, dict)
+        }
+    if extras.get("scheduled_at") is not None:
+        return {
+            "legacy": {
+                "scheduled_at": extras["scheduled_at"],
+                "fingerprint": None,
+                "attempt": 0,
+            }
+        }
+    return {}
 
 
 def missed_fires(
@@ -2235,41 +2305,77 @@ class CronDaemon:
             entry = state.entry
             if entry.cron is None:
                 continue
-            cut = self._take_cut_run(entry)
-            line, fired = await self._replay_missed(entry, now)
+            cuts, discarded = self._peek_cut_runs(entry, now)
+            lines.extend(discarded)
+            line, fired_at = await self._replay_missed(entry, now)
             if line is not None:
                 lines.append(line)
-            if not fired and cut is not None and _inside_catch_up(entry, now, cut):
+            for cut in cuts:
+                if fired_at == cut.scheduled:
+                    # The replay already ran this exact scheduled run.
+                    self._clear_running(entry, cut.token)
+                    continue
+                if not _inside_catch_up(entry, now, cut.scheduled):
+                    logger.info(
+                        "cron: %s run cut at %s is outside its catch_up "
+                        "window; dropping the record",
+                        entry.name,
+                        _stamp(cut.scheduled),
+                    )
+                    self._clear_running(entry, cut.token)
+                    continue
+                # A replayed miss (late grace or catch-up) is a
+                # different scheduled run from the cut one: both run.
+                # Clearing the cut record because the miss fired was
+                # how a cut run vanished without ever being retried.
                 logger.info(
-                    "cron: firing %s again, the last stop cut its %s run",
+                    "cron: firing %s again, the last stop cut its %s run "
+                    "(re-fire %d of %d)",
                     entry.name,
-                    _stamp(cut),
+                    _stamp(cut.scheduled),
+                    cut.attempt + 1,
+                    _MAX_CUT_REFIRE_ATTEMPTS,
                 )
-                await self._fire(entry, cut)
+                started = await self._fire(
+                    entry,
+                    cut.scheduled,
+                    refire_attempt=cut.attempt + 1,
+                    replaces_token=cut.token,
+                )
+                if not started:
+                    # Paused, refused, or a producer already running:
+                    # the record stays for the next start rather than
+                    # being consumed by a fire that never happened.
+                    logger.warning(
+                        "cron: %s cut run at %s could not start; keeping "
+                        "its record for the next start",
+                        entry.name,
+                        _stamp(cut.scheduled),
+                    )
         if lines:
             await self._alert_missed(lines)
 
     async def _replay_missed(
         self, entry: CronEntry, now: datetime
-    ) -> tuple[str | None, bool]:
+    ) -> tuple[str | None, datetime | None]:
         """Report this entry's missed fires and catch up the latest if opted in.
 
-        Returns the alert line, or None when nothing was missed, and whether it
-        fired.
+        Returns the alert line, or None when nothing was missed, and the
+        scheduled time it fired for, or None when it did not fire.
         """
         assert entry.cron is not None
         last = self._last_scheduled(entry)
         if last is None:
             self._record_schedule(entry, now)
-            return None, False
+            return None, None
         count, latest = missed_fires(entry.cron, last, now)
         if latest is None:
-            return None, False
+            return None, None
         if count == 1 and now - latest < LATE_FIRE_GRACE:
             logger.info("cron: firing %s late for %s", entry.name, _stamp(latest))
             self._record_schedule(entry, latest)
-            await self._fire(entry, latest)
-            return None, True
+            fired = await self._fire(entry, latest)
+            return None, latest if fired else None
         shown = f"{count}" if count < MAX_MISSED_COUNT else f"{count}+"
         logger.warning(
             "cron: missed %s x%s (last %s)", entry.name, shown, _stamp(latest)
@@ -2277,11 +2383,11 @@ class CronDaemon:
         line = f"{entry.name} x{shown} (last {_stamp(latest)})"
         if not _inside_catch_up(entry, now, latest):
             self._record_schedule(entry, now)
-            return line, False
+            return line, None
         logger.info("cron: catching up %s for %s", entry.name, _stamp(latest))
         self._record_schedule(entry, latest)
-        await self._fire(entry, latest)
-        return line + ", caught up once", True
+        fired = await self._fire(entry, latest)
+        return line + ", caught up once", latest if fired else None
 
     # --- runs a stop cut ---
 
@@ -2289,51 +2395,180 @@ class CronDaemon:
         return f"{entry.name}/{_RUNNING_ITEM}"
 
     def _set_running(self, entry: CronEntry, scheduled_at: str | None) -> None:
-        """Record the scheduled time of the run that starts now, or clear it."""
-        extras = {} if scheduled_at is None else {"scheduled_at": scheduled_at}
+        """Replace the running records with one, or clear them all.
+
+        The spawn path records per run (`_record_running`); this whole-
+        record form is for clearing and for tests seeding a cut run.
+        """
+        records = (
+            {}
+            if scheduled_at is None
+            else {
+                uuid4().hex: {
+                    "scheduled_at": scheduled_at,
+                    "fingerprint": _entry_fingerprint(entry),
+                    "attempt": 0,
+                }
+            }
+        )
+        self._mutate_running(entry, lambda _records: records)
+
+    def _mutate_running(self, entry: CronEntry, mutate) -> None:
+        """Apply `mutate(records) -> records` under the key-state lock."""
+
+        def apply_once(state) -> None:
+            records = _running_records(state.extras)
+            updated = mutate(records)
+            state.extras = {"runs": updated} if updated else {}
+
         try:
-            self._key_state.update(
-                self._running_key(entry),
-                lambda state: setattr(state, "extras", extras),
-            )
+            self._key_state.update(self._running_key(entry), apply_once)
         except OSError:
             logger.exception("cron %s: could not record its running fire", entry.name)
 
-    def _take_cut_run(self, entry: CronEntry) -> datetime | None:
-        """The scheduled time of a run the last stop cut, as naive local time.
+    def _record_running(
+        self, entry: CronEntry, token: str, scheduled_at: str, attempt: int
+    ) -> None:
+        """Record one starting run under its own token, synchronously.
 
-        Clears the record, so a run is fired again at most once. A record from a
-        daemon that crashed counts too: the run did not finish either way.
+        Written by the spawner before the task exists: a stop that
+        cancels the task before its first step used to lose the record
+        entirely, because the run wrote it itself once it got going.
         """
-        stamp = self._key_state.load(self._running_key(entry)).extras.get(
-            "scheduled_at"
+
+        def add(records):
+            records[token] = {
+                "scheduled_at": scheduled_at,
+                "fingerprint": _entry_fingerprint(entry),
+                "attempt": attempt,
+            }
+            return records
+
+        self._mutate_running(entry, add)
+
+    def _clear_running(self, entry: CronEntry, token: str) -> None:
+        """Drop one run's record; other runs of the entry keep theirs.
+
+        Concurrent runs of one entry each hold a token, so the first to
+        finish cannot clear the record of a run still going -- the cut
+        that record exists to recover.
+        """
+
+        def drop(records):
+            records.pop(token, None)
+            return records
+
+        self._mutate_running(entry, drop)
+
+    def _peek_cut_runs(
+        self, entry: CronEntry, now: datetime
+    ) -> tuple[list[_CutRun], list[str]]:
+        """Cut runs worth re-firing, and alert lines for the rest.
+
+        Valid records stay in place until the re-fire actually starts
+        (`_fire` replaces the token); only records that can never fire
+        again are dropped here: unreadable, scheduled in the future
+        beyond clock skew, written for a different entry definition
+        than the one now configured, or past the re-fire attempt cap.
+        A legacy record with no fingerprint (written before records
+        carried one) is believed once.
+        """
+        records = _running_records(
+            self._key_state.load(self._running_key(entry)).extras
         )
-        if stamp is None:
-            return None
-        self._set_running(entry, None)
-        try:
-            moment = datetime.fromisoformat(str(stamp))
-        except ValueError:
-            return None
-        return moment.astimezone().replace(tzinfo=None)
+        if not records:
+            return [], []
+        fingerprint_now = _entry_fingerprint(entry)
+        valid: list[_CutRun] = []
+        lines: list[str] = []
+        for token, record in sorted(
+            records.items(), key=lambda item: str(item[1].get("scheduled_at"))
+        ):
+            stamp = record.get("scheduled_at")
+            try:
+                moment = datetime.fromisoformat(str(stamp))
+            except ValueError:
+                logger.warning(
+                    "cron %s: dropping unreadable running record %r",
+                    entry.name,
+                    stamp,
+                )
+                self._clear_running(entry, token)
+                continue
+            scheduled = moment.astimezone().replace(tzinfo=None)
+            attempt = record.get("attempt")
+            attempt = attempt if isinstance(attempt, int) and attempt >= 0 else 0
+            if scheduled > now + _CUT_RUN_FUTURE_SKEW:
+                logger.warning(
+                    "cron %s: dropping cut record scheduled in the future (%s, now %s)",
+                    entry.name,
+                    _stamp(scheduled),
+                    _stamp(now),
+                )
+                lines.append(
+                    f"{entry.name} cut run {_stamp(scheduled)} dropped: "
+                    "scheduled in the future"
+                )
+                self._clear_running(entry, token)
+                continue
+            recorded = record.get("fingerprint")
+            if recorded is not None and recorded != fingerprint_now:
+                logger.warning(
+                    "cron %s: dropping cut record for %s; the entry "
+                    "definition changed since that run started",
+                    entry.name,
+                    _stamp(scheduled),
+                )
+                lines.append(
+                    f"{entry.name} cut run {_stamp(scheduled)} dropped: "
+                    "entry definition changed"
+                )
+                self._clear_running(entry, token)
+                continue
+            if attempt >= _MAX_CUT_REFIRE_ATTEMPTS:
+                logger.warning(
+                    "cron %s: cut run %s already re-fired %d times; "
+                    "not firing it again",
+                    entry.name,
+                    _stamp(scheduled),
+                    attempt,
+                )
+                lines.append(
+                    f"{entry.name} cut run {_stamp(scheduled)} dropped: "
+                    f"re-fire attempt cap ({_MAX_CUT_REFIRE_ATTEMPTS}) reached"
+                )
+                self._clear_running(entry, token)
+                continue
+            valid.append(_CutRun(token=token, scheduled=scheduled, attempt=attempt))
+        return valid, lines
 
     async def _marked_run(
-        self, entry: CronEntry, *, work: _ScheduledWork, scheduled_at: str
+        self,
+        entry: CronEntry,
+        *,
+        work: _ScheduledWork,
+        scheduled_at: str,
+        token: str | None = None,
+        attempt: int = 0,
     ) -> None:
-        """Run `work` with a running record that only a stop leaves behind.
+        """Run `work` under a running record that only a stop leaves behind.
 
-        A run that finishes or fails clears the record. A cancelled one keeps it,
-        so the next start can fire it again.
+        The spawner writes the record before the task exists and passes
+        its token; a direct caller gets one written here. A run that
+        finishes or fails clears its own record. A cancelled one keeps
+        it, so the next start can fire it again.
         """
-        self._set_running(entry, scheduled_at)
+        if token is None:
+            token = uuid4().hex
+            self._record_running(entry, token, scheduled_at, attempt)
         try:
             await work(entry, scheduled_at=scheduled_at)
         except asyncio.CancelledError:
             raise
         except Exception:
-            self._set_running(entry, None)
+            self._clear_running(entry, token)
             raise
-        self._set_running(entry, None)
+        self._clear_running(entry, token)
 
     async def _alert_missed(self, lines: list[str]) -> None:
         """One alert for every entry this start found missed. Guarded like the rest."""
@@ -2395,40 +2630,62 @@ class CronDaemon:
 
     # --- firing ---
 
-    async def _fire(self, entry: CronEntry, scheduled: datetime) -> None:
-        """Start an entry's work and return. No kind of entry blocks the caller.
+    async def _fire(
+        self,
+        entry: CronEntry,
+        scheduled: datetime,
+        *,
+        refire_attempt: int = 0,
+        replaces_token: str | None = None,
+    ) -> bool:
+        """Start an entry's work and return whether it started.
 
-        The scheduling loop awaits this once per due entry, so anything slow here
-        delays every entry due in the same minute. A producer's shell command is
-        the slow one: it used to be awaited inline, and a 38s poll pushed the
-        other entries due at `:00` 38s late.
+        No kind of entry blocks the caller. The scheduling loop awaits this
+        once per due entry, so anything slow here delays every entry due in
+        the same minute. A producer's shell command is the slow one: it used
+        to be awaited inline, and a 38s poll pushed the other entries due at
+        `:00` 38s late.
+
+        False means nothing started (paused, refused, already running):
+        a cut-run re-fire keeps its record in that case, so the run is
+        retried at the next start instead of consumed by a skip.
         """
         if sandbox_ops.paused(("job", entry.name)):
             logger.warning("cron: %s paused by operator, skipping fire", entry.name)
-            return
+            return False
         if entry.command is not None:
             try:
                 _check_command_jail(entry.command)
             except ValueError as exc:
                 logger.error("cron %s: refusing to fire: %s", entry.name, exc)
                 await self._alert_failure(entry, f"refusing to fire: {exc}")
-                return
+                return False
         logger.info("cron: firing %s (%s)", entry.name, entry.kind)
         stamp = _run_stamp(scheduled)
         try:
             if entry.kind == "retention":
-                if not self._is_running(entry.name):
-                    self._spawn(entry, self._run_retention)
-            elif entry.kind == "command":
-                self._spawn_command(entry, stamp)
-            elif entry.kind == "prompt":
+                if self._is_running(entry.name):
+                    return False
+                self._spawn(entry, self._run_retention)
+                return True
+            if entry.kind == "command":
+                return self._spawn_command(
+                    entry,
+                    stamp,
+                    attempt=refire_attempt,
+                    replaces_token=replaces_token,
+                )
+            if entry.kind == "prompt":
                 self._enqueue_plain(entry, stamp)
-            else:
-                self._spawn_producer(entry, stamp)
+                return True
+            return self._spawn_producer(
+                entry, stamp, attempt=refire_attempt, replaces_token=replaces_token
+            )
         except Exception:
             # One broken entry must not take the daemon down; the next fire of
             # every other entry is still due.
             logger.exception("cron %s: fire failed", entry.name)
+            return False
 
     async def _run_retention(self, entry: CronEntry) -> None:
         assert entry.retention_days is not None
@@ -2737,7 +2994,14 @@ class CronDaemon:
         except Exception:
             logger.exception("cron %s: fire failed", entry.name)
 
-    def _spawn_producer(self, entry: CronEntry, scheduled_at: str) -> None:
+    def _spawn_producer(
+        self,
+        entry: CronEntry,
+        scheduled_at: str,
+        *,
+        attempt: int = 0,
+        replaces_token: str | None = None,
+    ) -> bool:
         """Run the producer off the loop, one at a time per entry.
 
         Two overlapping runs of the same poll would emit the same work list
@@ -2753,25 +3017,68 @@ class CronDaemon:
                 "skipping this fire",
                 entry.name,
             )
-            return
-        self._spawn_scheduled(entry, self._fire_producer, scheduled_at)
+            return False
+        return self._spawn_scheduled(
+            entry,
+            self._fire_producer,
+            scheduled_at,
+            attempt=attempt,
+            replaces_token=replaces_token,
+        )
 
     def _spawn_scheduled(
-        self, entry: CronEntry, work: _ScheduledWork, scheduled_at: str
-    ) -> None:
-        """Spawn a command or producer. With `catch_up`, a cut run fires again."""
+        self,
+        entry: CronEntry,
+        work: _ScheduledWork,
+        scheduled_at: str,
+        *,
+        attempt: int = 0,
+        replaces_token: str | None = None,
+    ) -> bool:
+        """Spawn a command or producer. With `catch_up`, a cut run fires again.
+
+        The running record is written here, synchronously, before the
+        task exists: a stop cancelling the task before its first step
+        still leaves the record the next start re-fires from. A re-fire
+        replaces the cut record only at this point -- the moment the
+        new run truly starts.
+        """
         if entry.catch_up is None:
             self._spawn(entry, functools.partial(work, scheduled_at=scheduled_at))
-            return
+            return True
+        token = uuid4().hex
+        self._record_running(entry, token, scheduled_at, attempt)
+        if replaces_token is not None:
+            self._clear_running(entry, replaces_token)
         self._spawn(
             entry,
-            functools.partial(self._marked_run, work=work, scheduled_at=scheduled_at),
+            functools.partial(
+                self._marked_run,
+                work=work,
+                scheduled_at=scheduled_at,
+                token=token,
+                attempt=attempt,
+            ),
         )
+        return True
 
     # --- side-effect commands ---
 
-    def _spawn_command(self, entry: CronEntry, scheduled_at: str) -> None:
-        self._spawn_scheduled(entry, self._run_side_effect, scheduled_at)
+    def _spawn_command(
+        self,
+        entry: CronEntry,
+        scheduled_at: str,
+        *,
+        attempt: int = 0,
+        replaces_token: str | None = None,
+    ) -> bool:
+        return self._spawn_scheduled(
+            entry,
+            self._run_side_effect,
+            scheduled_at,
+            attempt=attempt,
+            replaces_token=replaces_token,
+        )
 
     async def _run_side_effect(self, entry: CronEntry, scheduled_at: str) -> None:
         assert entry.command is not None

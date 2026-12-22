@@ -117,12 +117,18 @@ an unreadable one, or one written for a different expression records now and rep
 nothing. The count stops at `MAX_MISSED_COUNT`; the latest occurrence stays exact.
 
 A run that a stop cuts is a fire that never finished. For an entry with `catch_up`,
-`_marked_run` writes the run's scheduled time under `<entry>/@running` before the
-command or producer starts, and clears it when the run returns or raises. A
-cancellation leaves it, and so does a crash. On the next start `_take_cut_run` reads
-and clears the record, and the entry fires once for that time if it is inside the
-window and the missed-fire catch-up did not already fire it. Entries without
-`catch_up` write no record, so an every-minute poll costs no extra file writes.
+`_spawn_scheduled` writes a record under `<entry>/@running` before the task exists: the
+scheduled time, a token for this run, a hash of the entry definition, and the repeat
+count. `_marked_run` clears that token when the run returns or raises. A cancellation
+leaves it, and so does a crash. Two runs of one entry hold two tokens, so the first to
+finish cannot clear the other's record.
+
+On the next start `_peek_cut_runs` drops a record that can never fire (unreadable, in
+the future, a changed definition, or `_MAX_CUT_REFIRE_ATTEMPTS` repeats) and returns the
+rest. Each one fires if its time is inside the window and the missed-fire catch-up did
+not fire that same time. The record is replaced only when the new run starts, so a fire
+that is refused keeps it. Entries without `catch_up` write no record, so an every-minute
+poll costs no extra file writes.
 
 Every fire passes its scheduled time to the run: `scheduled_at` in the template, and
 `COTF_SCHEDULED_AT` in a command's or producer's environment. A prompt job carries no
