@@ -21,6 +21,7 @@ rule or function name is the durable part.
 | 2026-08-14 | Sandbox, brokers, frontends, state | `9f96b3f` | 39 after dedupe |
 | 2026-08-14 | `upgrade.py`, `turns.py`, new surface | `8390b33` | 6 |
 | 2026-08-15 | PR #29 tree, `/code-review` run plus verification | `0c7cd4c` + working tree | 3 fixed, 2 open |
+| 2026-12-21 | PRs #201 to #215, external review with a patch | `0319c94` | All taken in three PRs except one, not reproduced (below) |
 
 The August 1 scan predated the Linux jail, `netns_relay`, the session boundary, and the
 upgrade path, so none of that was covered by it.
@@ -399,6 +400,13 @@ TOCTOU; log content leakage; sender-authorization ordering in both frontends; `c
 writers; `interim.py` bounds; command injection into the upgrade string; wrong-conversation
 replay from a partial journal record; submodules and the checkout's own `.git/hooks` and
 `.git/config`; and upgrade failure handling.
+
+## Reported, not reproduced
+
+- 2026-12-21: "seatbelt lets a turn create `.MCP.JSON` where no `.mcp.json` exists, because
+  the deny patterns are lowercase". On macOS 27.2.1 (2026-12-22) the lowercase regex in all
+  three profiles already denies `.MCP.JSON` and `.ENVRC`, alone and in the full jail. The
+  patterns stay lowercase.
 
 ## Not covered by any review yet
 

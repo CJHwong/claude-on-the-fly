@@ -528,19 +528,23 @@ def test_a_fresh_directory_that_cannot_go_back_is_kept_aside(
     _turn_starts_after_the_walk(monkeypatch, then=lambda: entry.mkdir(mode=0o700))
     with caplog.at_level("WARNING", logger="claude_on_the_fly.sandbox"):
         assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
-    aside = sweep_root / f".cotf-sweep-{entry.name}"
+    # The aside name carries a random suffix, so a planted fixed name
+    # cannot block the rename.
+    (aside,) = sweep_root.glob(f".cotf-sweep-{entry.name}-*")
     assert (aside / "deep" / "file").read_bytes() == b"x" * 10
     assert "kept aside" in caplog.text
 
 
-def test_a_leftover_set_aside_directory_skips_the_entry(sweep_root, caplog):
+def test_a_leftover_set_aside_directory_no_longer_blocks_the_entry(sweep_root):
+    """The aside name used to be fixed, so one planted
+    `.cotf-sweep-cotf-<hash>` vetoed that chat's sweep forever. The
+    random suffix routes around it; the leftover itself is fresh and
+    loose-moded, so it is left alone."""
     entry = _entry(sweep_root)
     leftover = sweep_root / f".cotf-sweep-{entry.name}"
     (leftover / "old").mkdir(parents=True)
-    with caplog.at_level("WARNING", logger="claude_on_the_fly.sandbox"):
-        assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (0, 0)
-    assert entry.exists() and leftover.exists()
-    assert "skipping" in caplog.text
+    assert sandbox.sweep_turn_tmpdirs(14, apply=True) == (1, 10)
+    assert not entry.exists() and leftover.exists()
 
 
 def test_an_aside_directory_it_cannot_reread_goes_back(sweep_root, monkeypatch, caplog):

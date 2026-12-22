@@ -1889,6 +1889,97 @@ def check_posture(
             )
         )
 
+    # Standing first-contact bot decisions. An "allow" is a
+    # workspace-wide, mention-only grant that by default never expires
+    # and lives in a state file, not config.yaml -- exactly the kind of
+    # standing grant doctor exists to surface, or it accumulates
+    # invisibly one card click at a time.
+    try:
+        from claude_on_the_fly import slack_bot_approvals as _bot_approvals
+
+        _approvals_path = (
+            settings.operator_settings().parent / "state" / _bot_approvals.STATE_NAME
+        )
+        _entries = _bot_approvals.BotApprovals(_approvals_path).entries()
+        _expiry_days = _bot_approvals.approval_expiry_days()
+        _standing = sorted(
+            bot_id
+            for bot_id, entry in _entries.items()
+            if entry.get("decision") == _bot_approvals.ALLOW
+            and not entry.get("expired")
+        )
+        _ignored = sorted(
+            bot_id
+            for bot_id, entry in _entries.items()
+            if entry.get("decision") == _bot_approvals.IGNORE
+        )
+        if _expiry_days is None:
+            results.append(
+                CheckResult(
+                    name="slack.bot_approvals",
+                    status="invalid",
+                    detail=(
+                        "slack.bot_approval_expiry_days is invalid; bot "
+                        "allows are not honoured until it parses"
+                    ),
+                    fix_hint=(
+                        "set `slack.bot_approval_expiry_days` to a whole "
+                        "number of days (0 is never)"
+                    ),
+                )
+            )
+        elif _standing:
+            _shown = []
+            for bot_id in _standing[:10]:
+                entry = _entries[bot_id]
+                _shown.append(
+                    f"{bot_id} (by {entry.get('by') or '?'}, "
+                    f"at {entry.get('at') or '?'})"
+                )
+            if len(_standing) > 10:
+                _shown.append(f"+{len(_standing) - 10} more")
+            _lifetime = (
+                f"expire after {_expiry_days} day(s)"
+                if _expiry_days
+                else "never expire"
+            )
+            results.append(
+                CheckResult(
+                    name="slack.bot_approvals",
+                    status="warn",
+                    detail=(
+                        f"{len(_standing)} bot(s) allowed from first-contact "
+                        f"cards, workspace-wide when they tag the agent, "
+                        f"and they {_lifetime}: {', '.join(_shown)}"
+                        + (f"; {len(_ignored)} ignored" if _ignored else "")
+                    ),
+                    fix_hint=(
+                        f"revoke in {_approvals_path} or via "
+                        "slack.blocked_senders; bound them with "
+                        "slack.bot_approval_expiry_days"
+                    ),
+                )
+            )
+        else:
+            results.append(
+                CheckResult(
+                    name="slack.bot_approvals",
+                    status="ok",
+                    detail=(
+                        "no standing first-contact bot allows"
+                        + (f" ({len(_ignored)} ignored)" if _ignored else "")
+                    ),
+                )
+            )
+    except Exception as exc:  # doctor renders, never crashes (J11)
+        results.append(
+            CheckResult(
+                name="slack.bot_approvals",
+                status="warn",
+                detail=f"could not read standing bot approvals: {exc}",
+            )
+        )
+
     # Broker route sub-scope posture. Enforce is the shipped posture:
     # unset reads as enforce (every default route enforces; `warn` is
     # an explicit migration opt-in that logs scope misses and lets them

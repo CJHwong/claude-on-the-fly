@@ -698,10 +698,19 @@ slack:
   # bot; "allow" answers it at once, only when the post tags the agent;
   # "drop" only logs it. Untagged posts from unlisted bots are always dropped.
   # unlisted_bots: ask
+  # How long a first-contact card's "allow" lasts, in days. 0 (the
+  # default) is never: the allow is workspace-wide until revoked by
+  # deleting its entry in state/slack-bot-approvals.json or listing the
+  # bot in blocked_senders. Doctor lists the standing allows either way.
+  # bot_approval_expiry_days: 0
 
   # Optional per-bot gate, evaluated before a session or agent process is created.
-  # Bot ids here must still appear in allowed_senders. Invalid policies log an
-  # error and preserve normal trusted-bot behavior rather than dropping work.
+  # A policy alone does not admit a bot: it must be listed in
+  # allowed_senders, allowed from a first-contact card, or admitted by
+  # unlisted_bots: allow -- and the last two only ever activate the policy
+  # narrowed to mention-only with no $ commands, never as written, until
+  # the bot is listed. Invalid policies log an error and drop the bot's
+  # messages rather than widening back into the trusted-bot bypass.
   #
   #   mode: all        every message reaches the agent (the default)
   #         selective  `process_if` decides; everything else is dropped

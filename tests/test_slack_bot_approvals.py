@@ -159,7 +159,8 @@ async def test_allow_lets_tagged_posts_in_and_keeps_untagged_ones_out():
     assert fe._on_message.call_args.kwargs["source_event"].ts == trigger["ts"]  # type: ignore[union-attr]
     retired = fe._app.client.chat_update.await_args.kwargs  # type: ignore[union-attr]
     assert retired["ts"] == CARD_TS
-    assert "allowed by <@U_BOSS> (only when it tags me)" in retired["text"]
+    assert "allowed by <@U_BOSS> (only when it tags me," in retired["text"]
+    assert "every channel" in retired["text"] and "no expiry" in retired["text"]
     assert "actions" not in json.dumps(retired["blocks"])
     fe._on_message.reset_mock()  # type: ignore[union-attr]
     await fe._ingest_event(_post(text="deploy finished", ts=time.time() + 2))
@@ -168,7 +169,7 @@ async def test_allow_lets_tagged_posts_in_and_keeps_untagged_ones_out():
     fe._on_message.assert_awaited_once()  # type: ignore[union-attr]
 
 
-async def test_the_operators_policy_wins_over_the_implied_one():
+async def test_the_operators_drop_rule_still_applies_under_the_ceiling():
     fe = _frontend(
         bot_policies={
             "B_FLOW": {
@@ -371,11 +372,14 @@ def test_a_card_for_an_unnamed_bot_without_an_app():
     assert [block["type"] for block in blocks] == [
         "section",
         "section",
+        "section",
         "context",
         "actions",
     ]
     assert blocks[1]["text"]["text"] == "(no text)"
-    assert blocks[2]["elements"][0]["text"] == "Posted in <#C1>."
+    # The scope of the grant is on the card, not left to guess.
+    assert "every channel" in blocks[2]["text"]["text"]
+    assert blocks[3]["elements"][0]["text"] == "Posted in <#C1>."
 
 
 def test_the_context_line_takes_only_slack_shaped_ids_and_links():
@@ -385,7 +389,12 @@ def test_the_context_line_takes_only_slack_shaped_ids_and_links():
     assert approvals.card_context(card, "javascript:alert(1)") == ""
     assert approvals.card_context(card, "https://x.slack.com/p1|evil>") == ""
     blocks = approvals.card_blocks(card, "text", "", "n1")
-    assert [block["type"] for block in blocks] == ["section", "section", "actions"]
+    assert [block["type"] for block in blocks] == [
+        "section",
+        "section",
+        "section",
+        "actions",
+    ]
 
 
 # --- slack.unlisted_bots: ask (default) | allow | drop ----------------------

@@ -528,6 +528,24 @@ SUGGESTION_LABEL_CAP = 500
 # redelivered interaction into a no-op instead of a second modal or turn.
 TRIGGER_DEDUPE_CAP = 500
 TRIGGER_DEDUPE_TTL_SECONDS = 300.0
+# Open first-contact cards: a cap and a lifetime. One card per bot bounds
+# a single chatty bot, but a workspace minting bots (or an attacker
+# minting app installs) could fill the alert channel and this process's
+# memory one distinct bot at a time, and a card nobody answered stayed
+# clickable -- and kept its bot from ever being asked about again --
+# forever. Past the cap no new card is offered (the post is still
+# dropped); past the TTL the card expires and the bot's next tagged
+# post may raise a fresh one.
+BOT_CARD_CAP = 20
+BOT_CARD_TTL_SECONDS = 7 * 24 * 3600.0
+# _is_live_person cache lifetimes. A live-person answer is authorization
+# state (an account can be deactivated, or turn out to be a bot), so it
+# is not cached forever; a failed lookup is cached briefly, so a Slack
+# outage does not turn every app post into a fresh API call -- and the
+# failure still fails closed for the post that asked.
+LIVE_PERSON_TTL_SECONDS = 3600.0
+LIVE_PERSON_NEGATIVE_TTL_SECONDS = 300.0
+LIVE_PERSON_FAILURE_TTL_SECONDS = 60.0
 # Redirect hops a file download may take. Slack serves private files from
 # its own hosts and may hand off to a signed CDN URL; a chain longer than
 # this is not a file download any more.
@@ -578,6 +596,13 @@ class _BotPolicy:
     # an ordinary turn unless the operator explicitly grants commands to
     # this bot here. Default off, and only an explicit `true` turns it on.
     allow_commands: bool = False
+    # The mention is a requirement, not one way in among others. Only the
+    # narrowed form of a dormant policy carries this (see
+    # `_narrow_bot_policy`): a bot admitted by a card or by
+    # `unlisted_bots: allow` reaches the agent only by tagging it,
+    # whatever its operator-written policy would have allowed a listed
+    # bot to do untagged.
+    require_mention: bool = False
 
 
 # What a present-but-unparseable policy parses to. Fail-closed: the operator
@@ -793,7 +818,14 @@ def _bot_policy_decision(
         # message does not run.
         return False, "invalid_policy"
 
-    if policy.mentions_agent and f"<@{user_id}>" in text:
+    mentioned = f"<@{user_id}>" in text
+    if policy.require_mention:
+        # Narrowed dormant policy: the tag is necessary, the operator's
+        # process_if rules (when any) must also match, and a drop rule
+        # still drops a tagged post it names.
+        if not mentioned:
+            return False, "mention_required"
+    elif policy.mentions_agent and mentioned:
         return True, "explicit_mention"
 
     for rule in policy.process_if:
@@ -803,7 +835,35 @@ def _bot_policy_decision(
     for rule in policy.drop_before_ai:
         if rule.pattern.search(text):
             return False, rule.name
+    if policy.require_mention and mentioned and not policy.process_if:
+        return True, "explicit_mention"
     return False, "unmatched"
+
+
+def _narrow_bot_policy(policy: _BotPolicy) -> _BotPolicy:
+    """A dormant policy capped at the implied mention-only ceiling.
+
+    A `bot_policies` entry written while the bot was unlisted used to
+    activate *as written* the moment an approver allowed the bot from a
+    first-contact card (or `unlisted_bots: allow` admitted it): mode
+    `all` and `allow_commands: true` included, neither of which the
+    card mentioned -- its button promised "only when it tags me". The
+    operator may have written that policy for a bot they meant to list
+    later; a card click is not that listing. So until the bot is in
+    `allowed_senders`, its policy can only narrow the implied grant:
+    mention required, no commands, drop rules and process_if rules
+    still applied, drop/invalid still dropping.
+    """
+    if policy.mode in ("drop", "invalid"):
+        return replace(policy, allow_commands=False)
+    return replace(
+        policy,
+        mode="selective",
+        mentions_agent=True,
+        require_mention=True,
+        allow_commands=False,
+        audit_dropped_events=True,
+    )
 
 
 # How many queued jobs a bare-trigger listing shows before it summarises the
@@ -1869,8 +1929,11 @@ class SlackFrontend(Frontend):
         # id or name) from a DM (keyed by whoever is talking).
         self._channel_names: dict[int, str] = {}
         self._user_name_cache: dict[str, str] = {}  # slack user_id -> display name
-        # slack user_id -> live non-bot account (see _is_live_person)
-        self._human_user_cache: dict[str, bool] = {}
+        # slack user_id -> (live non-bot account, monotonic expiry)
+        # (see _is_live_person for the lifetimes)
+        self._human_user_cache: dict[str, tuple[bool, float]] = {}
+        # One warning per cap episode for first-contact cards.
+        self._bot_card_cap_warned = False
         self._account_senders: dict[int, str] = {}
         self._session_sender_ids: dict[int, str] = {}  # session -> slack user_id
         self._dm_channels: dict[str, str] = {}  # slack user_id -> im channel id
@@ -2155,12 +2218,21 @@ class SlackFrontend(Frontend):
         return {sid for sid in self._configured_senders() if sid.startswith("B")}
 
     def _implied_policy_applies(self, bot_id: str) -> bool:
-        """Whether a bot gets the mention-only policy for lack of its own."""
+        """Whether admission is by card/allow-mode, under the mention ceiling.
+
+        A listed bot is the operator's explicit trust and takes its
+        policy as written (or none); a bot admitted any other way --
+        a first-contact allow, or `unlisted_bots: allow` -- is capped
+        at mention-only, its own dormant policy narrowed to fit. An
+        approver's "ignore" is not overridden by allow mode.
+        """
+        if bot_id in self._listed_bot_ids():
+            return False
         if bot_id in self._bot_approvals.allowed():
             return True
         return (
             self._unlisted_bots_mode() == "allow"
-            and bot_id not in self._listed_bot_ids()
+            and self._bot_approvals.decision(bot_id) != bot_approvals.IGNORE
         )
 
     @property
@@ -2403,10 +2475,13 @@ class SlackFrontend(Frontend):
     def _bot_policy(self, bot_id: str) -> _BotPolicy | None:
         """Return the bot's optional policy, re-reading operator config live.
 
-        None only when the bot has no policy entry. A malformed table, or an
-        entry present but empty, is a restriction the operator tried to write
-        and got wrong, so it parses to the drop-everything invalid policy
-        rather than back into the unrestricted trusted-bot bypass.
+        None only when the bot has no policy entry and no implied one. A
+        malformed table, or an entry present but empty, is a restriction
+        the operator tried to write and got wrong, so it parses to the
+        drop-everything invalid policy rather than back into the
+        unrestricted trusted-bot bypass. A bot admitted by card or by
+        `unlisted_bots: allow` gets its own policy narrowed to the
+        mention-only ceiling (`_narrow_bot_policy`), never as written.
         """
         policies: object
         if self._pinned_bot_policies is not None:
@@ -2427,16 +2502,18 @@ class SlackFrontend(Frontend):
             return _INVALID_BOT_POLICY
         present = bot_id in policies
         raw = policies.get(bot_id)
-        if not present and self._implied_policy_applies(bot_id):
-            # Allowed from a card, or admitted by `unlisted_bots: allow`: reach
-            # the agent only by tagging it, unless the operator wrote a policy
-            # of their own, which wins.
+        narrow = self._implied_policy_applies(bot_id)
+        if not present and narrow:
+            # Allowed from a card, or admitted by `unlisted_bots: allow`:
+            # reach the agent only by tagging it.
             present, raw = True, bot_approvals.IMPLIED_POLICY
         # repr, not a hash: the block is a handful of keys, and an equal repr
         # means an equal parse. A miss costs one re-parse, never a wrong answer.
         # Presence rides along: absent and present-but-null both read as None,
-        # and only the first of those means "no policy".
-        canonical = repr((present, raw))
+        # and only the first of those means "no policy". Narrowing rides
+        # along too: listing the bot (or revoking its allow) changes the
+        # effective policy without changing the written one.
+        canonical = repr((present, raw, narrow))
         cached = self._bot_policy_cache.get(bot_id)
         if cached is not None and cached[0] == canonical:
             return cached[1]
@@ -2449,8 +2526,59 @@ class SlackFrontend(Frontend):
             policy: _BotPolicy | None = _INVALID_BOT_POLICY
         else:
             policy = _parse_bot_policy(bot_id, raw)
+        if policy is not None and narrow:
+            policy = _narrow_bot_policy(policy)
         self._bot_policy_cache[bot_id] = (canonical, policy)
         return policy
+
+    def _bot_policy_summary(self, bot_id: str) -> str:
+        """What allowing this bot would actually grant, for its card.
+
+        The dormant-policy half is the point: an approver must see that
+        config.yaml already names a policy for this bot, what it says,
+        and that Allow activates it only narrowed to mention-only --
+        the full policy takes effect if the operator lists the bot.
+        """
+        policies: object
+        if self._pinned_bot_policies is not None:
+            policies = self._pinned_bot_policies
+        else:
+            policies = settings.operator("slack").get("bot_policies", {})
+        scope = bot_approvals.DEFAULT_SCOPE
+        days = bot_approvals.approval_expiry_days()
+        if days:
+            scope += f" This allow would expire in {days} day(s)."
+        elif days is None:
+            scope += (
+                " slack.bot_approval_expiry_days is invalid, so allows "
+                "are not honoured until it is fixed."
+            )
+        if not isinstance(policies, Mapping):
+            return (
+                scope + " config.yaml's slack.bot_policies is not a mapping; "
+                "this bot's posts drop until that is fixed."
+            )
+        if bot_id not in policies:
+            return scope + " No bot_policies entry names this bot."
+        policy = _parse_bot_policy(bot_id, policies.get(bot_id))
+        if policy is None or policy.mode == "invalid":
+            return (
+                scope + " config.yaml has a bot_policies entry for this bot "
+                "that does not parse; its posts drop until it is fixed."
+            )
+        rules = ", ".join(
+            [f"process_if: {rule.name}" for rule in policy.process_if]
+            + [f"drop_before_ai: {rule.name}" for rule in policy.drop_before_ai]
+        )
+        return (
+            scope + f" config.yaml already has a bot_policies entry for this bot "
+            f"(mode: {policy.mode}, allow_commands: "
+            f"{str(policy.allow_commands).lower()}"
+            + (f", {rules}" if rules else "")
+            + "). Allow does NOT activate it as written: it is narrowed "
+            "to the mention-only ceiling above until the bot is listed "
+            "in slack.allowed_senders."
+        )
 
     def set_orchestrator(self, orchestrator: object) -> None:
         from claude_on_the_fly.orchestrator import Orchestrator
@@ -3184,7 +3312,11 @@ class SlackFrontend(Frontend):
         tags_us = f"<@{self._user_id}>" in str(event.get("text") or "")
         mode = self._unlisted_bots_mode()
         blocked = bool({bot_id, user_id} & self._blocked_senders)
-        if tags_us and mode == "allow" and not blocked:
+        # An approver's Ignore is a decision about this bot; allow mode
+        # is a default for bots nobody has decided about. The default
+        # must not resurrect a bot a person already refused.
+        ignored = self._bot_approvals.decision(bot_id) == bot_approvals.IGNORE
+        if tags_us and mode == "allow" and not blocked and not ignored:
             logger.info(
                 "slack: admitted unlisted bot %s (slack.unlisted_bots: allow)", bot_id
             )
@@ -3194,13 +3326,45 @@ class SlackFrontend(Frontend):
             await self._offer_bot_card(event, bot_id, user_id)
         return True
 
+    def _prune_bot_cards(self) -> None:
+        """Expire open cards past their TTL, freeing their bots' slots."""
+        now = time.monotonic()
+        expired = [
+            nonce
+            for nonce, card in self._bot_cards.items()
+            if now - card.created_at > BOT_CARD_TTL_SECONDS
+        ]
+        for nonce in expired:
+            card = self._bot_cards.pop(nonce)
+            if self._bot_card_by_bot.get(card.bot_id) == nonce:
+                self._bot_card_by_bot.pop(card.bot_id, None)
+            logger.info(
+                "slack: first-contact card for bot %s expired unanswered",
+                card.bot_id,
+            )
+        if len(self._bot_cards) < BOT_CARD_CAP:
+            self._bot_card_cap_warned = False
+
     def _bot_card_wanted(self, bot_id: str, user_id: str) -> bool:
         """Whether a tagging, unlisted bot should get a first-contact card.
 
         Not when one is already open for it, when an approver already
-        answered, or when the operator blocked or silenced it.
+        answered, when the operator blocked or silenced it, or when the
+        open-card cap is already reached.
         """
+        self._prune_bot_cards()
         if not bot_id or bot_id in self._bot_card_by_bot:
+            return False
+        if len(self._bot_cards) >= BOT_CARD_CAP:
+            if not self._bot_card_cap_warned:
+                self._bot_card_cap_warned = True
+                logger.warning(
+                    "slack: %d first-contact cards already open; not "
+                    "offering another for bot %s until one is answered "
+                    "or expires",
+                    len(self._bot_cards),
+                    bot_id,
+                )
             return False
         if {bot_id, user_id} & self._blocked_senders:
             return False
@@ -3273,7 +3437,13 @@ class SlackFrontend(Frontend):
         return await self._app.client.chat_postMessage(
             channel=alert,
             text=bot_approvals.card_headline(card),
-            blocks=bot_approvals.card_blocks(card, excerpt, permalink, nonce),
+            blocks=bot_approvals.card_blocks(
+                card,
+                excerpt,
+                permalink,
+                nonce,
+                scope=self._bot_policy_summary(card.bot_id),
+            ),
             unfurl_links=False,
             unfurl_media=False,
         )
@@ -3296,6 +3466,7 @@ class SlackFrontend(Frontend):
         if self._is_silent(approver):
             logger.info("slack: dropping bot card click from silent %s", approver)
             return None
+        self._prune_bot_cards()
         nonce = str(actions[0].get("value", ""))
         card = self._bot_cards.get(nonce)
         if card is None:
@@ -3321,9 +3492,24 @@ class SlackFrontend(Frontend):
         if click is None:
             return
         nonce, decision, approver = click
-        card = self._bot_cards.pop(nonce)
+        card = self._bot_cards[nonce]
+        # Record first, retire after: popping first meant a failed
+        # record (disk full, permissions) lost the approver's decision
+        # with the card already gone, and the bot asked again -- or,
+        # worse, the click looked answered. On failure the card stays
+        # open so the same click can be retried.
+        try:
+            self._bot_approvals.record(card, decision, approver)
+        except Exception as exc:
+            logger.error(
+                "slack: could not record the decision for bot %s (%s); "
+                "the card stays open",
+                card.bot_id,
+                exc,
+            )
+            return
+        self._bot_cards.pop(nonce, None)
         self._bot_card_by_bot.pop(card.bot_id, None)
-        self._bot_approvals.record(card, decision, approver)
         logger.info(
             "slack: bot %s %s by %s from its first-contact card",
             card.bot_id,
@@ -4601,6 +4787,11 @@ class SlackFrontend(Frontend):
             and subtype != "bot_message"
             and user_id
             and user_id != self._user_id
+            # A blocked bot does not come back as its user's personal
+            # app: the block names the B... id, and this path used to
+            # check only the human riding with it.
+            and bot_id not in self._blocked_senders
+            and user_id not in self._blocked_senders
             and await self._is_live_person(user_id)
         ):
             is_bot_post = False
@@ -6488,6 +6679,16 @@ class SlackFrontend(Frontend):
                 await self._download_file(url, dest, token)
                 lines.append(f"[File saved: {dest.relative_to(workspace)}]")
                 logger.info("saved file %s for session %s", dest.name, session_id)
+            except InboxQuotaExceeded as exc:
+                # The reservation fit; the install did not (the inbox
+                # filled, or the file is bigger than the headroom left).
+                # Same not-saved line as a refused reservation, or the
+                # agent never learns the file is missing.
+                release_inbox_placeholder(dest)
+                logger.warning(
+                    "file %s not saved for session %s: %s", name, session_id, exc
+                )
+                lines.append(inbox_full_line(name))
             except Exception as exc:
                 # inbox_path reserved dest with an empty placeholder; a
                 # failed download must not leave a phantom upload behind.
@@ -6663,12 +6864,17 @@ class SlackFrontend(Frontend):
     async def _is_live_person(self, user_id: str) -> bool:
         """True when `user_id` is an active account that is not a bot.
 
-        Cached on an answer only, so a failed lookup asks again next time and
-        never admits the post it was asked about.
+        Cached with a lifetime, never forever: this answer is
+        authorization state, and an account deactivated (or revealed
+        as a bot) after its first post must stop qualifying. A failed
+        lookup fails closed for the post that asked and is cached
+        briefly, so an outage does not turn every app post into a
+        fresh API call -- but only briefly, so recovery is prompt.
         """
+        now = time.monotonic()
         cached = self._human_user_cache.get(user_id)
-        if cached is not None:
-            return cached
+        if cached is not None and cached[1] > now:
+            return cached[0]
         try:
             info = await self._app.client.users_info(user=user_id)
             user = info["user"]
@@ -6678,9 +6884,14 @@ class SlackFrontend(Frontend):
                 user_id,
                 exc,
             )
+            self._human_user_cache[user_id] = (
+                False,
+                now + LIVE_PERSON_FAILURE_TTL_SECONDS,
+            )
             return False
         live = not user.get("is_bot") and not user.get("deleted")
-        self._human_user_cache[user_id] = live
+        ttl = LIVE_PERSON_TTL_SECONDS if live else LIVE_PERSON_NEGATIVE_TTL_SECONDS
+        self._human_user_cache[user_id] = (live, now + ttl)
         return live
 
     async def _identify_session(

@@ -311,7 +311,8 @@ def test_retention_inbox_file_cap_and_nested_bulk(tmp_path):
     top = workspace / "inbox" / "top.bin"
     top.write_bytes(b"y" * 4)
     _age(top, 1)
-    assert workspace_retention.sweep(tmp_path, 30, apply=True, inbox_max_files=1) == (
+    # Cap 2, target 1 after headroom: the oldest goes.
+    assert workspace_retention.sweep(tmp_path, 30, apply=True, inbox_max_files=2) == (
         1,
         4,
     )
@@ -319,13 +320,19 @@ def test_retention_inbox_file_cap_and_nested_bulk(tmp_path):
     assert top.exists()
 
 
-def test_retention_inbox_symlink_and_hardlink_untouched(tmp_path):
+def test_retention_inbox_link_names_age_out_but_targets_do_not(tmp_path):
+    # A link name inside the inbox is planted bulk: it ages out like an
+    # upload, or enough planted links fill the inbox past reclaiming.
+    # Unlinking the name never touches the target.
     workspace = _workspace(tmp_path)
     outside = tmp_path / "outside.txt"
     outside.write_bytes(b"outside")
     _age(outside, 40)
     (workspace / "inbox" / "link.txt").symlink_to(outside)
+    when = time.time() - 40 * 86400
+    os.utime(workspace / "inbox" / "link.txt", (when, when), follow_symlinks=False)
     os.link(outside, workspace / "inbox" / "hard.txt")
-    assert workspace_retention.sweep(tmp_path, 30, apply=True) == (0, 0)
-    assert outside.exists()
-    assert (workspace / "inbox" / "link.txt").is_symlink()
+    assert workspace_retention.sweep(tmp_path, 30, apply=True) == (2, 7)
+    assert outside.read_bytes() == b"outside"
+    assert not (workspace / "inbox" / "link.txt").is_symlink()
+    assert not (workspace / "inbox" / "hard.txt").exists()

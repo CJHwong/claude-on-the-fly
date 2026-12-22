@@ -27,9 +27,11 @@ which is what lets both platforms' branches be tested on either OS.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import os
+import secrets
 import stat
 import subprocess
 import sys
@@ -234,6 +236,62 @@ class Placeholders(NamedTuple):
         return self.json if target.suffix == ".json" else self.empty
 
 
+def _publish_placeholder(
+    dest: Path, content: bytes, mode: int, *, replace_wrong: bool = False
+) -> bool:
+    """Publish `content` at `dest` atomically. Whether this call created it.
+
+    Written to a unique temp in the same directory and hard-linked into
+    place: a concurrent loser either finds nothing or the complete
+    file, never the empty intermediate the old create-then-write left
+    visible -- which the loser then mounted as an empty `.mcp.json` or
+    a readable mask. The mode is set on the temp before linking, so
+    `unreadable` is never briefly readable either.
+
+    An existing file is left alone unless `replace_wrong` and its size
+    or mode is not the placeholder's (a truncated leftover from before
+    atomic publish, repaired by rename so readers still see a complete
+    file either way).
+    """
+    for _attempt in range(3):
+        staging = dest.with_name(
+            f".cotf-placeholder-{os.getpid()}-{secrets.token_hex(6)}"
+        )
+        try:
+            fd = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fchmod(handle.fileno(), mode)
+            try:
+                os.link(staging, dest)
+                return True
+            except FileExistsError:
+                if not replace_wrong:
+                    return False
+                try:
+                    info = dest.lstat()
+                except FileNotFoundError:
+                    continue
+                # Repair only a truncated leftover or a mask left
+                # readable; anything else is the operator's file and
+                # prepare stays idempotent over it.
+                if stat.S_ISREG(info.st_mode) and not (
+                    info.st_size < len(content)
+                    or (mode == 0 and stat.S_IMODE(info.st_mode) != 0)
+                ):
+                    return False
+                os.replace(staging, dest)
+                return True
+        finally:
+            with contextlib.suppress(OSError):
+                staging.unlink()
+    raise OSError(f"sandbox: could not publish placeholder {dest}")
+
+
 def prepare_placeholders(root: Path) -> Placeholders:
     """Create the stand-ins. Idempotent.
 
@@ -244,18 +302,14 @@ def prepare_placeholders(root: Path) -> Placeholders:
     root.mkdir(parents=True, exist_ok=True)
     empty, empty_json, directory = root / "empty", root / "empty.json", root / "empty.d"
     unreadable = root / "unreadable"
-    if not empty.exists():
-        empty.write_text("")
-    if not empty_json.exists():
-        empty_json.write_text("{}\n")
-    if not unreadable.exists():
-        # Mode 000, so a read of anything masked with it fails with EACCES rather
-        # than succeeding and returning nothing. "You may read it, it is simply
-        # blank" is not the promise; the macOS side refuses outright and this has
-        # to as well. It also makes a masked socket un-connectable, since it is no
-        # longer a socket.
-        unreadable.write_text("")
-        unreadable.chmod(0o000)
+    _publish_placeholder(empty, b"", 0o644, replace_wrong=True)
+    _publish_placeholder(empty_json, b"{}\n", 0o644, replace_wrong=True)
+    # Mode 000, so a read of anything masked with it fails with EACCES rather
+    # than succeeding and returning nothing. "You may read it, it is simply
+    # blank" is not the promise; the macOS side refuses outright and this has
+    # to as well. It also makes a masked socket un-connectable, since it is no
+    # longer a socket.
+    _publish_placeholder(unreadable, b"", 0o000, replace_wrong=True)
     directory.mkdir(exist_ok=True)
     return Placeholders(empty, empty_json, directory, unreadable)
 
@@ -467,24 +521,21 @@ def ensure_write_deny_targets(
                         "replaced during materialisation; refusing."
                     ) from None
         else:
-            # O_EXCL|O_NOFOLLOW: the symlink check above and the create
-            # are two steps; a link planted between them must not be
-            # followed into a write outside the workspace.
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            flags |= getattr(os, "O_NOFOLLOW", 0)
-            try:
-                fd = os.open(target, flags, 0o644)
-            except FileExistsError:
-                # A concurrent wrap of this workspace made it first. Its
-                # regular file is what this one was making; a link is a swap.
+            # Published by temp+link, so a concurrent wrap of this
+            # workspace finds either nothing or the complete placeholder
+            # -- never the empty file the old create-then-write exposed
+            # between the two steps, which it then mounted as-is. The
+            # temp name is unique and the link does not follow a symlink
+            # planted at the target: link onto an existing name fails,
+            # and a link there is a swap, refused below.
+            made = _publish_placeholder(target, source.read_bytes(), 0o644)
+            if not made:
                 if target.is_symlink() or not target.is_file():
                     raise ValueError(
                         f"sandbox: write-deny target {target} was "
                         "replaced during materialisation; refusing."
-                    ) from None
+                    )
                 continue
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(source.read_text())
         created.append(target)
     if created:
         logger.info(

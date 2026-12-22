@@ -374,7 +374,14 @@ def inbox_full_line(name: str) -> str:
     still reaches the agent and the agent can tell the sender why the file
     is missing. Dropping the whole message lost the sender's text too.
     """
-    return f"[File not saved: {name} (this conversation's inbox is full)]"
+    # The name is sender-chosen and this line lands in the prompt where a
+    # "[File saved: ...]" line would: normalise it exactly as the saved
+    # path is normalised, or a name carrying brackets/newlines forges
+    # prompt structure (a fake saved line, a fake instruction).
+    return (
+        f"[File not saved: {normalize_attachment_name(name)} "
+        "(this conversation's inbox is full)]"
+    )
 
 
 class InboxUsage(NamedTuple):
@@ -463,9 +470,20 @@ def _inbox_usage_fd(inbox_fd: int) -> InboxUsage:
                             except OSError:
                                 files += 1
                             continue
+                        if not stat.S_ISREG(info.st_mode):
+                            # A symlink (or fifo/socket/device) an agent
+                            # planted in its own inbox is not upload bulk:
+                            # counting it let a thousand links fill the
+                            # file cap while retention -- which never
+                            # removed links -- could not reclaim a slot,
+                            # so every later upload was refused forever.
+                            # Retention evicts the link names themselves
+                            # (see workspace_retention); the quota counts
+                            # only regular files, hard links included,
+                            # whose content is real bulk.
+                            continue
                         files += 1
-                        if stat.S_ISREG(info.st_mode):
-                            total += info.st_size
+                        total += info.st_size
                         if files > MAX_INBOX_FILES or total > MAX_INBOX_BYTES:
                             return InboxUsage(files, total)
             finally:
