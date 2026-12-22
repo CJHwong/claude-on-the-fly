@@ -656,7 +656,7 @@ refusing a read you are actually permitted to make costs the user real work.
 - Reading: {reads}
 - Writing: {writes} Writes elsewhere fail.
 - Network: {net} Your model/API access is already routed through the broker via \
-*_BASE_URL, so it works without any key from you.
+*_BASE_URL, so it works without any key from you.{git_note}
 
 Attempt an operation you believe is in scope rather than declining in advance. \
 If policy blocks it you get a clear error and can report that; declining without \
@@ -1503,7 +1503,7 @@ def _curated_env() -> dict[str, str] | None:
     if mode() == "jail":
         from claude_on_the_fly import git_route
 
-        env.update(git_route.git_environment(env))
+        env.update(git_route.git_environment(env, shim_dir()))
     claude_token = (
         None
         if sandbox_routes.is_shell() or sandbox_routes.profile()
@@ -2196,7 +2196,7 @@ def agent_guidance(workspace: Path | None = None) -> str:
     # Deferred like shim_dir(): agent imports this module, so a top-level import
     # of DATA_DIR would be a cycle. commands is deferred for the same reason, one
     # hop further out (commands -> settings -> agent -> sandbox).
-    from claude_on_the_fly import commands
+    from claude_on_the_fly import commands, git_route
     from claude_on_the_fly.agent import MEMORY_DIR
 
     shimmed = commands.shimmed_names()
@@ -2206,6 +2206,8 @@ def agent_guidance(workspace: Path | None = None) -> str:
         if shimmed
         else "No credentialed CLI is brokered in this deployment."
     )
+    # A named profile gets only the routes it lists, and git is not one.
+    git_note = "" if sandbox_routes.profile() else git_route.guidance()
 
     linux = _platform().startswith("linux")
     granted = _extra_write_paths(cap=None) if linux else _extra_write_paths()
@@ -2268,6 +2270,7 @@ def agent_guidance(workspace: Path | None = None) -> str:
         reads=reads,
         writes=writes,
         net=net,
+        git_note=git_note,
         brokered=brokered,
         errors=_LINUX_ERRORS if linux else _MACOS_ERRORS,
         keychain=_LINUX_KEYCHAIN if linux else _MACOS_KEYCHAIN,

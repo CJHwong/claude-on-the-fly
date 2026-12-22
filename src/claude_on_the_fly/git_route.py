@@ -14,9 +14,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import os
 import re
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from claude_on_the_fly import settings
@@ -40,6 +43,32 @@ _REMOTE_FORMS = (
 
 # A full clone of a large repository passes the broker's default response limit.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024 * 1024
+
+# Files the jail refuses to write or read anywhere in a workspace, because the
+# operator's own tools load them later, outside the jail. git fails a whole
+# checkout on one of them, so a new clone leaves them out. They stay in the index:
+# status is clean and a commit keeps them. A test checks this against the jail.
+_CLONE_SKIPS = (
+    # The macOS dotenv rule matches ".env" anywhere in a name: `default.env.json` too.
+    "*.env*",
+    ".mcp.json",
+    ".pre-commit-config.yaml",
+    ".pre-commit-config.yml",
+    ".bashrc",
+    ".zshrc",
+    ".gitconfig",
+    ".vscode",
+    ".idea",
+    ".codex",
+    "**/.agents/skills",
+    "**/.claude/settings*.json",
+    "**/.claude/skills",
+    "**/.claude/agents",
+    "**/.claude/commands",
+)
+_CLONE_PATTERNS = "".join(["/*\n", *(f"!{name}\n" for name in _CLONE_SKIPS)])
+# Hidden, so the shim sweep leaves it alone.
+_TEMPLATE_NAME = ".git-template"
 
 _LOGIN_SECONDS = 300.0
 _COMMAND_SECONDS = 20.0
@@ -151,19 +180,59 @@ def routes() -> list[Route]:
     ]
 
 
-def git_environment(env: Mapping[str, str]) -> dict[str, str]:
+def _clone_template(readable: Path) -> Path:
+    """The template new clones start from, written when absent or out of date."""
+    template = readable / _TEMPLATE_NAME
+    patterns = template / "info" / "sparse-checkout"
+    if patterns.is_file() and patterns.read_text() == _CLONE_PATTERNS:
+        return template
+    patterns.parent.mkdir(parents=True, exist_ok=True)
+    # Renamed into place: another daemon's turn may be cloning from it now.
+    handle, written = tempfile.mkstemp(dir=patterns.parent)
+    with os.fdopen(handle, "w") as output:
+        output.write(_CLONE_PATTERNS)
+    os.replace(written, patterns)
+    return template
+
+
+def git_environment(env: Mapping[str, str], readable: Path) -> dict[str, str]:
     """git settings that send GitHub remotes to the broker URL in `env`.
 
     Environment config leaves the user's git files alone and ends with the turn.
     A clone still records the GitHub address, because git stores the original.
+    `readable` is a directory the jail can read and cannot write.
     """
     url = env.get(BASE_URL_ENV)
     if not url:
         return {}
-    settings_env = {"GIT_CONFIG_COUNT": str(len(_REMOTE_FORMS))}
-    for index, form in enumerate(_REMOTE_FORMS):
-        settings_env[f"GIT_CONFIG_KEY_{index}"] = f"url.{url.rstrip('/')}/.insteadOf"
-        settings_env[f"GIT_CONFIG_VALUE_{index}"] = form
+    entries = [(f"url.{url.rstrip('/')}/.insteadOf", form) for form in _REMOTE_FORMS]
+    entries += [
+        ("init.templateDir", str(_clone_template(readable))),
+        # No effect in a repository without a sparse-checkout file.
+        ("core.sparseCheckout", "true"),
+        # Tracking is written to .git/config, which the jail protects.
+        ("branch.autoSetupMerge", "false"),
+    ]
+    settings_env = {"GIT_CONFIG_COUNT": str(len(entries))}
+    for index, (key, value) in enumerate(entries):
+        settings_env[f"GIT_CONFIG_KEY_{index}"] = key
+        settings_env[f"GIT_CONFIG_VALUE_{index}"] = value
     # A refusal must be an error, not a password prompt nobody can answer.
     settings_env["GIT_TERMINAL_PROMPT"] = "0"
     return settings_env
+
+
+def guidance() -> str:
+    """What a jailed agent needs to know about git, or "" without the route."""
+    allowed = owners()
+    if not allowed:
+        return ""
+    return (
+        "\n- git works with GitHub repositories of these owners: "
+        f"{', '.join(sorted(allowed))}. Use plain `git clone`, `fetch` and `push` "
+        "with the normal github.com address; no login is needed. A new clone "
+        "leaves out files the sandbox protects, such as `.pre-commit-config.yaml`, "
+        "`.env*` and `.claude/skills`. They are not deleted: read one with "
+        "`git show HEAD:<path>`. Name the branch when you push or pull "
+        "(`git push origin <branch>`), because upstream tracking cannot be saved."
+    )

@@ -555,5 +555,11 @@ repository it runs in, which the agent controls.
 - git learns the address from `GIT_CONFIG_*` environment entries
   (`url.<broker>.insteadOf`), set for jailed turns only. git prints the rewritten address
   on push, so the turn's capability can appear in a transcript. It dies with the turn.
+- New clones start from `shims/.git-template`, whose sparse-checkout file leaves out the
+  paths the jail refuses to write (`git_route._CLONE_SKIPS`). Without it, one such file
+  fails the checkout. The jail rule stays: those files run later, outside the jail. A path
+  added to `sandbox._PROJECT_WRITE_DENIES` must be added there too; a test compares them.
+- git compresses a request over 1 KB. aiohttp unpacks it before the broker reads it, so
+  the broker drops the `Content-Encoding` label. That applies to every route.
 - A redirect from GitHub (a renamed repository) goes back to git as is, and the jail blocks
   the address it names.

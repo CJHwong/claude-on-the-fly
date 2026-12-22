@@ -70,6 +70,10 @@ _HOP_BY_HOP = frozenset(
     }
 )
 
+# The request encodings aiohttp unpacks before the body is read here. Forwarding the
+# label with an unpacked body makes the upstream refuse it (GitHub answers 400).
+_UNPACKED_ENCODINGS = frozenset({"gzip", "deflate", "br", "zstd"})
+
 # Non-public literal ranges live in egress._NON_PUBLIC_NETS and are shared
 # via blocked_host below, so the broker and the CONNECT proxy cannot drift
 # apart on CGNAT/NAT64/reserved space. Routes are operator-controlled, so
@@ -607,6 +611,10 @@ def _forward_request_headers(
         if key.lower() not in _HOP_BY_HOP
         and key.lower() not in _STRIP_REQUEST_HEADERS
         and key.lower() not in replaced
+        and not (
+            key.lower() == "content-encoding"
+            and value.strip().lower() in _UNPACKED_ENCODINGS
+        )
     }
     # Names only, never values. A stripped auth header means the agent sent a
     # credential of its own, which is either a misconfigured SDK or a key an

@@ -95,7 +95,76 @@ async def test_the_in_process_broker_hosts_the_route(monkeypatch):
 
 
 def test_git_environment_is_empty_without_a_route():
-    assert git_route.git_environment({}) == {}
+    assert git_route.git_environment({}, Path("/nonexistent")) == {}
+
+
+def test_the_agent_is_told_about_git_only_when_it_works(monkeypatch, tmp_path):
+    monkeypatch.setattr(sandbox, "mode", lambda: "jail")
+    monkeypatch.delenv(git_route.OWNERS_SETTING, raising=False)
+    assert "git works with" not in sandbox.agent_guidance(tmp_path)
+    monkeypatch.setenv(git_route.OWNERS_SETTING, "acme")
+    assert "of these owners: acme." in sandbox.agent_guidance(tmp_path)
+    monkeypatch.setattr(sandbox.sandbox_routes, "profile", lambda: object())
+    assert "git works with" not in sandbox.agent_guidance(tmp_path)
+
+
+def test_the_template_is_rewritten_only_when_it_changed(tmp_path):
+    env = {git_route.BASE_URL_ENV: "http://127.0.0.1:1/x"}
+    git_route.git_environment(env, tmp_path)
+    patterns = tmp_path / ".git-template/info/sparse-checkout"
+    first = patterns.stat().st_ino
+    git_route.git_environment(env, tmp_path)
+    assert patterns.stat().st_ino == first
+    patterns.write_text("old")
+    git_route.git_environment(env, tmp_path)
+    assert patterns.read_text() == git_route._CLONE_PATTERNS
+    assert [entry.name for entry in patterns.parent.iterdir()] == ["sparse-checkout"]
+
+
+async def test_a_clone_leaves_out_every_file_the_jail_protects(tmp_path):
+    protected = [
+        name for name in sandbox._PROJECT_WRITE_DENIES if not name.startswith(".git/")
+    ]
+    origin = tmp_path / "origin"
+    for name in protected:
+        inside = "/file" if name in sandbox._PROJECT_WRITE_DENY_DIRS else ""
+        for path in (origin / f"{name}{inside}", origin / f"deep/er/{name}{inside}"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+    (origin / "deep/default.env.json").write_text("x")
+    kept = {"README.md", ".claude/rules/r.md", "deep/er/a.py", ".gitignore"}
+    for name in kept:
+        (origin / name).parent.mkdir(parents=True, exist_ok=True)
+        (origin / name).write_text("x")
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        **{f"GIT_{who}_NAME": "t" for who in ("AUTHOR", "COMMITTER")},
+        **{f"GIT_{who}_EMAIL": "t@example.com" for who in ("AUTHOR", "COMMITTER")},
+    }
+    await git(origin, env, "init", "-q")
+    await git(origin, env, "add", "-Af")
+    await git(origin, env, "commit", "-qm", "all")
+    await git(origin, env, "branch", "other")
+    url = {git_route.BASE_URL_ENV: "http://127.0.0.1:1/x"}
+    env |= git_route.git_environment(url, tmp_path / "shims")
+    code, output = await git(tmp_path, env, "clone", "-q", str(origin), "copy")
+    assert code == 0, output
+    copy = tmp_path / "copy"
+    found = {
+        str(path.relative_to(copy))
+        for path in copy.rglob("*")
+        if path.is_file() and ".git" not in path.relative_to(copy).parts
+    }
+    assert found == kept
+    assert await git(copy, env, "status", "--short") == (0, "")
+    assert await git(copy, env, "show", "HEAD:.pre-commit-config.yaml") == (0, "x")
+    # Switching to a remote branch must not need .git/config.
+    before = (copy / ".git/config").read_text()
+    code, output = await git(copy, env, "switch", "other")
+    assert code == 0, output
+    assert (copy / ".git/config").read_text() == before
 
 
 @pytest.mark.parametrize(("mode", "present"), [("jail", True), ("env", False)])
@@ -167,6 +236,7 @@ def git_server(root: Path, seen: list[str]) -> web.Application:
 
     async def handle(request: web.Request) -> web.Response:
         seen.append(f"{request.method} {request.path}")
+        encoding = request.headers.get("Content-Encoding", "")
         if request.headers.get("Authorization") != basic("host-login")["Authorization"]:
             return web.Response(status=401)
         body = await request.read()
@@ -185,7 +255,7 @@ def git_server(root: Path, seen: list[str]) -> web.Application:
                 "QUERY_STRING": request.query_string,
                 "CONTENT_TYPE": request.headers.get("Content-Type", ""),
                 "CONTENT_LENGTH": str(len(body)),
-                "HTTP_CONTENT_ENCODING": request.headers.get("Content-Encoding", ""),
+                "HTTP_CONTENT_ENCODING": encoding,
                 "HTTP_GIT_PROTOCOL": request.headers.get("Git-Protocol", ""),
             },
         )
@@ -222,7 +292,8 @@ async def test_real_git_clones_and_pushes_through_the_broker(tmp_path):
             ["git", "init", "-q", "--bare", "-b", "main", root / owner / "app.git"],
             check=True,
         )
-    runner = web.AppRunner(git_server(root, seen))
+    # Bodies as sent: a server that unpacked them would hide a wrong label.
+    runner = web.AppRunner(git_server(root, seen), auto_decompress=False)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", 0).start()
     route = Route(
@@ -244,7 +315,7 @@ async def test_real_git_clones_and_pushes_through_the_broker(tmp_path):
         "GIT_CONFIG_NOSYSTEM": "1",
         **{f"GIT_{who}_NAME": "t" for who in ("AUTHOR", "COMMITTER")},
         **{f"GIT_{who}_EMAIL": "t@example.com" for who in ("AUTHOR", "COMMITTER")},
-        **git_route.git_environment(served.base_url_env()),
+        **git_route.git_environment(served.base_url_env(), tmp_path / "shims"),
     }
     try:
         code, output = await git(
@@ -257,6 +328,13 @@ async def test_real_git_clones_and_pushes_through_the_broker(tmp_path):
         await git(one, env, "add", ".")
         await git(one, env, "commit", "-qm", "first")
         code, output = await git(one, env, "push", "origin", "HEAD:main")
+        assert code == 0, output
+
+        # git compresses a request over 1 KB, which this many branches produces.
+        for number in range(60):
+            await git(one, env, "commit", "-q", "--allow-empty", "-m", "more")
+            await git(one, env, "branch", f"b{number}")
+        code, output = await git(one, env, "push", "-q", "origin", "--all")
         assert code == 0, output
 
         code, output = await git(
