@@ -1500,6 +1500,10 @@ def _curated_env() -> dict[str, str] | None:
     # shadows the CLI's stored credential, so setting it on a turn that can reach
     # the keychain would change how an unjailed turn authenticates for no reason.
     env = _account_env(env)
+    if mode() == "jail":
+        from claude_on_the_fly import git_route
+
+        env.update(git_route.git_environment(env))
     claude_token = (
         None
         if sandbox_routes.is_shell() or sandbox_routes.profile()

@@ -53,6 +53,7 @@ migration window. See the [`security` reference](config-yaml.md#security).
 | `slack.job_command` | Slack daemon | Trigger and producer queue are constructed together |
 | `jobs.queue_kind` | Slack and jobs daemons | Producer and worker must use the same adapter |
 | `broker.privsep` | Chat and jobs daemons | Decides whether credentials live in `cotf-brokerd` or in the frontend process; brokers are constructed once either way |
+| `broker.git_owners` | Chat and jobs daemons | Decides whether the git route exists; routes are built once at startup |
 
 The chat frontend reports changes represented by `settings.RESTART_REQUIRED` on the
 next turn. The jobs worker cannot post that notice; restart it explicitly after editing

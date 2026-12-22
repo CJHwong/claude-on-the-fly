@@ -27,6 +27,7 @@ src/claude_on_the_fly/
   codex_auth.py        # ChatGPT-login broker route; codex_state.py: per-workspace homes
   broker.py            # Loopback credential broker (keeps API keys out of the agent)
   brokerd.py           # Privsep broker process (default): credentials/commands/grants
+  git_route.py         # Broker route for git over HTTPS from inside the jail
   egress.py            # CONNECT proxy gating outbound HTTPS by destination host
   commands.py          # Runs credentialed CLIs outside the sandbox via PATH shims
   approvals.py         # Runtime permission grants (ask the operator, then widen)

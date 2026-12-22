@@ -2561,11 +2561,12 @@ def _hosted_routes(
     the key can live only here. Extra route specs name a credential
     source (env var or keychain service), never a value.
     """
-    from claude_on_the_fly import broker
+    from claude_on_the_fly import broker, git_route
 
     routes: list[Any] = []
     if keychain:
         routes.extend(broker.routes_from_keychain(broker.DEFAULT_ROUTES))
+        routes.extend(git_route.routes())
     prefixes = {route.prefix for route in routes}
     # keychain=False means "codex login only" (sandbox off): env-key
     # provider routes stay out for the same reason keychain ones do.

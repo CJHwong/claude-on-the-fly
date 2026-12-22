@@ -287,6 +287,7 @@ FIELDS: dict[str, Field] = {
     "sandbox.strict_namespaces": Field("COTF_SANDBOX_STRICT_NAMESPACES"),
     "broker.scope_enforce": Field("COTF_BROKER_ROUTE_SCOPE"),
     "broker.privsep": Field("COTF_BROKER_PRIVSEP"),
+    "broker.git_owners": Field("COTF_BROKER_GIT_OWNERS", sep=","),
     "policy.mode": Field("COTF_POLICY_MODE"),
 }
 
@@ -489,6 +490,8 @@ RESTART_REQUIRED = (
     # Decides whether credentials live in brokerd or in this process;
     # the brokers are constructed once at startup either way.
     "broker.privsep",
+    # Decides whether the git route exists; routes are built once at startup.
+    "broker.git_owners",
 )
 
 
