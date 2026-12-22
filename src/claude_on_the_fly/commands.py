@@ -142,6 +142,9 @@ class ShimmedTool:
         uses it; the readback check keeps reading every flag both ways, so a
         boolean flag listed here by mistake cannot open a readback. Empty by
         default.
+    :param neutral_cwd: run the tool in `/` instead of the session workspace,
+        from `cwd: neutral`. For a CLI that obeys a settings file in the current
+        folder: the agent can write one there, and nothing it writes lands in `/`.
     """
 
     name: str
@@ -154,6 +157,7 @@ class ShimmedTool:
     allow_paths: frozenset[str] = frozenset()
     boolean_flags: frozenset[str] = frozenset()
     value_flags: frozenset[str] = frozenset()
+    neutral_cwd: bool = False
 
 
 def _tool_from_entry(entry: dict[str, Any]) -> ShimmedTool:
@@ -174,6 +178,7 @@ def _tool_from_entry(entry: dict[str, Any]) -> ShimmedTool:
         "allow_paths",
         "boolean_flags",
         "value_flags",
+        "cwd",
     }
     if unknown:
         raise ValueError(
@@ -217,6 +222,8 @@ def _tool_from_entry(entry: dict[str, Any]) -> ShimmedTool:
         raise ValueError(
             f"{name}: {', '.join(both)} listed in both boolean_flags and value_flags"
         )
+    if (folder := entry.get("cwd", "workspace")) not in ("workspace", "neutral"):
+        raise ValueError(f"{name}.cwd must be workspace or neutral, got {folder!r}")
     allow_read_only = words(entry.get("allow_read_only"), "allow_read_only")
     return ShimmedTool(
         name=name,
@@ -229,6 +236,7 @@ def _tool_from_entry(entry: dict[str, Any]) -> ShimmedTool:
         allow_paths=names(entry.get("allow_paths"), "allow_paths"),
         boolean_flags=boolean_flags,
         value_flags=value_flags,
+        neutral_cwd=folder == "neutral",
     )
 
 
@@ -1110,6 +1118,37 @@ def _unsafe_path_argument(
     return None
 
 
+def unsafe_tool_path(
+    tool: ShimmedTool, argv: list[str], cwd: str, allow_roots: Iterable[Path]
+) -> str | None:
+    """`_unsafe_path_argument`, plus the reading a `cwd: neutral` tool needs.
+
+    Such a tool resolves a relative argument from `/`, not from the workspace the
+    first check judged it against, so `etc/passwd` would pass and then name the
+    host's file. An argument whose first part exists in `/` is refused. Only root
+    can add an entry there, so the answer cannot change before the tool opens it.
+    """
+    unsafe = _unsafe_path_argument(argv, cwd, allow_roots)
+    if unsafe is not None or not tool.neutral_cwd:
+        return unsafe
+    return next((item for item in argv if _names_a_root_entry(item)), None)
+
+
+def _names_a_root_entry(item: str) -> bool:
+    relative = (
+        Path(candidate).parts
+        for candidate in _path_candidates(item)
+        if candidate and not candidate.startswith(("/", "~"))
+    )
+    # No parts at all is the path ".", which is `/` itself.
+    return any(not parts or os.path.lexists("/" + parts[0]) for parts in relative)
+
+
+def run_folder(tool: ShimmedTool, cwd: str) -> str:
+    """The folder the real binary starts in."""
+    return "/" if tool.neutral_cwd else cwd
+
+
 def _within_any(candidate: str, allow_roots: Iterable[Path]) -> bool:
     """Whether an absolute candidate resolves inside one of the allowed roots.
 
@@ -1682,7 +1721,7 @@ class CommandBroker:
         roots = allowed_roots(tool)
         if workspace is not None:
             roots.append(Path(cwd))
-        unsafe_path = _unsafe_path_argument(argv, cwd, roots)
+        unsafe_path = unsafe_tool_path(tool, argv, cwd, roots)
         if unsafe_path is not None:
             logger.warning(
                 "commands: REFUSE %s %s (absolute or escaping path argument)",
@@ -1749,7 +1788,7 @@ class CommandBroker:
         # for the residual window this cannot close.
         if (
             not cwd_unchanged(cwd, pinned_cwd)
-            or _unsafe_path_argument(argv, cwd, roots) is not None
+            or unsafe_tool_path(tool, argv, cwd, roots) is not None
         ):
             logger.warning(
                 "commands: REFUSE %s (cwd or path argument changed under the broker)",
@@ -1872,7 +1911,7 @@ class CommandBroker:
             proc = await asyncio.create_subprocess_exec(
                 binary,
                 *argv,
-                cwd=cwd,
+                cwd=run_folder(tool, cwd),
                 env=subprocess_env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,

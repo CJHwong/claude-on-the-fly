@@ -444,3 +444,14 @@ def test_a_raw_line_separator_in_a_record_does_not_hide_its_tool_use(tmp_path):
     assert [(name, tool_input["command"]) for _cwd, name, tool_input in uses] == [
         ("Bash", "echo 'a\u2028b' > out.md")
     ]
+
+
+def test_the_verdict_reads_a_neutral_tools_paths_from_the_root(audit, tmp_path):
+    from claude_on_the_fly.commands import ShimmedTool
+
+    tools = [
+        ShimmedTool("t", allow=(("go",),), neutral_cwd=neutral) for neutral in (0, 1)
+    ]
+    verdicts = [audit.verdict(tool, ["go", "etc/passwd"], tmp_path) for tool in tools]
+    assert verdicts[0] == "allowed"
+    assert verdicts[1] != "allowed"

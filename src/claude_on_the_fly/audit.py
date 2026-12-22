@@ -278,7 +278,7 @@ def verdict(tool: Any, args: list[str], cwd: Path | str) -> str:
     if commands.refuses_readback(tool, args):
         return "credential readback"
     roots = [*commands.allowed_roots(tool), Path(cwd)]
-    if commands._unsafe_path_argument(args, str(cwd), roots) is not None:
+    if commands.unsafe_tool_path(tool, args, str(cwd), roots) is not None:
         return "path argument"
     return "allowed"
 

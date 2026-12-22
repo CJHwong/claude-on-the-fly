@@ -1059,7 +1059,7 @@ class Brokerd:
         path_roots = commands.allowed_roots(tool)
         if workspace is not None:
             path_roots.append(cwd)
-        if commands._unsafe_path_argument(argv, str(cwd), path_roots) is not None:
+        if commands.unsafe_tool_path(tool, argv, str(cwd), path_roots) is not None:
             logger.warning(
                 "brokerd: REFUSE command_run %s (unsafe path argument, uid=%s)",
                 name,
@@ -1123,7 +1123,7 @@ class Brokerd:
         # Final revalidation immediately before exec (TOCTOU), mirroring
         # the frontend: pinned cwd inode + path arguments still clean.
         if not commands.cwd_unchanged(str(cwd), pinned_cwd) or (
-            commands._unsafe_path_argument(argv, str(cwd), path_roots) is not None
+            commands.unsafe_tool_path(tool, argv, str(cwd), path_roots) is not None
         ):
             logger.warning(
                 "brokerd: REFUSE command_run %s (cwd/path changed, uid=%s)",
@@ -1159,7 +1159,7 @@ class Brokerd:
         try:
             rc, out, err, truncated, timed_out = _run_capped(
                 [binary, *argv],
-                cwd=str(cwd),
+                cwd=commands.run_folder(tool, str(cwd)),
                 env=env,
                 stdin_data=str(args.get("stdin") or "").encode(),
                 timeout=timeout,
@@ -2213,6 +2213,7 @@ def _serialize_tools(tools: Sequence[Any]) -> list[dict[str, Any]]:
             "allow_paths": sorted(tool.allow_paths),
             "boolean_flags": sorted(tool.boolean_flags),
             "value_flags": sorted(tool.value_flags),
+            "neutral_cwd": tool.neutral_cwd,
         }
         for tool in tools
     ]
@@ -2245,6 +2246,7 @@ def _tools_from_serialized(entries: Sequence[Mapping[str, Any]]) -> tuple[Any, .
                 allow_paths=frozenset(entry.get("allow_paths") or ()),
                 boolean_flags=frozenset(entry.get("boolean_flags") or ()),
                 value_flags=frozenset(entry.get("value_flags") or ()),
+                neutral_cwd=bool(entry.get("neutral_cwd")),
             )
         )
     return tuple(tools)

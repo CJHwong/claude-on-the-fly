@@ -170,6 +170,12 @@ commands:
   #                     flag listed here hides the next word from the allowlist.
   #                     The readback check ignores this list.
   #
+  #   cwd               `neutral` starts the CLI in `/` instead of the agent's
+  #                     workspace. Use it for a CLI that obeys a settings file
+  #                     in the current folder, because the agent can write one.
+  #                     Not for a CLI that reads or writes workspace files by a
+  #                     relative path.
+  #
   #   allow             safe leading subcommands. The list is deny-by-default;
   #                    flags and arguments may follow the listed words. A
   #                    credentialed CLI is not a general shell, so `gh api`,
