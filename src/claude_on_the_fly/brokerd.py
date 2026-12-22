@@ -143,6 +143,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from claude_on_the_fly import git_guard
 from claude_on_the_fly.approvals import QuotaTracker
 
 logger = logging.getLogger(__name__)
@@ -1111,6 +1112,8 @@ class Brokerd:
         for key in tool.env_passthrough:
             if key in environ:
                 env[key] = environ[key]
+        if tool.name == "gh":
+            env = git_guard.with_guarded_git(env, default_data_dir())
         timeout = self.config.command_timeout
         if args.get("timeout") is not None:
             try:
@@ -2206,6 +2209,7 @@ def _serialize_tools(tools: Sequence[Any]) -> list[dict[str, Any]]:
             "env_passthrough": sorted(tool.env_passthrough),
             "allow": [" ".join(p) for p in tool.allow],
             "allow_read_only": [" ".join(p) for p in tool.allow_read_only],
+            "allow_api_writes": list(tool.allow_api_writes),
             "allow_paths": sorted(tool.allow_paths),
             "boolean_flags": sorted(tool.boolean_flags),
             "value_flags": sorted(tool.value_flags),
@@ -2237,6 +2241,7 @@ def _tools_from_serialized(entries: Sequence[Mapping[str, Any]]) -> tuple[Any, .
                 env_passthrough=frozenset(entry.get("env_passthrough") or ()),
                 allow=prefixes(entry, "allow"),
                 allow_read_only=prefixes(entry, "allow_read_only"),
+                allow_api_writes=tuple(entry.get("allow_api_writes") or ()),
                 allow_paths=frozenset(entry.get("allow_paths") or ()),
                 boolean_flags=frozenset(entry.get("boolean_flags") or ()),
                 value_flags=frozenset(entry.get("value_flags") or ()),

@@ -53,7 +53,11 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from claude_on_the_fly.read_requests import hides_a_write, is_graphql_query
+from claude_on_the_fly.read_requests import (
+    hides_a_write,
+    is_graphql_query,
+    is_listed_write,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +321,8 @@ class PolicyEntry:
         explicit `--method`/`-X` decides, otherwise a parameter flag counts
         as a write. This is the one legacy condition a bare prefix cannot
         spell, so it rides on the entry rather than in the scope.
+    :param api_writes: with `read_only`, the writes that still match (legacy
+        `allow_api_writes`). Set by `from_legacy` only; a manifest cannot.
     """
 
     name: str
@@ -325,6 +331,7 @@ class PolicyEntry:
     scope: Any
     quota: Quota | None = None
     read_only: bool = False
+    api_writes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         where = f"policy entry {self.name!r}"
@@ -706,8 +713,10 @@ class Policy:
             prefix = entry.scope[1:]
             hits = [reading[: len(prefix)] == prefix for reading in readings]
             matched = any(hits) if entry.decision is Verdict.DENY else all(hits)
-            if matched and entry.read_only and not _requests_read_only(program, rest):
-                matched = False
+            if matched and entry.read_only:
+                matched = _requests_read_only(program, rest) or is_listed_write(
+                    entry.api_writes, rest
+                )
             if matched:
                 matches.append(entry)
         # Help is allowed without an entry, as the broker allows it, and it
@@ -1017,6 +1026,7 @@ def _tool_fields(tool: Any) -> dict[str, Any]:
         "allow_read_only": _legacy_words(
             get("allow_read_only"), f"{name}.allow_read_only"
         ),
+        "allow_api_writes": tuple(get("allow_api_writes") or ()),
         "readback": _legacy_words(get("readback"), f"{name}.readback"),
         "readback_flags": _legacy_names(get("readback_flags")),
         "boolean_flags": _legacy_names(get("boolean_flags")),
@@ -1077,6 +1087,7 @@ def from_legacy(
                 entry.scope,
                 entry.quota,
                 entry.read_only,
+                entry.api_writes,
             )
         entries.append(entry)
 
@@ -1104,6 +1115,7 @@ def from_legacy(
                     Verdict.ALLOW,
                     (name, *prefix),
                     read_only=True,
+                    api_writes=tool["allow_api_writes"],
                 )
             )
         for prefix in tool["readback"]:

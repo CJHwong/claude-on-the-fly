@@ -267,6 +267,8 @@ def verdict(tool: Any, args: list[str], cwd: Path | str) -> str:
     """What the broker answers for `args`, checked in the order `_run` checks."""
     from claude_on_the_fly import commands
 
+    if commands.refused_destination(tool, args) is not None:
+        return "destination flag"
     if not commands.allowed_command(tool, args):
         if commands.refused_as_write(tool, args):
             return "write on read-only"

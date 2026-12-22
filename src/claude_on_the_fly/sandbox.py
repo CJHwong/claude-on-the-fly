@@ -2173,6 +2173,7 @@ def _readable_paths(workspace: Path | str) -> list[str]:
         f"{home}/.cache/uv",
         str(uv_cache_dir()),
         str(shim_dir()),
+        str(_uv_python_dir()),
         *_extra_read_paths(),
     ]
 
@@ -2316,6 +2317,15 @@ def _install_library_dir(binary: Path) -> Path | None:
 _MAX_LINK_HOPS = 40
 
 
+def _uv_python_dir() -> Path:
+    """Where uv keeps the Python versions it installed."""
+    configured = os.environ.get("UV_PYTHON_INSTALL_DIR")
+    if configured:
+        return Path(configured).expanduser()
+    data = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+    return Path(data) / "uv" / "python"
+
+
 def _runtime_read_paths(argv: list[str]) -> list[Path]:
     """Directories the jail must read to run the thing it is jailing.
 
@@ -2368,6 +2378,11 @@ def _runtime_read_paths(argv: list[str]) -> list[Path]:
             if library is not None:
                 paths.append(library)
     paths += [Path(sys.prefix), Path(sys.base_prefix), Path(__file__).parent]
+    # uv lists its own Pythons before it runs anything, and stops when it cannot
+    # read them. Interpreters only: installed tools sit in a sibling directory.
+    pythons = _uv_python_dir()
+    if pythons.is_dir():
+        paths.append(pythons)
     seen: dict[str, Path] = {}
     for path in paths:
         seen.setdefault(str(path), path)

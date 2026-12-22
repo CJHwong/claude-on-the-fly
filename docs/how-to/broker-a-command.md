@@ -52,7 +52,8 @@ endpoint/host overrides (`--endpoint-url`, `--endpoint`, `--hostname`,
 inside a shorthand cluster like `-vw`), which hands the invocation to a
 browser outside every gate. Long flags also match `=value` and unambiguous
 prefix spellings of four or more characters, so `--endpoint-u` does not slip
-past, and `--config` refuses because it prefixes `--config-file`. There is no
+past, and `--config` refuses because it prefixes `--config-file`. `gh --base` (a
+branch) and `aws --region` are complete flags of their own, so they pass. There is no
 per-tool opt-out: if a tool legitimately needs a different endpoint or
 profile, configure that identity as the brokered credential itself (for
 example via `env_passthrough` naming the profile variable the daemon sets),
@@ -104,6 +105,37 @@ scope remains the reliable boundary for what the tool can ultimately do.
 Operator entries override packaged tools by name. Dropping a packaged readback refusal
 is legal but produces a warning. An override that omits `allow` intentionally disables
 the packaged tool rather than inheriting its safe command list.
+
+### Let `gh api` make a few exact writes
+
+Some GitHub actions have no `gh` command of their own, such as adding a reaction to a
+comment. List each one as a method and a path. `*` stands for one path segment:
+
+```yaml
+commands:
+  tools:
+    - name: gh
+      allow_read_only: [api]
+      allow_api_writes:
+        - POST repos/my-org/*/issues/comments/*/reactions
+        - DELETE repos/my-org/*/issues/comments/*/reactions/*
+```
+
+Name your organization in the path. The body is not checked, so list only writes whose
+every possible body is acceptable. A call with a flag the gate does not know, a second
+endpoint, a query string in the path, or a header that could change the method is refused.
+
+### What `gh` can see of your uncommitted changes
+
+`gh` runs outside the jail and calls `git` in the agent's repository. That repository's
+config can name programs for git to run, so the broker puts its own `git` first on the
+PATH of a brokered `gh`. `git status` prints nothing there, so `gh pr create` does not
+warn about uncommitted changes. Hooks, `core.fsmonitor`, signature checks in `git log`
+and fetches of missing objects are off.
+
+This does not make every subcommand safe. `gh pr checkout`, `gh repo sync` and
+`gh repo clone` fetch or write files, and the config can still name programs for that.
+Leave them off the allowlist and let the agent use `git` inside the jail.
 
 ## Declare a tool's boolean flags
 
