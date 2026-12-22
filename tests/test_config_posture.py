@@ -258,6 +258,21 @@ PROFILE = "sandbox: {mode: jail, profiles: {p: {hosts: [a.example]%s}}%s}\n"
             "slack.bot_policies.B1: rules changed",
         ),
         (
+            "slack: {bot_policies: {B1: {mode: all, drop_before_ai: [{name: a}]}}}",
+            "slack: {bot_policies: {B1: {mode: all}}}",
+            "slack.bot_policies.B1: drop_before_ai rule removed",
+        ),
+        (
+            "slack: {bot_policies: {B1: {mode: all, drop_before_ai: {name: a}}}}",
+            "slack: {}",
+            "slack.bot_policies.B1: drop_before_ai rule removed",
+        ),
+        (
+            "slack: {bot_policies: {B1: {mode: all}}}",
+            "slack: {bot_policies: {B1: {mode: all, audit_dropped_events: false}}}",
+            "slack.bot_policies.B1: audit_dropped_events true -> false",
+        ),
+        (
             "sandbox: {mode: jail}",
             "sandbox: {mode: jail, chat: {slack: {C1: 'off'}}}",
             "sandbox.chat.slack.C1: jail -> off",
@@ -298,6 +313,15 @@ def test_a_weaker_value_is_named(operator_settings, before, after, expected):
             "slack: {}",
             "slack: {bot_policies: {B1: {mode: drop, allow_commands: true}}}",
         ),
+        (
+            "slack: {bot_policies: {B1: {mode: all, drop_before_ai: [{name: a}]}}}",
+            "slack: {bot_policies: {B1: {mode: all, "
+            "drop_before_ai: [{name: a}, {name: b}]}}}",
+        ),
+        (
+            "slack: {bot_policies: {B1: {mode: all}}}",
+            "slack: {bot_policies: {B1: {mode: drop, audit_dropped_events: false}}}",
+        ),
         ("slack: {}", "slack: {bot_approval_expiry_days: 30}"),
         (
             "slack: {bot_approval_expiry_days: 30}",
@@ -331,6 +355,39 @@ def test_an_edited_value_cannot_put_slack_markup_in_the_alert(operator_settings)
     }
 
 
+@pytest.mark.parametrize(
+    ("strong", "typo", "weak", "expected"),
+    [
+        (JAIL, "sandbox: {mode: jial}", OFF, "sandbox.mode: jail -> off"),
+        (
+            "slack: {bot_approval_expiry_days: 30}",
+            "slack: {bot_approval_expiry_days: soon}",
+            "slack: {}",
+            "slack.bot_approval_expiry_days: 30 -> never",
+        ),
+        (
+            "sandbox: {mode: jail, chat: {slack: {C1: jail, C2: jail}}}",
+            "sandbox: {mode: jail, chat: {slack: {C1: 'off', C2: jial}}}",
+            "sandbox: {mode: jail, chat: {slack: {C1: 'off', C2: jail}}}",
+            "sandbox.chat.slack.C1: jail -> off",
+        ),
+    ],
+)
+async def test_a_typo_in_between_does_not_hide_a_weakening(
+    tmp_path, operator_settings, strong, typo, weak, expected
+):
+    sink = _RecordingAlertSink()
+    _start(operator_settings, strong)
+    operator_settings.write_text(typo)
+    await _tick(tmp_path, sink)
+    assert sink.calls == []
+    _start(operator_settings, weak)
+    for _ in range(2):
+        await _tick(tmp_path, sink)
+    (text,) = _texts(sink)
+    assert expected in text
+
+
 # --- where the alert goes ---
 
 
@@ -357,7 +414,7 @@ def posts(monkeypatch) -> list[str]:
 @pytest.mark.parametrize(
     ("after", "expected"),
     [
-        ("slack: {alert_target: C2}", ["C2 repeat=False", "C1 repeat=False"]),
+        ("slack: {alert_target: C2}", ["C1 repeat=False", "C2 repeat=False"]),
         ("slack: {}", ["C1 repeat=False"]),
     ],
 )
@@ -368,6 +425,95 @@ async def test_a_moved_alert_target_is_reported_to_the_old_one_too(
     operator_settings.write_text(after)
     await _tick(tmp_path, alerts.live_alert_sink(cron_only=False))
     assert posts == expected
+
+
+class _Target:
+    """A chat that records its alerts, or refuses them all."""
+
+    def __init__(self, texts: list[str], *, down: bool) -> None:
+        self.texts, self.down = texts, down
+
+    async def alert(self, origin, result, *, repeat=False):
+        if self.down:
+            raise RuntimeError("channel_not_found")
+        self.texts.append(result.text)
+
+
+@pytest.fixture
+def chats(monkeypatch):
+    """Alerts by target. A target in `down` refuses; one in `tokenless` has no sink."""
+    texts: dict[str, list[str]] = {"C1": [], "C2": [], "T1": []}
+    down: set[str] = set()
+    tokenless: set[str] = set()
+
+    def build(env, _cron_only):
+        names = [env.get("SLACK_ALERT_TARGET"), env.get("TELEGRAM_ALERT_TARGET")]
+        sinks = [
+            _Target(texts[name], down=name in down)
+            for name in names
+            if name and name not in tokenless
+        ]
+        return alerts.MultiAlertSink(sinks) if sinks else None
+
+    monkeypatch.setattr(alerts, "_platform_sinks", build)
+    return texts, down, tokenless
+
+
+async def _ticks(tmp_path: Path, count: int = 5) -> None:
+    for _ in range(count):
+        await _tick(tmp_path, alerts.live_alert_sink(cron_only=False))
+
+
+async def test_an_old_target_that_is_gone_is_named_once(
+    tmp_path, operator_settings, chats
+):
+    texts, down, _tokenless = chats
+    _start(operator_settings, "slack: {alert_target: C1}")
+    down.add("C1")
+    operator_settings.write_text("slack: {alert_target: C2}")
+    await _ticks(tmp_path)
+    (text,) = texts["C2"]
+    assert "The old alert target got no copy: SLACK_ALERT_TARGET." in text
+
+
+async def test_a_retired_platform_does_not_swallow_a_weakening(
+    tmp_path, operator_settings, chats
+):
+    texts, _down, tokenless = chats
+    both = "slack: {alert_target: C2}\ntelegram: {alert_target: T1}\n"
+    _start(operator_settings, both + JAIL)
+    tokenless.add("T1")
+    operator_settings.write_text("slack: {alert_target: C2}\n" + OFF)
+    await _ticks(tmp_path)
+    (text,) = texts["C2"]
+    assert "sandbox.mode: jail -> off" in text
+    assert "TELEGRAM_ALERT_TARGET" in text
+
+
+async def test_a_moved_alert_nobody_took_is_sent_again(
+    tmp_path, operator_settings, chats
+):
+    texts, down, _tokenless = chats
+    _start(operator_settings, "slack: {alert_target: C1}")
+    down.update({"C1", "C2"})
+    operator_settings.write_text("slack: {alert_target: C2}")
+    await _ticks(tmp_path)
+    down.clear()
+    await _ticks(tmp_path)
+    assert [len(texts[name]) for name in ("C1", "C2")] == [1, 1]
+    assert "got no copy" not in texts["C2"][0]
+
+
+async def test_no_usable_target_at_all_is_a_log_line_only(
+    tmp_path, operator_settings, chats, caplog
+):
+    texts, _down, tokenless = chats
+    _start(operator_settings, "slack: {alert_target: C1}")
+    tokenless.add("C1")
+    operator_settings.write_text("slack: {}")
+    await _ticks(tmp_path)
+    assert not any(texts.values())
+    assert caplog.text.count("settings: weakened in") == 1
 
 
 async def test_a_headline_alert_is_never_a_thread_reply(posts):

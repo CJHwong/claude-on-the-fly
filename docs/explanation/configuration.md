@@ -81,7 +81,11 @@ The daemon keeps those values in `~/.claude-on-the-fly/state/config-posture.json
   tried again every minute.
 - An upgrade that changes a bundled list is not reported as your edit.
 
-If the edit moves or clears an alert target, the old target gets the alert too. All
+A value the setting does not accept, such as a typo, is not reported, because nothing
+runs under it. The next valid value is compared with the last valid one.
+
+If the edit moves or clears an alert target, the old target gets the alert too. If the
+old target cannot be reached, the alert to the current one says so. All
 daemons read the same file, so this one report covers chat turns and scheduled work
 alike. Without an alert target, the report is a WARNING in the cron log only. An install
 that runs no cron daemon gets no report.
