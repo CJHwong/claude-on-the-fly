@@ -171,12 +171,14 @@ def test_commit_checks_installs_from_lockfile_in_temp_dir() -> None:
 # -- I6: retry judged by structured fields -----------------------------------
 
 
-def test_retry_uses_runner_name_and_started_at_not_annotations() -> None:
+def test_retry_uses_runner_name_and_steps_not_annotations() -> None:
     workflow = _yaml(".github/workflows/retry-unavailable-macos.yml")
     assert "checks" not in workflow["permissions"]
     run = _run_text(workflow["jobs"]["retry"])
     assert ".runner_name == null" in run
-    assert ".started_at == null" in run
+    assert "(.steps | length) == 0" in run
+    # GitHub sets started_at on a job that never got a runner.
+    assert "select(.started_at" not in run
     assert "annotations" not in run
     assert "not acquired" not in run
 
