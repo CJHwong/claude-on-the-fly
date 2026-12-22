@@ -15,7 +15,8 @@ modules are the ones that will import it when the wiring lands. The small
 argv-reading helpers below therefore mirror `commands.py` semantics rather
 than calling them, and `tests/test_policy.py` pins the two implementations to
 identical decisions over generated argv and host cases. If the legacy
-semantics change, that test is what notices.
+semantics change, that test is what notices. `read_requests` is the one
+exception: a leaf that imports nothing, so both can call it.
 
 The model:
 
@@ -51,6 +52,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+from claude_on_the_fly.read_requests import hides_a_write, is_graphql_query
 
 logger = logging.getLogger(__name__)
 
@@ -451,7 +454,11 @@ def _flag_value(argv: Sequence[str], flags: tuple[str, ...]) -> str | None:
     return found
 
 
-def _requests_read_only(argv: Sequence[str]) -> bool:
+def _requests_read_only(program: str, argv: Sequence[str]) -> bool:
+    if program == "gh" and is_graphql_query(argv):
+        return True
+    if hides_a_write(argv):
+        return False
     method = _flag_value(argv, _METHOD_FLAGS)
     if method is not None:
         return method.strip().upper() in _READ_METHODS
@@ -699,7 +706,7 @@ class Policy:
             prefix = entry.scope[1:]
             hits = [reading[: len(prefix)] == prefix for reading in readings]
             matched = any(hits) if entry.decision is Verdict.DENY else all(hits)
-            if matched and entry.read_only and not _requests_read_only(rest):
+            if matched and entry.read_only and not _requests_read_only(program, rest):
                 matched = False
             if matched:
                 matches.append(entry)

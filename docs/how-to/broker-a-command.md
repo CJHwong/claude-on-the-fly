@@ -80,9 +80,15 @@ attached short form: `-XPOST` and `-fname=x` are a method and a parameter just a
 `-X POST` and `-f name=x`. Send parameters on a read with `--method GET`, which gh turns
 into a query string.
 
-`gh api graphql` with no parameters is a GET and is admitted; measured, not assumed. A
-GraphQL mutation needs its query passed in, and every way of passing one is a parameter
-flag, so the gate refuses it on that path rather than on the subcommand name.
+Two shapes are refused because gh reads them differently from how they look: short flags
+joined together (`-iXDELETE`), and a method placed where another flag takes it as a value
+(`-q -XGET -f a=b`). Write `-i -X GET` instead.
+
+GraphQL reads are POSTs, so for gh the gate reads the document. `gh api graphql -f
+query='query { ... }'` is admitted when every operation in it is a query. A mutation, a
+subscription, a document from a file or stdin (`-F query=@file`, `--input`), and anything
+the gate cannot read are refused. `gh api graphql` with no parameters is a GET and is
+admitted.
 
 A refused write says so, rather than reporting a missing allowlist entry. That matters:
 the generic wording tells the agent to ask you for a prefix you have already configured.
