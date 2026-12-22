@@ -111,3 +111,83 @@ def is_graphql_query(argv: Sequence[str]) -> bool:
         if key == "query":
             documents.append(value)
     return bool(documents) and all(map(_document_reads, documents))
+
+
+# Everything `gh api` takes, except `--hostname`. A flag missing here is refused,
+# because it could take the endpoint as its value.
+_API_VALUE_FLAGS = (
+    *_METHOD_FLAGS,
+    *_PARAMETER_FLAGS,
+    _BODY_FLAG,
+    *("-H", "--header", "-q", "--jq", "-t", "--template", "-p", "--preview"),
+    "--cache",
+)
+# A server can honour a header that changes the method, so only these may be set.
+_PLAIN_HEADERS = frozenset({"accept", "content-type", "x-github-api-version"})
+_SEGMENT = re.compile(r"(?!\.{1,2}$)[A-Za-z0-9._-]+")
+_WRITE_RULE = re.compile(r"(?:POST|PUT|PATCH|DELETE) [A-Za-z0-9._*-]+(?:/[\w.*-]+)*")
+
+
+def write_rule_error(rule: str) -> str | None:
+    """Why `rule` is not a "METHOD path" write rule, or None."""
+    if _WRITE_RULE.fullmatch(rule):
+        return None
+    return (
+        f"{rule!r} is not 'METHOD path', such as "
+        "'POST repos/my-org/*/issues/comments/*/reactions'"
+    )
+
+
+def _split_api_call(
+    argv: Sequence[str],
+) -> tuple[list[str], list[tuple[str, str]]] | None:
+    """(endpoints, flag values) of a `gh api` argv, or None when any token is unclear."""
+    words: list[str] = []
+    values: list[tuple[str, str]] = []
+    tokens = iter(argv)
+    for token in tokens:
+        if token in _BOOLEAN_FLAGS:
+            continue
+        if not token.startswith("-"):
+            words.append(token)
+            continue
+        flag = next((f for f in _API_VALUE_FLAGS if _names(token, (f,))), None)
+        value = next(_values([token], (flag,)), None) if flag else None
+        if token == flag:
+            value = next(tokens, None)
+        if flag is None or value is None:
+            return None
+        values.append((flag, value))
+    return words, values
+
+
+def _path_matches(path: str, pattern: str) -> bool:
+    """Segment by segment. `*` is one segment, never a slash."""
+    segments, wanted = path.removeprefix("/").split("/"), pattern.split("/")
+    return len(segments) == len(wanted) and all(
+        _SEGMENT.fullmatch(segment) is not None and want in ("*", segment)
+        for segment, want in zip(segments, wanted, strict=True)
+    )
+
+
+def is_listed_write(rules: Sequence[str], argv: Sequence[str]) -> bool:
+    """Whether `gh api ...` is exactly one of the writes in `rules`."""
+    if not rules or tuple(argv[:1]) != ("api",) or hides_a_write(argv):
+        return False
+    call = _split_api_call(argv[1:])
+    if call is None or len(call[0]) != 1:
+        return False
+    (endpoint,), values = call
+    methods = {value.upper() for flag, value in values if flag in _METHOD_FLAGS}
+    headers = {
+        value.partition(":")[0].strip().lower()
+        for flag, value in values
+        if flag in ("-H", "--header")
+    }
+    if len(methods) > 1 or not headers <= _PLAIN_HEADERS:
+        return False
+    method = methods.pop() if methods else "POST"
+    return any(
+        rule.split(" ")[0] == method and _path_matches(endpoint, rule.split(" ")[1])
+        for rule in rules
+    )

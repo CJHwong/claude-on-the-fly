@@ -439,6 +439,7 @@ covert channel: TLS payloads are not inspected.
 | `readback_flags` | list of strings / empty | Flags that make any command reveal a credential |
 | `allow` | list of leading subcommand prefixes / empty | Positive command allowlist; empty or absent denies every invocation except a help request (`<words> --help`, `-h` or `--version` last with no earlier flag, or a leading `help`) |
 | `allow_read_only` | list of leading subcommand prefixes / empty | Prefixes admitted only when the invocation reads |
+| `allow_api_writes` | list of `METHOD path` / empty | `gh` only, with `api` on `allow_read_only`. The exact REST writes that may still run, such as `POST repos/my-org/*/issues/comments/*/reactions`. `*` is one path segment |
 | `allow_paths` | list of paths / empty | Trees outside the workspace that absolute path arguments may reach |
 | `boolean_flags` | list of strings / empty | Flags that never take the next token as a value when the subcommand is read |
 | `value_flags` | list of strings / empty | Flags that always take the next token as a value when the allowlist reads the subcommand; the readback check ignores it. A flag cannot be in both lists |

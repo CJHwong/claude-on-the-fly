@@ -105,6 +105,25 @@ Operator entries override packaged tools by name. Dropping a packaged readback r
 is legal but produces a warning. An override that omits `allow` intentionally disables
 the packaged tool rather than inheriting its safe command list.
 
+### Let `gh api` make a few exact writes
+
+Some GitHub actions have no `gh` command of their own, such as adding a reaction to a
+comment. List each one as a method and a path. `*` stands for one path segment:
+
+```yaml
+commands:
+  tools:
+    - name: gh
+      allow_read_only: [api]
+      allow_api_writes:
+        - POST repos/my-org/*/issues/comments/*/reactions
+        - DELETE repos/my-org/*/issues/comments/*/reactions/*
+```
+
+Name your organization in the path. The body is not checked, so list only writes whose
+every possible body is acceptable. A call with a flag the gate does not know, a second
+endpoint, a query string in the path, or a header that could change the method is refused.
+
 ## Declare a tool's boolean flags
 
 The broker has no flag table, so it reads every bare flag as taking the next token as

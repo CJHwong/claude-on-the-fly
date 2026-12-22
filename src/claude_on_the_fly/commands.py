@@ -57,7 +57,12 @@ from typing import Any, cast
 
 from claude_on_the_fly import logs, sandbox_ops, sandbox_routes, settings
 from claude_on_the_fly.approvals import QuotaTracker
-from claude_on_the_fly.read_requests import hides_a_write, is_graphql_query
+from claude_on_the_fly.read_requests import (
+    hides_a_write,
+    is_graphql_query,
+    is_listed_write,
+    write_rule_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +123,9 @@ class ShimmedTool:
         rewriting a repository's settings. Listing it here admits the reads and
         refuses the writes. An empty tuple keeps the previous behaviour exactly,
         so this is opt-in per tool.
+    :param allow_api_writes: "METHOD path" writes that `gh api` may still make
+        while `api` is on `allow_read_only`, such as adding a reaction. `*` is one
+        path segment. Empty by default; gh only.
     :param allow_paths: trees outside the session workspace this tool may be
         given absolute path arguments for. The guard otherwise refuses every
         absolute path, which is right for a credentialed CLI and wrong for one
@@ -142,6 +150,7 @@ class ShimmedTool:
     env_passthrough: frozenset[str] = frozenset()
     allow: tuple[tuple[str, ...], ...] = ()
     allow_read_only: tuple[tuple[str, ...], ...] = ()
+    allow_api_writes: tuple[str, ...] = ()
     allow_paths: frozenset[str] = frozenset()
     boolean_flags: frozenset[str] = frozenset()
     value_flags: frozenset[str] = frozenset()
@@ -161,6 +170,7 @@ def _tool_from_entry(entry: dict[str, Any]) -> ShimmedTool:
         "env_passthrough",
         "allow",
         "allow_read_only",
+        "allow_api_writes",
         "allow_paths",
         "boolean_flags",
         "value_flags",
@@ -207,17 +217,37 @@ def _tool_from_entry(entry: dict[str, Any]) -> ShimmedTool:
         raise ValueError(
             f"{name}: {', '.join(both)} listed in both boolean_flags and value_flags"
         )
+    allow_read_only = words(entry.get("allow_read_only"), "allow_read_only")
     return ShimmedTool(
         name=name,
         readback=frozenset(words(entry.get("readback"), "readback")),
         readback_flags=names(entry.get("readback_flags"), "readback_flags"),
         env_passthrough=names(entry.get("env_passthrough"), "env_passthrough"),
         allow=words(entry.get("allow"), "allow"),
-        allow_read_only=words(entry.get("allow_read_only"), "allow_read_only"),
+        allow_read_only=allow_read_only,
+        allow_api_writes=_api_writes(name, entry, allow_read_only),
         allow_paths=names(entry.get("allow_paths"), "allow_paths"),
         boolean_flags=boolean_flags,
         value_flags=value_flags,
     )
+
+
+def _api_writes(
+    name: str, entry: dict[str, Any], read_only: tuple[tuple[str, ...], ...]
+) -> tuple[str, ...]:
+    """The `allow_api_writes` rules of one entry. Raises ValueError if malformed."""
+    rules = entry.get("allow_api_writes")
+    if rules is None:
+        return ()
+    where = f"{name}.allow_api_writes"
+    if not isinstance(rules, list):
+        raise ValueError(f"{where} must be a list, got {type(rules).__name__}")
+    if name != "gh" or ("api",) not in read_only:
+        raise ValueError(f"{where} needs the tool gh with allow_read_only: [api]")
+    for rule in map(str, rules):
+        if problem := write_rule_error(rule):
+            raise ValueError(f"{where}: {problem}")
+    return tuple(map(str, rules))
 
 
 def parse_tools(raw: object, *, source: str) -> tuple[ShimmedTool, ...]:
@@ -719,13 +749,17 @@ def _admits(tool: ShimmedTool, tokens: tuple[str, ...], argv: list[str]) -> bool
     if any(tokens[: len(prefix)] == prefix for prefix in tool.allow):
         return True
     if any(tokens[: len(prefix)] == prefix for prefix in tool.allow_read_only):
-        return _asks_for_a_read(tool, argv)
+        return _read_only_admits(tool, argv)
     return False
 
 
-def _asks_for_a_read(tool: ShimmedTool, argv: list[str]) -> bool:
-    """`requests_read_only`, plus the reads gh can only send as a POST."""
-    return requests_read_only(argv) or (tool.name == "gh" and is_graphql_query(argv))
+def _read_only_admits(tool: ShimmedTool, argv: list[str]) -> bool:
+    """`requests_read_only`, plus gh's GraphQL reads and the operator's listed writes."""
+    return (
+        requests_read_only(argv)
+        or (tool.name == "gh" and is_graphql_query(argv))
+        or is_listed_write(tool.allow_api_writes, argv)
+    )
 
 
 def hidden_by_a_leading_flag(tool: ShimmedTool, argv: list[str]) -> bool:
@@ -751,7 +785,7 @@ def refused_as_write(tool: ShimmedTool, argv: list[str]) -> bool:
     allowlisted" sends the agent to ask for a prefix that is already configured,
     and it retries or works around instead of dropping the write.
     """
-    if allowed_command(tool, argv) or _asks_for_a_read(tool, argv):
+    if allowed_command(tool, argv) or _read_only_admits(tool, argv):
         return False
     tokens = leading_tokens(argv, boolean_flags=tool.boolean_flags)
     return any(tokens[: len(prefix)] == prefix for prefix in tool.allow_read_only)
