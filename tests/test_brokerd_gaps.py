@@ -2400,3 +2400,16 @@ def test_main_refuses_to_serve_when_the_hosted_broker_never_binds(
         brokerd.main(["--data-dir", str(short_tmp), "--host-default-broker"])
     # No token is published for a brokerd that never came up.
     assert not (short_tmp / "brokerd" / "token").exists()
+
+
+def test_command_run_starts_a_neutral_tool_in_the_root_folder(short_tmp, tools):
+    from claude_on_the_fly import brokerd
+
+    neutral = ShimmedTool(name="faketool", allow=((),), neutral_cwd=True)
+    sent = brokerd._tools_from_serialized(brokerd._serialize_tools((neutral,)))
+    assert sent == (neutral,)
+    b = make_broker(short_tmp, tools=sent)
+    result = run_command(b, workspace=str(short_tmp))
+    assert "cwd: /\n" in result["stdout"]
+    refused = run_command(b, argv=["etc/passwd"], workspace=str(short_tmp))
+    assert_refused(refused, 126, "path arguments are not allowed")

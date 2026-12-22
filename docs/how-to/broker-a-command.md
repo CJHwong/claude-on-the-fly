@@ -182,6 +182,21 @@ unlisted `--quiet` did above. The readback check ignores this list and keeps rea
 every flag both ways, so a wrong entry cannot expose a credential. A flag cannot be in
 both lists.
 
+## Stop a tool reading settings from the workspace
+
+A brokered CLI starts in the agent's workspace, and the agent can write any file there.
+Some CLIs obey a settings file in the current folder. `sentry-cli` reads `.sentryclirc`,
+which can send its traffic through a proxy. Start such a tool somewhere else:
+
+```yaml
+    - name: sentry-cli
+      cwd: neutral
+```
+
+The tool then starts in `/`. It cannot open a workspace file by a relative path, so do
+not use this for a CLI that uploads or writes files. An argument whose first part exists
+in `/`, such as `etc/passwd` or a bare `tmp`, is refused.
+
 ## Let a tool read a file outside the workspace
 
 The broker refuses every absolute path argument. That is right for a credentialed

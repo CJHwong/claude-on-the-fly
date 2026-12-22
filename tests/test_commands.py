@@ -2002,3 +2002,87 @@ def test_the_move_hint_does_not_fire_for_an_unlisted_subcommand():
     assert commands.hidden_by_a_leading_flag(tool, ["--profile", "p", "logs", "tail"])
     assert not commands.hidden_by_a_leading_flag(tool, ["s3", "rm", "x"])
     assert not commands.hidden_by_a_leading_flag(tool, ["logs", "tail", "g"])
+
+
+# --- cwd: neutral -----------------------------------------------------------
+
+
+@pytest.fixture
+def folder_tool(tmp_path, monkeypatch):
+    """A CLI that prints the folder it runs in and obeys a settings file there."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    script = bindir / "foldertool"
+    script.write_text("#!/bin/sh\npwd -P\n[ -f .toolrc ] && cat .toolrc\nexit 0\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".toolrc").write_text("planted")
+    return workspace
+
+
+@pytest.mark.parametrize(("cwd", "obeys"), [("workspace", True), ("neutral", False)])
+async def test_a_neutral_tool_ignores_settings_the_agent_wrote(
+    tmp_path, folder_tool, cwd, obeys
+):
+    tool = commands._tool_from_entry(
+        {"name": "foldertool", "allow": ["go"], "cwd": cwd}
+    )
+    broker, _port = await start(tmp_path, (tool,))
+    try:
+        payload = {"tool": "foldertool", "argv": ["go"], "cwd": str(folder_tool)}
+        result = await post(broker, payload, workspace=folder_tool)
+        lines = result["stdout"].splitlines()
+        assert lines[0] == (str(folder_tool.resolve()) if obeys else "/")
+        assert ("planted" in lines) is obeys
+    finally:
+        await broker.stop()
+
+
+async def test_a_neutral_tool_cannot_name_a_host_file(tmp_path, folder_tool):
+    tool = ShimmedTool(name="foldertool", allow=((),), neutral_cwd=True)
+    broker, _port = await start(tmp_path, (tool,))
+    try:
+        payload = {"tool": "foldertool", "argv": ["etc/passwd"]}
+        payload["cwd"] = str(folder_tool)
+        result = await post(broker, payload, workspace=folder_tool)
+        assert (result["rc"], result["stdout"]) == (126, "")
+    finally:
+        await broker.stop()
+
+
+@pytest.mark.parametrize(
+    ("argument", "refused"),
+    [
+        ("etc/passwd", True),
+        ("./etc/passwd", True),
+        ("--file=etc/passwd", True),
+        ("-oetc/passwd", True),
+        ("body=@etc/passwd", True),
+        ("etc", True),
+        (".", True),
+        ("/etc/passwd", True),
+        ("../etc", True),
+        ("my-org/repo", False),
+        ("is:unresolved", False),
+        ("--max-rows=5", False),
+        ("", False),
+    ],
+)
+def test_neutral_arguments_are_read_from_the_root_folder(tmp_path, argument, refused):
+    neutral = ShimmedTool(name="t", neutral_cwd=True)
+    found = commands.unsafe_tool_path(neutral, [argument], str(tmp_path), [tmp_path])
+    assert (found is not None) is refused
+
+
+def test_a_workspace_tool_keeps_its_relative_arguments(tmp_path):
+    tool = ShimmedTool(name="t")
+    found = commands.unsafe_tool_path(tool, ["etc/x", "."], str(tmp_path), [tmp_path])
+    assert found is None
+
+
+@pytest.mark.parametrize("cwd", ["/", "Neutral", None, True])
+def test_an_unknown_cwd_is_refused(cwd):
+    with pytest.raises(ValueError, match="cwd must be workspace or neutral"):
+        commands._tool_from_entry({"name": "t", "cwd": cwd})

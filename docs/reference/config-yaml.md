@@ -443,6 +443,7 @@ covert channel: TLS payloads are not inspected.
 | `allow_paths` | list of paths / empty | Trees outside the workspace that absolute path arguments may reach |
 | `boolean_flags` | list of strings / empty | Flags that never take the next token as a value when the subcommand is read |
 | `value_flags` | list of strings / empty | Flags that always take the next token as a value when the allowlist reads the subcommand; the readback check ignores it. A flag cannot be in both lists |
+| `cwd` | `workspace` or `neutral` / `workspace` | The folder the real CLI starts in. `neutral` is `/`, so a settings file the agent wrote cannot steer the CLI. The CLI then cannot open workspace files by a relative path |
 | `env_passthrough` | list of names / empty | Additional daemon variables forwarded to the real CLI |
 
 The whole section requires a chat-daemon restart. Removing a packaged refusal is
