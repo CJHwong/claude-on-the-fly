@@ -39,7 +39,13 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterable,
+)
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1750,7 +1756,7 @@ def _trigger_path() -> Path:
 
 
 @contextlib.contextmanager
-def _trigger_locked() -> Iterator[None]:
+def _trigger_locked() -> Generator[None]:
     """Exclusive flock over the run-now trigger file's RMW/drain.
 
     request_run_now is read-append-replace and the daemon drains by
@@ -1931,7 +1937,7 @@ class CronDaemon:
         self._shell_brokers: JobBrokers | None = None
 
     @contextlib.asynccontextmanager
-    async def shell_services(self) -> AsyncIterator[None]:
+    async def shell_services(self) -> AsyncGenerator[None]:
         """Only explicit scheduler rules opt host shell commands into a jail.
 
         The rules are live. The services start here when a rule exists at
@@ -1956,7 +1962,7 @@ class CronDaemon:
     @contextlib.asynccontextmanager
     async def _shell_process(
         self, name: str, command: str, scheduled_at: str, **streams: Any
-    ) -> AsyncIterator[asyncio.subprocess.Process]:
+    ) -> AsyncGenerator[asyncio.subprocess.Process]:
         # Fire-time recheck, not only load-time: what the command spelling
         # resolves to can change between the two (symlink swap).
         _check_command_jail(command)

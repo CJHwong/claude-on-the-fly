@@ -65,7 +65,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -391,7 +391,7 @@ class TaintRegistry:
         self.state_path = state_path
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self) -> Generator[None]:
         """Exclusive flock over one registry read-modify-write.
 
         mark/clear are load-modify-save sequences run by several

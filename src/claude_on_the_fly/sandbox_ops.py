@@ -9,7 +9,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Generator
 from pathlib import Path
 
 from claude_on_the_fly import sandbox_routes as routes
@@ -82,7 +82,7 @@ def _published_env() -> dict[str, str]:
 
 
 @contextlib.contextmanager
-def restore_published_on_failure(urls: dict[str, str]) -> Iterator[None]:
+def restore_published_on_failure(urls: dict[str, str]) -> Generator[None]:
     """Put the old set's endpoints back if building a new set fails.
 
     A build publishes into the same route table and daemon environment the

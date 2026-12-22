@@ -40,7 +40,7 @@ import logging
 import os
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -231,7 +231,7 @@ class KeyStateStore:
         return self._dir / f"{safe_segment(entry)}__{safe_segment(item)}.json"
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self) -> Generator[None]:
         """Exclusive flock over one key-state read-modify-write.
 
         record_fire/record_outcome/update are load-modify-save

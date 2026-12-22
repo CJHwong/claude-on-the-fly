@@ -86,7 +86,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncGenerator, Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -461,7 +461,7 @@ class CrossProcessLimiter:
             os.close(dir_fd)
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self) -> Generator[None]:
         """Hold the exclusive flock for one read-modify-write.
 
         Blocking flock: holders of the lock do one small file rewrite (plus,
@@ -672,7 +672,7 @@ class CrossProcessLimiter:
             delay = min(delay * 1.5 + random.uniform(0, 0.01), _POLL_MAX_SECONDS)
 
     @contextlib.contextmanager
-    def hold(self, timeout: float | None = None) -> Iterator[SlotLease]:
+    def hold(self, timeout: float | None = None) -> Generator[SlotLease]:
         """Sync context manager: ``with limiter.hold(timeout=...): ...``"""
         lease = self.acquire(timeout)
         try:
@@ -681,7 +681,7 @@ class CrossProcessLimiter:
             lease.release()
 
     @contextlib.asynccontextmanager
-    async def ahold(self, timeout: float | None = None) -> AsyncIterator[SlotLease]:
+    async def ahold(self, timeout: float | None = None) -> AsyncGenerator[SlotLease]:
         """Async context manager: ``async with limiter.ahold(...): ...``"""
         lease = await self.acquire_async(timeout)
         try:

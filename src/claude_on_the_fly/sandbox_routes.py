@@ -7,7 +7,7 @@ Consult that identity at dispatch, never a prompt, tracker item or thread label.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
@@ -36,7 +36,7 @@ def use(
     *,
     shell: bool = False,
     target: tuple[str, str] | None = None,
-) -> Iterator[dict[str, str]]:
+) -> Generator[dict[str, str]]:
     """Keep the selected boundary and credential routes on this task."""
     if mode is None and target is None:
         yield {}

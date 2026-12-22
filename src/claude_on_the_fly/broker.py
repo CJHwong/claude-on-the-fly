@@ -25,7 +25,7 @@ import secrets
 import socket
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -464,7 +464,7 @@ class _GuardedResolver(AbstractResolver):
         self._inner = DefaultResolver()
 
     async def resolve(self, host: str, port: int = 0, family=socket.AF_INET):
-        entries = await self._inner.resolve(host, port, family)  # ty: ignore[invalid-argument-type]
+        entries = await self._inner.resolve(host, port, family)
         bad = _resolved_blocked(host, [entry["host"] for entry in entries])
         if bad is not None:
             raise OSError(
@@ -851,7 +851,7 @@ class Broker:
         self._budgets.pop(token, None)
 
     @contextlib.contextmanager
-    def turn_url(self, prefix: str) -> Iterator[str]:
+    def turn_url(self, prefix: str) -> Generator[str]:
         """Yield a per-turn URL for `prefix`; the token dies on exit.
 
         The explicit form of `scoped_url` for callers that own the turn
