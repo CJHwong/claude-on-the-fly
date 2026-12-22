@@ -25,7 +25,7 @@ import secrets
 import socket
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -69,6 +69,10 @@ _HOP_BY_HOP = frozenset(
         "content-length",
     }
 )
+
+# The request encodings aiohttp unpacks before the body is read here. Forwarding the
+# label with an unpacked body makes the upstream refuse it (GitHub answers 400).
+_UNPACKED_ENCODINGS = frozenset({"gzip", "deflate", "br", "zstd"})
 
 # Non-public literal ranges live in egress._NON_PUBLIC_NETS and are shared
 # via blocked_host below, so the broker and the CONNECT proxy cannot drift
@@ -288,6 +292,11 @@ class Route:
     # Account routes need separate capabilities. A turn must not select another
     # account by changing the path in its published URL.
     isolated: bool = False
+    # Set when exact tails cannot name the allowed calls: (method, tail, query)
+    # -> allowed. A refusal is final. Nobody is asked and warn mode does not apply.
+    permits: Callable[[str, str, Sequence[tuple[str, str]]], bool] | None = None
+    # Response bytes for one call and for one turn. None = the broker's own limits.
+    max_response_bytes: int | None = None
 
     @property
     def label(self) -> str:
@@ -602,6 +611,10 @@ def _forward_request_headers(
         if key.lower() not in _HOP_BY_HOP
         and key.lower() not in _STRIP_REQUEST_HEADERS
         and key.lower() not in replaced
+        and not (
+            key.lower() == "content-encoding"
+            and value.strip().lower() in _UNPACKED_ENCODINGS
+        )
     }
     # Names only, never values. A stripped auth header means the agent sent a
     # credential of its own, which is either a misconfigured SDK or a key an
@@ -1087,6 +1100,20 @@ class Broker:
                 return web.Response(
                     status=403, text="[sandbox] credential operation denied"
                 )
+        if route.permits is not None and not route.permits(
+            request.method, tail, list(request.query.items())
+        ):
+            logger.warning(
+                "broker: deny %s %s (not permitted)", request.method, route_path
+            )
+            return web.Response(
+                status=403,
+                text=(
+                    "[sandbox] this broker route does not permit that call. "
+                    "Retrying will not help; tell the user which repository or "
+                    "address you needed."
+                ),
+            )
         denial = await self._scope_denial(
             route,
             request.method,
@@ -1208,7 +1235,7 @@ class Broker:
             if not budget.charge_request(
                 len(body),
                 max_requests=self._max_requests_per_turn,
-                max_bytes=self._max_bytes_per_turn,
+                max_bytes=route.max_response_bytes or self._max_bytes_per_turn,
             ):
                 logger.warning(
                     "broker: deny %s %s (per-turn budget: %d requests, %d bytes)",
@@ -1301,6 +1328,10 @@ class Broker:
                     return response
                 try:
                     sent = 0
+                    response_limit = (
+                        route.max_response_bytes or self._max_response_bytes
+                    )
+                    turn_limit = route.max_response_bytes or self._max_bytes_per_turn
                     async for chunk in upstream.content.iter_chunked(_CHUNK):
                         if not still_authorized():
                             # Revoked mid-stream: stop forwarding. The
@@ -1312,10 +1343,10 @@ class Broker:
                             )
                             break
                         sent += len(chunk)
-                        if sent > self._max_response_bytes or (
+                        if sent > response_limit or (
                             budget is not None
                             and not budget.charge_response(
-                                len(chunk), max_bytes=self._max_bytes_per_turn
+                                len(chunk), max_bytes=turn_limit
                             )
                         ):
                             # Over a byte cap mid-stream: stop forwarding.
@@ -1454,7 +1485,7 @@ async def start_default_broker(
     """
     import asyncio
 
-    from claude_on_the_fly import brokerd, codex_auth
+    from claude_on_the_fly import brokerd, codex_auth, git_route
 
     if brokerd.privsep_mode() == "enforce":
         import functools
@@ -1480,6 +1511,8 @@ async def start_default_broker(
         return remote
     brokerd.warn_legacy_once()
     routes = routes_from_keychain(DEFAULT_ROUTES) if keychain else []
+    if keychain:
+        routes.extend(git_route.routes())
     if codex_auth.enabled():
         routes.append(codex_auth.route())
         routes.extend(codex_auth.account_routes())

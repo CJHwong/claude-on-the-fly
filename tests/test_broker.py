@@ -4,6 +4,7 @@ a real HTTP round-trip; only the keychain read is faked."""
 
 from __future__ import annotations
 
+import gzip
 import os
 from types import SimpleNamespace
 
@@ -1296,3 +1297,29 @@ async def test_added_account_route_keeps_an_isolated_capability(fake_keychain):
         )
     finally:
         await bro.stop()
+
+
+@pytest.mark.parametrize(
+    ("encoding", "forwarded"), [("gzip", None), ("GZIP", None), ("x-own", "x-own")]
+)
+async def test_an_unpacked_request_body_loses_its_encoding_label(
+    fake_keychain, encoding, forwarded
+):
+    fake_keychain["k"] = "KEY"
+    received: list[dict] = []
+    up_runner, up_port = await _start(_echo_app(received))
+    route = Route("/up", f"http://localhost:{up_port}", "x-api-key", "k")
+    bro = Broker([route])
+    await bro.start()
+    packed = gzip.compress(b"plain") if forwarded is None else b"plain"
+    try:
+        async with ClientSession() as client:
+            headers = {"Content-Encoding": encoding}
+            url = _url(bro, "/up/x")
+            async with client.post(url, data=packed, headers=headers) as response:
+                assert response.status == 200
+    finally:
+        await bro.stop()
+        await up_runner.cleanup()
+    assert received[0]["body"] == "plain"
+    assert received[0]["headers"].get("content-encoding") == forwarded

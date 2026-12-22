@@ -209,3 +209,36 @@ entries still apply.
 
 Containment is checked after resolving, so a symlink planted inside an allowed root
 cannot lead out of it.
+
+## Let a jailed turn use git with GitHub
+
+Do not broker `git` as a command. A brokered command runs outside the jail, and git runs
+the hooks and config of whatever repository it is in, so a repository the agent controls
+would run its own code on the host. Use the git route instead:
+
+```yaml
+broker:
+  git_owners: [my-org]
+```
+
+git then runs inside the jail, and the daemon points its GitHub traffic at the credential
+broker, which adds the login from `gh auth token`. The agent uses ordinary commands and
+addresses (`git clone https://github.com/my-org/app`, `git@github.com:my-org/app`).
+
+What to know before you turn it on:
+
+- Push is included. It reaches every branch the host's login can push, so protect branches
+  on GitHub.
+- Only repositories of the listed owners are reachable, and only git's own calls: not the
+  GitHub API and not the website. Public repositories of other owners are refused too.
+- git still needs write access to the checkout. A checkout outside the workspace needs
+  `sandbox.write_paths`, even for `git fetch`.
+- A new clone leaves out the files the jail protects, such as `.pre-commit-config.yaml`,
+  every name that contains `.env`, `.vscode` and `.claude/skills`. git would otherwise fail the whole
+  checkout. They stay in the repository, `git status` is clean, commits keep them, and
+  `git show HEAD:<path>` reads them. The agent cannot edit them.
+- Upstream tracking is not saved, because the jail protects `.git/config`. Name the branch:
+  `git push origin <branch>`.
+- One push can send up to 64 MB. Git LFS files are not served.
+- Named sandbox profiles do not get the route.
+- Restart the daemons after a change.

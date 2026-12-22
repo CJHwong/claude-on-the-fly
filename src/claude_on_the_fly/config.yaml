@@ -1005,3 +1005,9 @@ broker:
   # (or asks the operator where a channel exists); warn only logs them
   # and is an explicit migration opt-in, never the shipped posture.
   # scope_enforce: enforce
+  # GitHub owners whose repositories a jailed turn may clone, fetch and push
+  # with plain git. The broker adds this host's `gh` login; the turn never sees
+  # it. Push reaches every branch that login can push, so branch protection on
+  # GitHub is the limit. Absent = no git over the network in the jail.
+  # Restart the daemons after a change.
+  # git_owners: [my-org]

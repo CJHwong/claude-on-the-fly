@@ -540,3 +540,26 @@ and `test_orchestrator.py`.
 about it, and so the only one that answers whether the kernel actually refuses. It skips
 where bubblewrap or user namespaces are absent, and CI fails on a skip rather than
 counting it green.
+
+## The git route
+
+`git_route.py` lets a jailed turn use git with GitHub. Why it is a route and not a command:
+a brokered command runs outside the jail, and git executes hooks and config from the
+repository it runs in, which the agent controls.
+
+- `Route.permits` exists for it. Repository names cannot be listed as exact tails, so a
+  predicate sees the method, the decoded tail and the query. A refusal is final: no
+  approval, and warn mode does not apply.
+- `Route.max_response_bytes` exists for it. A full clone of a large repository passes the
+  broker's default limit. It also replaces the per-turn byte limit for that route.
+- git learns the address from `GIT_CONFIG_*` environment entries
+  (`url.<broker>.insteadOf`), set for jailed turns only. git prints the rewritten address
+  on push, so the turn's capability can appear in a transcript. It dies with the turn.
+- New clones start from `shims/.git-template`, whose sparse-checkout file leaves out the
+  paths the jail refuses to write (`git_route._CLONE_SKIPS`). Without it, one such file
+  fails the checkout. The jail rule stays: those files run later, outside the jail. A path
+  added to `sandbox._PROJECT_WRITE_DENIES` must be added there too; a test compares them.
+- git compresses a request over 1 KB. aiohttp unpacks it before the broker reads it, so
+  the broker drops the `Content-Encoding` label. That applies to every route.
+- A redirect from GitHub (a renamed repository) goes back to git as is, and the jail blocks
+  the address it names.
