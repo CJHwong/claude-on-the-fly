@@ -50,7 +50,7 @@ import sys
 import tempfile
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
@@ -344,7 +344,7 @@ class ClaimStore:
             )
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self) -> Generator[None]:
         """Exclusive flock over one store mutation (TOCTOU).
 
         add/propose/approve/supersede are scan-check-write sequences

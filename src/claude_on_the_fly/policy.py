@@ -998,7 +998,7 @@ def _legacy_words(value: object, where: str) -> tuple[tuple[str, ...], ...]:
         raise ValueError(f"{where} must be a list")
     prefixes = []
     for item in value:
-        parts = tuple(item.split()) if isinstance(item, str) else tuple(item)  # ty: ignore[invalid-argument-type]
+        parts = tuple(item.split()) if isinstance(item, str) else tuple(item)
         if not parts:
             raise ValueError(f"{where} has an empty entry")
         prefixes.append(tuple(str(part) for part in parts))

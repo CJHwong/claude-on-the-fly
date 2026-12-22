@@ -19,7 +19,7 @@ import shutil
 import stat
 import time
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -1828,7 +1828,7 @@ LEAN_SYSTEM_PROMPT = (
 
 
 @contextlib.contextmanager
-def lean_turn() -> Iterator[None]:
+def lean_turn() -> Generator[None]:
     """Run the turns inside this block as lean turns."""
     token = _LEAN_TURN.set(True)
     try:

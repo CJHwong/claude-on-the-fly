@@ -154,7 +154,7 @@ def _loopback_specs(ports: list[str]) -> tuple[str, str, str, str, str]:
     """
     profile = sandbox_routes.profile()
     if not profile and not broker_only_loopback():
-        return (_DEFAULT_LOOPBACK,) * _LOOPBACK_SLOTS  # ty: ignore[invalid-return-type]
+        return (_DEFAULT_LOOPBACK,) * _LOOPBACK_SLOTS  # ty: ignore[invalid-explicit-return]
     extra = settings.get("COTF_SANDBOX_MACOS_LOOPBACK_PORTS")
     if extra:
         from claude_on_the_fly.sandbox import SandboxModeError
@@ -190,7 +190,7 @@ def _loopback_specs(ports: list[str]) -> tuple[str, str, str, str, str]:
             "HTTPS_PROXY, COTF_CMD_ENDPOINT, or COTF_APPROVE_URL in env; "
             "leaving loopback open"
         )
-        return (_DEFAULT_LOOPBACK,) * _LOOPBACK_SLOTS  # ty: ignore[invalid-return-type]
+        return (_DEFAULT_LOOPBACK,) * _LOOPBACK_SLOTS  # ty: ignore[invalid-explicit-return]
     if len(ports) > _LOOPBACK_SLOTS:
         logger.warning(
             "%d loopback services but only %d profile slots; %s would be "

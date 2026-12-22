@@ -463,7 +463,7 @@ class SessionRelay:
         if self._token is not None:
             _SESSION_SOCKETS.reset(self._token)
         if self._relay is not None:
-            await self._relay.stop()  # ty: ignore[unresolved-attribute]
+            await self._relay.stop()  # ty: ignore[missing-attribute]
 
 
 async def open_session_relay(overrides: dict[str, str], key: str) -> SessionRelay:

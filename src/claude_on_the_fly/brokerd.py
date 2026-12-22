@@ -1706,7 +1706,8 @@ class Brokerd:
 
 
 class _Handler(socketserver.StreamRequestHandler):
-    server: BrokerdServer
+    # Only BrokerdServer builds this handler, so the narrower type is safe here.
+    server: BrokerdServer  # ty: ignore[incompatible-mutable-override]
 
     def handle(self) -> None:
         peer = peer_credentials(self.request)
