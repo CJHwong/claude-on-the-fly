@@ -406,7 +406,9 @@ replay from a partial journal record; submodules and the checkout's own `.git/ho
 - 2026-12-21: "seatbelt lets a turn create `.MCP.JSON` where no `.mcp.json` exists, because
   the deny patterns are lowercase". On macOS 27.2.1 (2026-12-22) the lowercase regex in all
   three profiles already denies `.MCP.JSON` and `.ENVRC`, alone and in the full jail. The
-  patterns stay lowercase.
+  patterns stay lowercase. Reported again on 2026-12-22 against `9932822`: 14 live checks,
+  with and without the case classes, gave the same result. Only `mkdir .CLAUDE` succeeds,
+  as `mkdir .claude` does, and the settings files inside either stay denied.
 
 ## Not covered by any review yet
 

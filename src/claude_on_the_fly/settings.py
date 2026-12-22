@@ -1596,18 +1596,19 @@ def _chatgpt_broker_moves(path: str, before: object, after: object) -> list[str]
     return [f"{path}: true -> false"] if enabled(before) and not enabled(after) else []
 
 
+def _expiry_days(raw: object) -> int | None:
+    """The bound on bot approvals in days (0 is never), or None if unreadable."""
+    text = str(raw if raw is not None else 0).strip() or "0"
+    return int(text) if text.isdecimal() else None
+
+
 def _expiry_moves(path: str, before: object, after: object) -> list[str]:
     """A bound on bot approvals that was lengthened or removed.
 
     An unreadable value is not reported: no approval is honoured under one.
     """
-    texts = [
-        str(raw if raw is not None else 0).strip() or "0" for raw in (before, after)
-    ]
-    if not all(text.isdigit() for text in texts):
-        return []
-    old, new = (int(text) for text in texts)
-    if old == 0 or 0 < new <= old:
+    old, new = _expiry_days(before), _expiry_days(after)
+    if not old or new is None or 0 < new <= old:
         return []
     return [f"{path}: {old} -> {new or 'never'}"]
 
@@ -1677,6 +1678,11 @@ def _profile_moves(path: str, before: object, after: object) -> list[str]:
 _BOT_POLICY_RANKS = {"all": 0, "selective": 1, "drop": 2}
 
 
+def _drop_rules(policy: Mapping[str, Any]) -> list[Any]:
+    rules = policy.get("drop_before_ai") or []
+    return rules if isinstance(rules, list) else [rules]
+
+
 def _bot_policy_move(old: object, new: object) -> str | None:
     """How one bot's policy got wider, or None.
 
@@ -1700,12 +1706,23 @@ def _bot_policy_move(old: object, new: object) -> str | None:
         and now < _BOT_POLICY_RANKS["drop"]
     ):
         return "allow_commands false -> true"
-    if was == now == _BOT_POLICY_RANKS["selective"] and any(
-        before.get(rules) != after.get(rules)
-        for rules in ("process_if", "drop_before_ai")
+    if now == _BOT_POLICY_RANKS["drop"]:
+        return None
+    if any(rule not in _drop_rules(after) for rule in _drop_rules(before)):
+        # Under every mode: a bot let in by a card keeps its drop rules even
+        # with `mode: all`. An added rule only narrows, so it is not reported.
+        return "drop_before_ai rule removed"
+    if was == now == _BOT_POLICY_RANKS["selective"] and (
+        before.get("process_if") != after.get("process_if")
     ):
         # Two patterns cannot be ranked, so a changed one is worth a look.
         return "rules changed"
+    if (
+        old is not None
+        and before.get("audit_dropped_events") is not False
+        and after.get("audit_dropped_events") is False
+    ):
+        return "audit_dropped_events true -> false"
     return None
 
 
@@ -1806,6 +1823,34 @@ def _watched_values() -> dict[str, object]:
         section, _, key = path.partition(".")
         values[path] = copy.deepcopy(_dig(operator(section), key))
     return json.loads(json.dumps(values, default=str, skipkeys=True))
+
+
+def _unreadable(path: str, raw: object) -> bool:
+    """Whether the setting's own reader refuses this value.
+
+    Nothing runs under a refused value, so it is not a weakening. It is not a
+    value to compare the next edit with either.
+    """
+    if path in _WEAKENING_RANKED:
+        return _weakening_ranked(path, raw) is None
+    if path == "slack.bot_approval_expiry_days":
+        return _expiry_days(raw) is None
+    if path in ("sandbox.chat", "sandbox.scheduler"):
+        modes = (mode for mode, _profile in _route_rules(raw).values())
+        return any(_weakening_ranked("sandbox.mode", mode) is None for mode in modes)
+    return False
+
+
+def _keep_last_readable(values: dict[str, object]) -> dict[str, object]:
+    """`values`, with the last accepted value where the live one is refused.
+
+    Recording `sandbox.mode: jial` as the value to compare with would hide the
+    edit after it: `jail`, then the typo, then `off` reported nothing.
+    """
+    return {
+        path: _POSTURE[path] if path in _POSTURE and _unreadable(path, raw) else raw
+        for path, raw in values.items()
+    }
 
 
 def posture_record_path() -> Path:
@@ -1994,7 +2039,7 @@ def review_posture() -> PostureReview:
     if not _POSTURE:
         return PostureReview((), None)
     try:
-        values = _watched_values()
+        values = _keep_last_readable(_watched_values())
         weakened = _weakened_between(_POSTURE, values)
     except (ValueError, OSError) as exc:
         logger.warning(

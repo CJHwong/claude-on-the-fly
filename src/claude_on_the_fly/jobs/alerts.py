@@ -18,6 +18,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -355,27 +356,61 @@ class LiveAlertSink:
     async def alert(
         self, origin: Mapping[str, Any], result: Result, *, repeat: bool = False
     ) -> None:
-        sinks = [self._current(), self._previous(origin)]
-        configured = [sink for sink in sinks if sink is not None]
-        if configured:
-            await MultiAlertSink(configured).alert(origin, result, repeat=repeat)
-
-    def _previous(self, origin: Mapping[str, Any]) -> Any | None:
-        """Sinks for the targets the reported edit replaced, if any.
-
-        A moved or cleared alert target is itself what the alert reports, so
-        the old target hears it too. Only the old ones: the live sinks
-        already cover the rest.
-        """
         previous = origin.get("previous_alert_targets")
-        if not isinstance(previous, Mapping):
-            return None
+        if isinstance(previous, Mapping) and previous:
+            await self._alert_moved(previous, origin, result)
+            return
+        inner = self._current()
+        if inner is not None:
+            await inner.alert(origin, result, repeat=repeat)
+
+    async def _alert_moved(
+        self, previous: Mapping[str, str], origin: Mapping[str, Any], result: Result
+    ) -> None:
+        """Send the report of an edit that moved or cleared an alert target.
+
+        The old targets hear it first, because the edit must not decide alone
+        who is told. One that cannot be reached is named in the alert to the
+        current target. It does not make the alert fail: an old target is often
+        gone for good, and the caller would send the same alert every minute.
+        Raises only when a configured sink exists and none took the alert.
+        """
+        old = {name: self._old_sink(name, target) for name, target in previous.items()}
+        current = self._current()
+        if current is None and not any(old.values()):
+            return
+        missed = [
+            name
+            for name, sink in old.items()
+            if not await self._delivered(sink, origin, result)
+        ]
+        if missed:
+            note = f"The old alert target got no copy: {', '.join(missed)}."
+            result = replace(result, text=f"{note} {result.text}")
+        reached = await self._delivered(current, origin, result)
+        if not reached and len(missed) == len(old):
+            raise RuntimeError("no old or current alert target took the alert")
+
+    def _old_sink(self, name: str, target: str) -> Any | None:
+        """A sink for one replaced target, or None when its token is gone."""
         env = {
-            name: value
-            for name, value in self._environment().items()
-            if name not in ("SLACK_ALERT_TARGET", "TELEGRAM_ALERT_TARGET")
+            key: value
+            for key, value in self._environment().items()
+            if key not in ("SLACK_ALERT_TARGET", "TELEGRAM_ALERT_TARGET")
         }
-        return _platform_sinks({**env, **previous}, self._cron_only)
+        return _platform_sinks({**env, name: target}, self._cron_only)
+
+    async def _delivered(
+        self, sink: Any | None, origin: Mapping[str, Any], result: Result
+    ) -> bool:
+        if sink is None:
+            return False
+        try:
+            await sink.alert(origin, result)
+        except Exception:
+            logger.exception("alerts: one target of a moved alert failed")
+            return False
+        return True
 
 
 def live_alert_sink(
