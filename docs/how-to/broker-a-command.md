@@ -52,7 +52,8 @@ endpoint/host overrides (`--endpoint-url`, `--endpoint`, `--hostname`,
 inside a shorthand cluster like `-vw`), which hands the invocation to a
 browser outside every gate. Long flags also match `=value` and unambiguous
 prefix spellings of four or more characters, so `--endpoint-u` does not slip
-past, and `--config` refuses because it prefixes `--config-file`. There is no
+past, and `--config` refuses because it prefixes `--config-file`. `gh --base` (a
+branch) and `aws --region` are complete flags of their own, so they pass. There is no
 per-tool opt-out: if a tool legitimately needs a different endpoint or
 profile, configure that identity as the brokered credential itself (for
 example via `env_passthrough` naming the profile variable the daemon sets),

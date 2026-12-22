@@ -510,6 +510,8 @@ async def test_policy_refresh_cuts_tunnel_to_removed_host(monkeypatch):
         ("aws", ["logs", "tail", "g", "--endpoint-u=https://evil.example"]),
         ("aws", ["logs", "tail", "g", "--profile", "prod"]),
         ("gh", ["pr", "view", "1", "--web"]),
+        ("gh", ["pr", "create", "--base-u", "https://evil.example"]),
+        ("curlish", ["get", "--base", "https://evil.example"]),
         ("gh", ["pr", "view", "1", "-w"]),
         ("gh", ["pr", "view", "1", "--hostname", "evil.example"]),
         ("kubectl", ["get", "pods", "--context", "other"]),
@@ -526,6 +528,10 @@ def test_destination_flags_refused(tool, argv):
         ("gh", ["pr", "view", "1", "--json", "title"]),
         ("aws", ["logs", "tail", "g", "--since", "1h"]),
         ("gh", ["pr", "list", "--limit", "5"]),
+        # Whole flags that only look like a shortened --base-url, --region-endpoint.
+        ("gh", ["pr", "create", "--base", "main"]),
+        ("gh", ["pr", "create", "--base=main"]),
+        ("aws", ["rds", "describe-db-instances", "--region", "us-west-2"]),
     ],
 )
 def test_ordinary_flags_not_destination_refused(tool, argv):

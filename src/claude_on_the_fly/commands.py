@@ -558,6 +558,10 @@ _DESTINATION_FLAGS = frozenset(
 # Short spellings that mean the same for one tool only (gh -w/--web).
 # Generic short flags are not guessed: -h is help here and host there.
 _DESTINATION_SHORT_FLAGS = {"gh": frozenset({"-w"})}
+# Whole flags of one tool that are also the start of a destination flag. Both CLIs read
+# the exact name first, so neither can mean the longer flag. `gh pr create --base` names
+# a branch.
+_COMPLETE_FLAGS = {"gh": frozenset({"--base"}), "aws": frozenset({"--region"})}
 
 
 def refused_destination(tool: ShimmedTool, argv: list[str]) -> str | None:
@@ -586,6 +590,8 @@ def refused_destination(tool: ShimmedTool, argv: list[str]) -> str | None:
         flag = f"--{name}"
         if flag in _DESTINATION_FLAGS:
             return flag
+        if flag in _COMPLETE_FLAGS.get(tool.name, frozenset()):
+            continue
         if len(name) >= 4 and any(
             denied.startswith(flag) for denied in _DESTINATION_FLAGS
         ):

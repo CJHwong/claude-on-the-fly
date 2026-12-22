@@ -104,6 +104,12 @@ def test_the_audit_agrees(tmp_path):
     assert audit.verdict(TOOL, REFUSED[0], tmp_path) == "write on read-only"
 
 
+def test_the_audit_reports_a_destination_flag(tmp_path):
+    """The broker checks it before the allowlist, so a replay must as well."""
+    argv = ["api", "repos/acme/app", "--hostname", "example.com"]
+    assert audit.verdict(TOOL, argv, tmp_path) == "destination flag"
+
+
 def test_uv_can_read_the_pythons_it_installed(tmp_path, monkeypatch):
     pythons = tmp_path / "pythons"
     monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", str(pythons))

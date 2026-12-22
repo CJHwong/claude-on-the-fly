@@ -495,3 +495,11 @@ agent picks. The other subcommands checked (`pr view`, `diff`, `checks`, `list`,
 nothing, and other commands run with hooks, fsmonitor, signature checks and, for `log`,
 lazy fetches off. Still open: `pr checkout`, `repo sync` and `repo clone` can start a
 fetch or a smudge filter. They are not in the bundled allowlist.
+
+### `gh --base` and `aws --region` were read as shortened redirect flags (fixed)
+
+The redirect rule also refuses the start of a redirect flag, because argparse accepts
+one. `--base` starts `--base-url`, so every `gh pr create --base <branch>` was refused:
+41 chat-days in 30 days of one host's transcripts. The two names are now exceptions for
+their own tool. `audit.verdict` did not know the rule at all, so replays hid the problem.
+It now returns `destination flag`.
