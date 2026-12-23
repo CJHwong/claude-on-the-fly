@@ -9,7 +9,7 @@ from typing import NamedTuple, Protocol
 
 from claude_on_the_fly.agent import Response
 from claude_on_the_fly.approvals import ApprovalRequest
-from claude_on_the_fly.source_event import SourceEvent
+from claude_on_the_fly.source_event import ButtonPress, SourceEvent
 
 
 class IncomingMessageHandler(Protocol):
@@ -19,6 +19,7 @@ class IncomingMessageHandler(Protocol):
         text: str,
         *,
         source_event: SourceEvent | None = None,
+        press: ButtonPress | None = None,
         unmarked: bool = False,
     ) -> Awaitable[None]: ...
 
