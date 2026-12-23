@@ -69,7 +69,11 @@ from claude_on_the_fly.jobs.core import Result
 from claude_on_the_fly.jobs.orphans import ProcessLedger
 from claude_on_the_fly.output_sanitize import mask_secrets, strip_controls
 from claude_on_the_fly.protocol import Frontend
-from claude_on_the_fly.source_event import SourceEvent, source_event_note
+from claude_on_the_fly.source_event import (
+    ButtonPress,
+    SourceEvent,
+    source_event_note,
+)
 from claude_on_the_fly.turns import PendingTurn, TurnJournal, new_turn_id
 
 logger = logging.getLogger(__name__)
@@ -150,7 +154,8 @@ SUGGESTIONS_TEMPLATE = (
     "\n"
     "For Slack, describe the outcome, target, content and limits before a "
     "sensitive action. Use a clear button label in the user's language. "
-    "A recorded click establishes selection only. Verify authority separately.\n"
+    "A press counts as that person typing the label in this thread. If a step "
+    "accepts only typed text, do not offer a button for it: ask for the text.\n"
     "Offer as many real options as the fork actually has. Never invent one to "
     "reach a count: two real options beat three, and one beats two padded.\n"
     "\n"
@@ -403,6 +408,7 @@ class Turn:
     # would read as the agent talking to itself.
     background: bool = False
     source_event: SourceEvent | None = None
+    press: ButtonPress | None = None
     replayed: bool = False
     unmarked: bool = False
 
@@ -1089,6 +1095,7 @@ class Orchestrator:
         text: str,
         *,
         source_event: SourceEvent | None = None,
+        press: ButtonPress | None = None,
         unmarked: bool = False,
     ) -> None:
         logger.debug("on_message: chat_id=%s text=%s", chat_id, logs.redact(text))
@@ -1105,7 +1112,8 @@ class Orchestrator:
             logger.info("on_message: chat_id=%s auto-compacting first", chat_id)
             await self._enqueue(chat_id, Turn("", compact=True, unmarked=True))
         await self._enqueue(
-            chat_id, Turn(text, source_event=source_event, unmarked=unmarked)
+            chat_id,
+            Turn(text, source_event=source_event, press=press, unmarked=unmarked),
         )
 
     async def on_compact(self, chat_id: int) -> None:
@@ -1272,6 +1280,7 @@ class Orchestrator:
             recorded_at=time.time(),
             replays=replays,
             source_event=turn.source_event,
+            press=turn.press,
         )
         self._journal.record(entry)
         try:
@@ -1857,7 +1866,10 @@ class Orchestrator:
                 if self._platform == "slack":
                     # Last, and tied to the queued turn, not session_facts:
                     # another message can arrive while this one is waiting.
-                    prompt = f"{prompt}\n\n{source_event_note(turn.source_event, replayed=turn.replayed)}"
+                    source = source_event_note(
+                        turn.source_event, replayed=turn.replayed, press=turn.press
+                    )
+                    prompt = f"{prompt}\n\n{source}"
                 # The backend's nudge retry (an empty or block-only reply)
                 # carries the suggestions instruction too, so the retried
                 # answer comes back with working buttons rather than a bare
@@ -2549,6 +2561,7 @@ class Orchestrator:
                     compact=entry.compact,
                     journal_id=entry.turn_id,
                     source_event=entry.source_event,
+                    press=entry.press,
                     replayed=True,
                     unmarked=bool(entry.route.get("unmarked")),
                 ),

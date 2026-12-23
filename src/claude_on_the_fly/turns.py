@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from claude_on_the_fly.source_event import SourceEvent
+from claude_on_the_fly.source_event import ButtonPress, SourceEvent
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +104,7 @@ class PendingTurn:
     recorded_at: float = 0.0
     replays: int = 0
     source_event: SourceEvent | None = None
+    press: ButtonPress | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,6 +120,7 @@ class PendingTurn:
             "source_event": asdict(self.source_event)
             if self.source_event is not None
             else None,
+            "press": asdict(self.press) if self.press is not None else None,
         }
 
     @classmethod
@@ -183,6 +185,7 @@ class PendingTurn:
             if isinstance(replays, int) and not isinstance(replays, bool)
             else 0,
             source_event=SourceEvent.from_dict(data.get("source_event")),
+            press=ButtonPress.from_dict(data.get("press")),
         )
 
 

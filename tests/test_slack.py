@@ -41,6 +41,7 @@ from claude_on_the_fly.slack_mrkdwn import (
     fit_text_field,
 )
 from claude_on_the_fly.slack_watermarks import SlackWatermarks
+from claude_on_the_fly.source_event import ButtonPress
 
 # ---------------------------------------------------------------------------
 # _reply_messages
@@ -8931,6 +8932,29 @@ class TestButtonPressLedger:
             "value": "menu-a:0",
             "label": "alpha?",
         }
+
+    async def test_the_agent_is_given_the_recorded_press(self, frontend):
+        await frontend._on_suggestion_action(self._press())
+
+        [line] = self._lines()
+        kwargs = frontend._on_message.await_args.kwargs
+        assert kwargs == {
+            "press": ButtonPress(
+                press_id=line["press_id"],
+                user="U_ALLOWED",
+                display="hoss",
+                channel_id="C1",
+                thread_ts="t1",
+                menu_ts="99.1",
+                pressed_ts="100.2",
+                label="alpha?",
+            )
+        }
+
+    async def test_an_unrecorded_press_is_not_vouched_for(self, frontend):
+        with patch.object(frontend, "_record_press", return_value=False):
+            await frontend._on_suggestion_action(self._press())
+        assert frontend._on_message.await_args.kwargs == {"press": None}
 
     async def test_the_presser_comes_from_the_payload_user(self, frontend):
         # The menu is ours (its bot_id is this app's), but neither the

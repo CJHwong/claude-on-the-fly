@@ -86,7 +86,7 @@ from claude_on_the_fly.slack_watermarks import (
     SlackWatermarks,
     _event_time,
 )
-from claude_on_the_fly.source_event import SourceEvent
+from claude_on_the_fly.source_event import ButtonPress, SourceEvent
 
 if TYPE_CHECKING:
     from claude_on_the_fly.orchestrator import Orchestrator
@@ -3724,10 +3724,11 @@ class SlackFrontend(Frontend):
         # From the append to the dispatch nothing awaits, so a stop or a crash
         # cannot leave a recorded press that never reached the agent; the
         # retire, the one slow Slack call, goes last.
+        press_id = uuid4().hex
         recorded = self._record_press(
             {
                 "v": button_presses.LEDGER_VERSION,
-                "press_id": uuid4().hex,
+                "press_id": press_id,
                 "action_ts": action_ts,
                 "recorded_at": datetime.now(UTC).isoformat(),
                 "team_id": (body.get("team") or {}).get("id", ""),
@@ -3771,7 +3772,24 @@ class SlackFrontend(Frontend):
         # thread's budget the same way, and is charged at the same point: a tap
         # queued behind a running turn must be counted before the next gate check.
         self._charge_turn(chat_id, sender_id)
-        await self._on_message(chat_id, f"{sender_marker(sender_id, display)} {label}")
+        await self._on_message(
+            chat_id,
+            f"{sender_marker(sender_id, display)} {label}",
+            # Only a recorded press is vouched for: the ledger line is what lets
+            # anyone check later who approved what.
+            press=ButtonPress(
+                press_id=press_id,
+                user=sender_id,
+                display=display,
+                channel_id=channel,
+                thread_ts=thread_ts or ts,
+                menu_ts=ts,
+                pressed_ts=action_ts,
+                label=label,
+            )
+            if recorded
+            else None,
+        )
         if not recorded:
             await self._respond_ephemeral(
                 response_url, PRESS_NOT_COUNTED["ledger-write-failed"]
