@@ -868,6 +868,8 @@ class FileInboxQueue:
             if job is None:
                 # poison: _load moved it to failed/; keep scanning
                 continue
+            if self._reconcile_completion(dest, job):
+                continue
             stamped = self._stamp_attempt(dest, job)
             if stamped is not None:
                 return stamped
@@ -1228,6 +1230,9 @@ class FileInboxQueue:
             archive_path,
             json.dumps(archived, allow_nan=False).encode("utf-8"),
         )
+        self._remove_completed_claim(cur_path, job)
+
+    def _remove_completed_claim(self, cur_path: Path, job: Job) -> None:
         try:
             cur_path.unlink()
             _fsync_dir(self._cur)
@@ -1237,6 +1242,56 @@ class FileInboxQueue:
             logger.warning(
                 "jobs: complete: could not remove %s from cur/: %s", job.id, exc
             )
+
+    def _reconcile_completion(self, path: Path, job: Job) -> bool:
+        """Finish an interrupted completion before requeueing or stamping a claim.
+
+        Only the absence of all completion records permits another run. An
+        unreadable directory must not look like an empty one. Leave transient
+        failures in cur/ for a later recovery and isolate conflicting records.
+        """
+        result_path = self._done / f"{job.id}.result.json"
+        archive = self._done / f"{job.id}.json"
+
+        def present(file: Path) -> bool:
+            try:
+                info = file.lstat()
+            except FileNotFoundError:
+                return False
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("completion record is not a regular file")
+            return True
+
+        try:
+            if not present(result_path):
+                if not present(archive) and not present(
+                    self._done / f"{job.id}.delivered.json"
+                ):
+                    return False
+                raise ValueError("completion record has no result")
+            # Even in migration mode only a signed result establishes completion.
+            data = _loads(result_path.read_text(encoding="utf-8"))
+            self._result_for(data, job.id, job.origin, allow_legacy=False)
+            if present(archive):
+                recorded = cast(
+                    "dict[str, Any]", _loads(archive.read_text(encoding="utf-8"))
+                )
+                if (
+                    self._auth_status(recorded) != "consumed"
+                    or recorded.get("id") != job.id
+                    or recorded.get("origin") != job.origin
+                    or recorded.get("prompt") != job.prompt
+                    or recorded.get("key") != job.key
+                ):
+                    raise ValueError("archive disagrees with claimed job")
+                self._remove_completed_claim(path, job)
+            else:
+                self._archive_consumed(job)
+        except (OSError, RuntimeError) as exc:
+            logger.warning("jobs: cannot finish completion for %s: %s", job.id, exc)
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            self._quarantine(path, reason=f"conflicting completion: {exc}")
+        return True
 
     def _prune_archive(self) -> None:
         """Drop archived jobs older than the retention window.
@@ -1257,11 +1312,27 @@ class FileInboxQueue:
         all, and enforces total-count caps on both directories so a burst
         inside the age window is bounded too.
         """
-        self._prune_dir(self._done, DONE_RETENTION_S, DONE_MAX_FILES)
+        # A leftover claim must never outlive the evidence that it completed.
+        active = {
+            job_id_from_filename(path.name)
+            for directory in (self._new, self._cur)
+            for path in directory.glob("*.json")
+        }
+        protected = {
+            f"{job_id}{suffix}.json"
+            for job_id in active
+            for suffix in ("", ".result", ".delivered")
+        }
+        self._prune_dir(self._done, DONE_RETENTION_S, DONE_MAX_FILES, protected)
         self._prune_dir(self._failed, FAILED_RETENTION_S, FAILED_MAX_FILES)
 
     @staticmethod
-    def _prune_dir(directory: Path, retention_s: float, max_files: int) -> None:
+    def _prune_dir(
+        directory: Path,
+        retention_s: float,
+        max_files: int,
+        protected: set[str] | None = None,
+    ) -> None:
         """Age-then-count prune of one queue directory's `*.json` files."""
         if not directory.is_dir():
             return
@@ -1273,6 +1344,8 @@ class FileInboxQueue:
         # result. lstat, so a symlink's age is the link's own.
         entries: list[tuple[float, Path, tuple[int, int, int]]] = []
         for path in directory.glob("*.json"):
+            if protected and path.name in protected:
+                continue
             try:
                 info = path.lstat()
             except OSError:
@@ -1379,9 +1452,8 @@ class FileInboxQueue:
                 raise ValueError("archived job file is a symlink")
             result_data = _loads(result_path.read_text(encoding="utf-8"))
             job_data = _loads(job_path.read_text(encoding="utf-8"))
-            if not isinstance(result_data, dict) or not isinstance(job_data, dict):
+            if not isinstance(job_data, dict):
                 raise ValueError("result/job archive is not an object")
-            result_data = cast("dict[str, Any]", result_data)
             job_data = cast("dict[str, Any]", job_data)
             if job_data.get("id") != job_id:
                 raise ValueError("archived job id does not match result filename")
@@ -1393,37 +1465,46 @@ class FileInboxQueue:
             job_status = self._auth_status(job_data)
             if job_status == "invalid":
                 raise ValueError("archived job signature check failed")
-            status = self._auth_status(result_data)
-            if status in ("signed", "consumed"):
-                if result_data.get("id") != job_id:
-                    raise ValueError("result id does not match its filename")
-                origin = result_data.get("origin")
-                if not isinstance(origin, dict) or origin != job_origin:
-                    raise ValueError("result origin disagrees with archived job")
-            elif status == "unsigned" and not self._require_signed():
-                logger.warning(
-                    "jobs: redelivering unsigned legacy result %s "
-                    "(COTF_JOBS_REQUIRE_SIGNED=false migration mode)",
-                    job_id,
-                )
-                origin = job_origin
-            else:
-                raise ValueError(
-                    "result signature check failed "
-                    f"(status={status}, require_signed={self._require_signed()})"
-                )
-            ok = result_data["ok"]
-            text = result_data["text"]
-            if not isinstance(ok, bool) or not isinstance(text, str):
-                raise ValueError("result ok/text have wrong types")
-            usage = result_data.get("usage")
-            if usage is not None and not isinstance(usage, dict):
-                raise ValueError("result usage is not a mapping")
-            result = Result(ok=ok, text=text, usage=usage)
+            result = self._result_for(
+                result_data, job_id, job_origin, allow_legacy=not self._require_signed()
+            )
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
             logger.warning("jobs: cannot redeliver %s: %s", job_id, exc)
             return None
-        return Delivery(job_id=job_id, origin=origin, result=result)
+        return Delivery(job_id=job_id, origin=job_origin, result=result)
+
+    def _result_for(
+        self, data: object, job_id: str, job_origin: dict, *, allow_legacy: bool
+    ) -> Result:
+        if not isinstance(data, dict):
+            raise ValueError("result/job archive is not an object")
+        result_data = cast("dict[str, Any]", data)
+        status = self._auth_status(result_data)
+        if status == "signed":
+            if result_data.get("id") != job_id:
+                raise ValueError("result id does not match its filename")
+            origin = result_data.get("origin")
+            if not isinstance(origin, dict) or origin != job_origin:
+                raise ValueError("result origin disagrees with archived job")
+        elif status == "unsigned" and allow_legacy:
+            logger.warning(
+                "jobs: redelivering unsigned legacy result %s "
+                "(COTF_JOBS_REQUIRE_SIGNED=false migration mode)",
+                job_id,
+            )
+        else:
+            raise ValueError(
+                "result signature check failed "
+                f"(status={status}, require_signed={self._require_signed()})"
+            )
+        ok = result_data["ok"]
+        text = result_data["text"]
+        if not isinstance(ok, bool) or not isinstance(text, str):
+            raise ValueError("result ok/text have wrong types")
+        usage = result_data.get("usage")
+        if usage is not None and not isinstance(usage, dict):
+            raise ValueError("result usage is not a mapping")
+        return Result(ok=ok, text=text, usage=usage)
 
     def list_unfinished(self, limit: int = DEFAULT_ROW_LIMIT) -> list[QueueRow]:
         """The unfinished jobs, newest-claimed first. Delegates to the
@@ -1438,6 +1519,8 @@ class FileInboxQueue:
         whose file mtime is older than it. Returns the count requeued. Poison
         files live in `failed/`, never `cur/`, so they are never re-looped.
 
+        A signed result takes precedence over requeueing and the attempt cap.
+        Finish its archive so startup can retry just the outstanding delivery.
         Recovery is where the crash loop is bounded: a file that does not
         verify (forged, tampered, consumed, filename-mismatched, or legacy
         unsigned while signatures are required) is quarantined instead of
@@ -1445,6 +1528,18 @@ class FileInboxQueue:
         is dead-lettered — the worker drains that record to notify and
         alert, so a poison job ends with a message, not silence."""
         self._ensure_tree()
+        # An older worker may have requeued a claim after writing its result
+        # but before publishing the archive. Bring it through normal recovery
+        # before the startup redelivery pass. Never displace a current claim.
+        for ready in self._new.glob("*.json"):
+            job_id = job_id_from_filename(ready.name)
+            dest = self._cur / ready.name
+            if (
+                (self._done / f"{job_id}.result.json").is_file()
+                and not (self._done / f"{job_id}.json").exists()
+                and not dest.exists()
+            ):
+                self._claim_move(ready, dest)
         now = time.time()
         count = 0
         for src in sorted(self._cur.glob("*.json")):
@@ -1458,6 +1553,8 @@ class FileInboxQueue:
             job = self._load(src)
             if job is None:
                 continue  # poison/forged: _load quarantined it
+            if self._reconcile_completion(src, job):
+                continue
             if job.attempts >= self._max_attempts:
                 logger.warning(
                     "jobs: %s exhausted %d attempt(s) → failed/ (dead letter)",

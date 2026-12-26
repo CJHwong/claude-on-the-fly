@@ -99,9 +99,9 @@ That is why `Notifier.notify` **raises** on a failed post rather than swallowing
 
 A cancelled job's origin is **told**, from `worker.run_once`'s `except CancelledError`. It is a notice, not a delivery: nothing is marked, because there is no result to redeliver — the job itself re-runs. The notice is shielded and bounded by `NOTICE_BUDGET_S`, so the cancellation it reports cannot be delayed past the supervisor's grace, and a notifier that raises is logged rather than allowed to swallow the cancel. "It re-runs at the next start" is invisible from the thread that asked, which is the whole reason this exists.
 
-**Execution is at-least-once.** A crashed worker leaves its job in `cur/`; `recover_stale` moves it back to `new/` on the next start, and shutdown deliberately *cancels* an in-flight job rather than finishing it (so the process tree is reaped inside the supervisor's grace). A job must therefore be safe to re-run.
+**Execution is at-least-once until the result is durable.** A crashed worker can leave its job in `cur/`. Recovery and claim check for completion before requeueing work or spending another attempt. A signed result with the same job ID and origin lets the worker finish the archive, remove the leftover claim and retry only an outstanding reply. A conflicting completion goes to quarantine. Work interrupted before a durable result still needs to be safe to run again.
 
-**`done/` is pruned to 7 days on completion** (`DONE_RETENTION_S`), deliberately shorter than the 30-day log and workspace windows: the archive is rescanned in full on every completion, so widening it charges the hot path rather than the disk. By age rather than count, so a burst of small jobs cannot evict this morning's.
+**`done/` is pruned on completion.** The archive normally keeps up to 7 days (`DONE_RETENTION_S`) and 5,000 files (`DONE_MAX_FILES`). Records with a surviving copy in `cur/` or `new/` are protected until the queue reconciles that copy.
 
 **`complete()` writes two files into `done/`** — `<id>.result.json` first (so a crash between the two still leaves a durable result), then the job file moves in. Anything counting finished jobs must count `*.result.json`; counting `*.json` double-counts every one of them.
 

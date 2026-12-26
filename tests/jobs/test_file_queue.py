@@ -10,10 +10,11 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
-from claude_on_the_fly.jobs import file_queue
+from claude_on_the_fly.jobs import file_queue, worker
 from claude_on_the_fly.jobs.core import Job, Result
 from claude_on_the_fly.jobs.file_queue import (
     DELIVERY_RETRY_WINDOW_S,
@@ -123,6 +124,137 @@ def test_recover_stale_requeues_all_by_default(tmp_path: Path) -> None:
     assert n == 1
     again = q.claim()
     assert again is not None and again.id == "100-a"
+
+
+@pytest.mark.parametrize("interruption", ["archive", "unlink", "delivered"])
+async def test_restart_recovers_only_the_reply_after_a_durable_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str
+) -> None:
+    root = tmp_path / "jobs"
+    queue = FileInboxQueue(root)
+    queue.enqueue(_keyed("100-a", "jira/ACE-1"))
+    job = queue.claim()
+    assert job is not None
+    result = Result(ok=True, text="the answer")
+    cur = next((root / "cur").glob("*.json"))
+    unlink = Path.unlink
+
+    def fail_unlink(path: Path) -> None:
+        if path == cur:
+            raise PermissionError("busy")
+        unlink(path)
+
+    def fail_archive(_job: Job) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        if interruption == "archive":
+            patch.setattr(queue, "_archive_consumed", fail_archive)
+            with pytest.raises(OSError, match="disk full"):
+                queue.complete(job, result)
+            # A restart with the disk still full must not requeue the work.
+            assert queue.recover_stale(None) == 0
+        else:
+            patch.setattr(Path, "unlink", fail_unlink)
+            queue.complete(job, result)
+            if interruption == "delivered":
+                queue.mark_delivered(job.id)
+    assert cur.exists()
+    # A later job can prune the archive while this claim is still outstanding.
+    monkeypatch.setattr(file_queue, "DONE_RETENTION_S", -1)
+    queue._prune_archive()
+    restarted = FileInboxQueue(root, max_attempts=1)
+    assert restarted.recover_stale(None) == 0
+    assert not cur.exists()
+    assert restarted.drain_dead_letters() == []
+    assert json.loads((root / "done" / "100-a.json").read_text())["consumed"]
+    runner, notifier = AsyncMock(), AsyncMock()
+    count = await worker.redeliver_pending(restarted, notifier)
+    assert count == (0 if interruption == "delivered" else 1)
+    assert notifier.notify.await_count == count
+    assert not await worker.run_once(restarted, runner, notifier)
+    runner.run.assert_not_awaited()
+    assert restarted.undelivered() == []
+
+
+async def test_restart_repairs_ready_result_before_the_only_redelivery_pass(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "jobs"
+    queue = FileInboxQueue(root)
+    queue.enqueue(_keyed("100-a", "jira/ACE-1"))
+    job = queue.claim()
+    assert job is not None
+    claim = next((root / "cur").glob("*.json"))
+    payload = claim.read_bytes()
+    queue.complete(job, Result(ok=True, text="ready"))
+    # A prior recovery returned the claim to new/ before the archive was durable.
+    (root / "done" / "100-a.json").unlink()
+    ready = root / "new" / claim.name
+    ready.write_bytes(payload)
+    restarted = FileInboxQueue(root)
+    assert restarted.recover_stale(None) == 0
+    notifier = AsyncMock()
+    assert await worker.redeliver_pending(restarted, notifier) == 1
+    assert notifier.notify.await_count == 1
+    assert not ready.exists()
+    assert restarted.claim() is None
+    assert restarted.undelivered() == []
+
+
+def test_claim_skips_a_completed_job_left_in_new(tmp_path: Path) -> None:
+    root = tmp_path / "jobs"
+    queue = FileInboxQueue(root)
+    queue.enqueue(_job("100-a"))
+    ready = root / "new" / "100-a.json"
+    duplicate = ready.read_bytes()
+    job = queue.claim()
+    assert job is not None
+    queue.complete(job, Result(ok=False, text="already failed"))
+    queue.mark_delivered(job.id)
+    ready.write_bytes(duplicate)
+    queue.enqueue(_job("200-b"))
+    next_job = queue.claim()
+    assert next_job is not None and next_job.id == "200-b"
+    assert queue.drain_dead_letters() == []
+    assert queue.undelivered() == []
+
+
+@pytest.mark.parametrize(
+    "conflict", ["result", "archive", "missing", "link", "origin", "shape"]
+)
+def test_recovery_quarantines_ambiguous_completion(
+    tmp_path: Path, conflict: str
+) -> None:
+    root = tmp_path / "jobs"
+    queue = FileInboxQueue(root)
+    queue.enqueue(_job("100-a"))
+    job = queue.claim()
+    assert job is not None
+    cur = root / "cur" / "100-a.json"
+    stale = cur.read_bytes()
+    queue.complete(job, Result(ok=True, text="complete"))
+    cur.write_bytes(stale)
+    result = root / "done" / "100-a.result.json"
+    archive = root / "done" / "100-a.json"
+    if conflict == "result":
+        result.write_text("{}")
+    elif conflict == "shape":
+        archive.write_text("[]")
+        assert queue.undelivered() == []
+    elif conflict == "archive":
+        archived = json.loads(archive.read_text())
+        archive.write_text(json.dumps(queue._sign({**archived, "prompt": "other"})))
+    elif conflict == "origin":
+        body = json.loads(result.read_text())
+        result.write_text(json.dumps(queue._sign({**body, "origin": {}})))
+    else:
+        result.unlink()
+        if conflict == "link":
+            result.symlink_to(archive)
+    assert queue.recover_stale(None) == 0
+    assert queue.claim() is None
+    assert (root / "failed" / cur.name).read_bytes() == stale
 
 
 def test_recover_stale_ttl_skips_fresh(tmp_path: Path) -> None:
